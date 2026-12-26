@@ -20,7 +20,7 @@ import { localizeForm, tr } from "../utils/l10n";
 import { transferMonitor } from "../core/transfer-monitor";
 import { say } from "../crypto/messages";
 import { confirmPlan, ConfirmPlan } from "./confirm-plan";
-import { encryptionForm, encryptionStatus } from "./encryption-settings";
+import { damageStatus, encryptionForm, encryptionStatus } from "./encryption-settings";
 import { appendFileActions, prepareDelete, preparePush } from "./file-actions";
 import { actionOutcome } from "./outcome";
 import { localize } from "../utils/localize";
@@ -314,11 +314,13 @@ function buildProviderSection(doc: Document, syncEngine: SyncEngine): HTMLElemen
       info.appendChild(httpHint(doc, webdavSettings(conn.key).url, conn.provider.encrypted));
     }
 
+    const changed = () => {
+      initPreferences(doc);
+      syncEngine.syncNow({ manual: true }).catch(err => logError("Sync failed", err));
+    };
+    info.appendChild(damageStatus(doc, conn, syncEngine, changed));
     info.appendChild(encryptionStatus(doc, conn, {
-      changed: () => {
-        initPreferences(doc);
-        syncEngine.syncNow({ manual: true }).catch(err => logError("Sync failed", err));
-      },
+      changed,
       newFolder: () => showConnectionForm(conn.key as ProviderType, `${conn.cloudFolder.replace(/\/+$/, "")}-encrypted`),
     }));
 

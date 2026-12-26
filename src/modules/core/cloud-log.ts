@@ -10,6 +10,7 @@ import { Incoming, mergeIncoming, Replica, UpgradeInfo } from "./replica";
 import { StateManager } from "./state-manager";
 import { PendingEntity, SyncStore } from "./sync-store";
 import { EncryptedDataError } from "../crypto/errors";
+import { say } from "../crypto/messages";
 import { CloudProvider } from "../providers/provider";
 import { log, logError } from "../utils/logger";
 import { ConflictError } from "../utils/errors";
@@ -44,10 +45,20 @@ export interface CloudChanges {
   files: string[];
   /** Files that could not be read; they stay unmarked and are tried again. */
   problems: string[];
+  /** The damaged ones among them that this device has not applied before. */
+  damaged: DamagedFile[];
   /** Some of them may be readable later (network), as opposed to damaged. */
   incomplete: boolean;
   /** Device -> number of its newest change that was read. */
   clock: Record<string, number>;
+}
+
+/** `mark`: to be stored as applied if the user goes on without it. */
+export interface DamagedFile {
+  mark: string;
+  name: string;
+  /** Name of the computer that wrote it, "" if unknown. */
+  device: string;
 }
 
 interface LogFile {
@@ -89,6 +100,7 @@ const snapshotMark = (name: string): string => `snapshot/${name}`;
 const fileTime = (name: string): number => Number(/^(\d+)/.exec(name)?.[1]) || 0;
 
 class DamagedFileError extends Error {}
+const isDamaged = (err: unknown) => err instanceof DamagedFileError || err instanceof EncryptedDataError;
 
 /** Reading and writing the metadata of a cloud folder. */
 export class CloudLog {
@@ -172,17 +184,7 @@ export class CloudLog {
       lastModified: new Date().toISOString(),
     };
     for (const [id, device] of Object.entries(manifest.devices)) if (!object(device).name) delete manifest.devices[id];
-    const newest = new Map<string, LogFile>();
-    for (const file of await this.logFiles(remote, manifest, true)) if (file.name.endsWith(".json")) newest.set(file.device, file);
-    for (const [device, file] of newest) {
-      const events = await this.readJSON(remote, file.path).catch((err) => {
-        if (err instanceof DamagedFileError || isNotFoundError(err)) return [];
-        throw err;
-      });
-      for (const event of Array.isArray(events) ? events : []) {
-        manifest.vectorClock[device] = Math.max(manifest.vectorClock[device] || 0, Number(event?.vectorClock?.[device]) || 0);
-      }
-    }
+    await this.countersFromLogs(remote, manifest);
     try {
       await remote.provider.writeVersioned(path, JSON.stringify(manifest, null, 2), version);
     } catch (err) {
@@ -192,6 +194,36 @@ export class CloudLog {
     log(`${path} was incomplete and has been written again; the old content is in ${copy}`);
     transferMonitor.notice(`manifest:${remote.key}`, tr("zotcloud-notice-manifest-repaired", { connection: remote.key, file: copy }), true);
     return this.checked(manifest);
+  }
+
+  /**
+   * The user asked for a new manifest.json in place of an encrypted one that
+   * cannot be opened; nothing of it can be trusted. The other devices add
+   * themselves. A new push number makes every device compare once with all that
+   * is in the folder: a push nobody could read about may have replaced it.
+   */
+  async rebuildManifest(remote: Remote, version: string | null): Promise<void> {
+    const manifest = this.newManifest();
+    await this.countersFromLogs(remote, manifest);
+    const published = await this.store.getMeta<number>(`published:${remote.key}`);
+    const next = published ? this.withOwnEntry(manifest, published) : { ...manifest, lastModified: new Date().toISOString() };
+    await remote.provider.writeVersioned(
+      `${remote.folder}/manifest.json`, JSON.stringify({ ...next, pushId: generateUUID() }, null, 2), version);
+  }
+
+  /** The number of each device's newest change, from the files that can be read. */
+  private async countersFromLogs(remote: Remote, manifest: CloudManifest): Promise<void> {
+    const newest = new Map<string, LogFile>();
+    for (const file of await this.logFiles(remote, manifest, true)) if (file.name.endsWith(".json")) newest.set(file.device, file);
+    for (const [device, file] of newest) {
+      const events = await this.readJSON(remote, file.path).catch((err) => {
+        if (isDamaged(err) || isNotFoundError(err)) return [];
+        throw err;
+      });
+      for (const event of Array.isArray(events) ? events : []) {
+        manifest.vectorClock[device] = Math.max(manifest.vectorClock[device] || 0, Number(event?.vectorClock?.[device]) || 0);
+      }
+    }
   }
 
   /** manifest.json is missing, but devices have written here. */
@@ -379,10 +411,12 @@ export class CloudLog {
     const cache = new Map<string, ChangeEvent[]>();
     const problems: string[] = [];
     let incomplete = false;
-    const problem = (name: string, err: unknown) => {
+    const damaged: DamagedFile[] = [];
+    const problem = (name: string, err: unknown, fileMark: string, device = "") => {
       problems.push(`${name}: ${errorMessage(err)}`);
       // Reading a damaged file again cannot help, encrypted or not. It stays where it is.
-      if (!(err instanceof DamagedFileError || err instanceof EncryptedDataError)) incomplete = true;
+      if (!isDamaged(err)) incomplete = true;
+      else if (!applied.has(fileMark)) damaged.push({ mark: fileMark, name, device: this.replica.deviceNames[device] || "" });
     };
     const files: string[] = [];
     // After a loss of the database (see Replica.open) this device's own files are
@@ -423,7 +457,7 @@ export class CloudLog {
         meta = await this.readJSON(remote, `${remote.folder}/snapshots/${base}.meta.json`);
       } catch (err) {
         // Perhaps still being uploaded, or its device was removed by hand.
-        if (!isNotFoundError(err)) problem(snapshot.name, err);
+        if (!isNotFoundError(err)) problem(snapshot.name, err, name);
         else log(`Snapshot ${snapshot.name} has no owner yet, skipped`);
         continue;
       }
@@ -452,7 +486,7 @@ export class CloudLog {
         if (current) raise(owner, meta.vectorClock?.[owner]);
       } catch (err) {
         // Its device may just have replaced it; the new one is read next time.
-        if (!isNotFoundError(err)) problem(snapshot.name, err);
+        if (!isNotFoundError(err)) problem(snapshot.name, err, name, owner);
       }
     }
 
@@ -467,7 +501,7 @@ export class CloudLog {
         failed.add(file);
         if (!isNotFoundError(err)) {
           logError(`Could not read ${file.path}`, err);
-          problem(file.name, err);
+          problem(file.name, err, mark(file), file.device);
         }
       }
       return true;
@@ -503,7 +537,8 @@ export class CloudLog {
     }
     // Not everything up to that number has been read.
     for (const file of failed) delete clock[file.device];
-    return { incoming, files, problems, incomplete, clock };
+    if (damaged.length) problems.push(say("zotcloud-enc-damaged-file-help"));
+    return { incoming, files, problems, damaged, incomplete, clock };
   }
 
   /** Sync identity of an event, or null when it is not for this device. */

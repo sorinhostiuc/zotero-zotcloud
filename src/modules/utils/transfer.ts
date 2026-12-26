@@ -4,6 +4,11 @@ import { ConflictError, NotFoundError, PermanentError, QuotaError, RateLimitErro
 export interface TransferOptions {
   token?: CancelToken;
   onProgress?: (loaded: number, total: number) => void;
+  /**
+   * To be awaited right before the request by whoever prepares the data first
+   * (encryption): the service may have asked for a pause meanwhile.
+   */
+  ready?: () => Promise<void>;
 }
 
 /** The user has to sign in again. Never retried and never opens a browser by itself. */

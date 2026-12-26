@@ -9,6 +9,8 @@ import {
   joinEncryptedFolder, rememberFolder, unlockFolder, usePlainFolder,
 } from "../crypto/folder";
 import { say } from "../crypto/messages";
+import { transferMonitor } from "../core/transfer-monitor";
+import type { SyncEngine } from "../core/sync-engine";
 import type { CloudGate } from "../providers/cloud-gate";
 import type { CloudProvider } from "../providers/provider";
 import { normalizeCloudFolder } from "../utils/remote-path";
@@ -122,6 +124,43 @@ export interface ConnectionActions {
   changed(): void;
   /** Open the connection form of this connection, with encryption ticked. */
   newFolder(): void;
+}
+
+/** Damaged lists and change files of a connection, and the ways out; nothing if there are none. */
+export function damageStatus(
+  doc: Document, conn: { key: string; provider: CloudGate }, engine: SyncEngine, changed: () => void,
+): HTMLElement {
+  const element = doc.createElement("div");
+  element.className = "zotcloud-damage-status";
+  const part = (text: string, label: string, act: () => Promise<void>) => {
+    const problem = add(element, "div", `${SMALL}color:${RED};`, text);
+    problem.setAttribute("role", "alert");
+    button(element, label, async () => {
+      try {
+        await act();
+        changed();
+      } catch (err) {
+        problem.textContent = errorMessage(err);
+      }
+    });
+  };
+
+  const lists = conn.provider.damagedLists;
+  if (lists.length) {
+    part(say("zotcloud-enc-rebuild-what", { path: lists.join(", ") }), "zotcloud-enc-rebuild", async () => {
+      const { copies, unlisted } = await engine.rebuildLists(conn.key);
+      if (!copies.length) return; // readable again
+      const text = say("zotcloud-enc-rebuilt", { connection: conn.key, files: copies.join(", ") });
+      transferMonitor.notice(`rebuilt:${conn.key}`,
+        unlisted ? `${text} ${say("zotcloud-enc-rebuilt-unlisted", { count: unlisted })}` : text, true);
+    });
+  }
+  const files = engine.damagedFiles(conn.key);
+  if (files.length) {
+    const names = files.map(({ name, device }) => device ? `${name} (${device})` : name).join(", ");
+    part(say("zotcloud-enc-damaged-files", { files: names }), "zotcloud-enc-go-on", () => engine.goOnWithout(conn.key, files));
+  }
+  return element;
 }
 
 /** What the card of a connection says about encryption, and what the user can do about it. */

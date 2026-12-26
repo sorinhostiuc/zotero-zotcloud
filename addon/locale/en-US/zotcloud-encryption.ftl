@@ -21,6 +21,8 @@ zotcloud-enc-header-hidden = This folder seems to hold encrypted data, but the s
 zotcloud-enc-being-created = Another device is encrypting this folder now, or was interrupted while doing it: it left the marker file { $file } there. Try again in a minute. If the file is still there and none of your devices is connecting this folder at the moment, you can safely delete that file from the cloud folder (it holds no data) and connect again.
 zotcloud-enc-plain-arrived = Something unencrypted was written to this folder while it was being encrypted. Nothing was deleted. Choose another folder for encryption. To go on using this one without encryption, first delete encryption.json from it.
 zotcloud-enc-damaged-stored = { $path } in the encrypted folder is damaged, altered, or was not written by a device that knows the passphrase. It was not used and not deleted. Its name on the server: { $stored }
+zotcloud-enc-damaged-list = { $path } in the encrypted folder is damaged, altered, or was not written by a device that knows the passphrase. It was not used and nothing was changed. Until it is made again, syncing with this folder is stopped or incomplete: open ZotCloud Settings and choose "Make the list again". Its name on the server: { $stored }
+zotcloud-enc-damaged-file-help = Everything else was read. Run "Force full sync" on the computer that wrote the damaged file: it sends its data again. If that computer is gone, choose "Go on without it" in ZotCloud Settings.
 zotcloud-enc-name-too-long = This name is too long for an encrypted folder.
 zotcloud-enc-file-too-large = This file is too large to be encrypted.
 zotcloud-enc-outside = { $path } is outside the encrypted cloud folder.
@@ -48,3 +50,12 @@ zotcloud-enc-choice-new-folder = Connect a new encrypted folder...
 zotcloud-enc-save = Save passphrase
 zotcloud-enc-accept = Accept this older version
 zotcloud-enc-disconnect-note = The encryption passphrase is also removed from this computer. You will need it to connect this folder again.
+zotcloud-enc-rebuild = Make the list again
+zotcloud-enc-rebuild-what = Damaged in the cloud: { $path }. A new list can be made from the files in the folder and from what this computer knows. The damaged one is kept as a copy and no file is deleted. Your other computers add what only they know at their next sync.
+zotcloud-enc-rebuilt = { $connection }: the damaged list was made again. A copy of what was there is kept in the encrypted folder: { $files }.
+zotcloud-enc-rebuilt-unlisted = { $count ->
+    [one] One file in the cloud is not in the new list, because this computer does not know its item. It was not deleted; the computer that uploaded it adds it at its next sync.
+   *[other] { $count } files in the cloud are not in the new list, because this computer does not know their items. They were not deleted; the computers that uploaded them add them at their next sync.
+  }
+zotcloud-enc-damaged-files = Damaged change files in the cloud: { $files }. Run "Force full sync" on the computer that wrote them: it sends its data again. If you go on without them, changes that are only in them will be missing here. The files stay in the cloud.
+zotcloud-enc-go-on = Go on without it

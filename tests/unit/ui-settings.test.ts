@@ -137,7 +137,7 @@ describe("settings window", () => {
     disconnect = vi.fn(async () => {});
     const connection = {
       key: "webdav", cloudFolder: "/Mine", enabled: true, lastSyncedTimestamp: 0,
-      provider: { getName: () => "WebDAV", disconnect, download: async () => { throw new Error("x"); } },
+      provider: { getName: () => "WebDAV", damagedLists: [], disconnect, download: async () => { throw new Error("x"); } },
     };
     Z.Libraries = { userLibraryID: 1 };
     Z.ZotCloud = {
@@ -145,6 +145,7 @@ describe("settings window", () => {
         ...actions,
         ...more,
         getConnections: () => [connection],
+        damagedFiles: () => [],
         getProvider: () => connection.provider,
         startPeriodicSync: vi.fn(),
         stopPeriodicSync: vi.fn(),

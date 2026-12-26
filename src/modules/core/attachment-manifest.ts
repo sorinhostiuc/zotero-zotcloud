@@ -284,6 +284,34 @@ export class ManifestStore {
   }
 
   /**
+   * The user asked for a new list in place of one that cannot be read, see
+   * SyncEngine.rebuildLists(). What was seen earlier and is still in the cloud
+   * goes in, and files named by their hash, as in an encrypted folder, whose
+   * item is known. Other devices add what only they have seen; until then such
+   * a file is not listed, and stays. Returns how many those are.
+   */
+  async rebuild(version: string | null, owners: Map<string, { itemKey: string; name: string }>): Promise<number> {
+    const manifest: AttachmentManifest = { files: {} };
+    await this.addVanished(manifest);
+    const listed = new Set(Object.entries(manifest.files).flatMap(([hash, entry]) => allPaths(hash, entry)));
+    let unlisted = 0;
+    for (const file of await this.provider.list(`${this.cloudFolder}/attachments`)) {
+      const path = `attachments/${file.name}`;
+      const hash = /^([0-9a-f]{64})\b/.exec(file.name)?.[1];
+      if (file.isDirectory || !hash || listed.has(path) || manifest.files[hash]) continue;
+      const owner = owners.get(hash);
+      if (!owner) { unlisted++; continue; }
+      manifest.files[hash] = {
+        originalName: owner.name, size: file.size, uploadedBy: "", uploadedAt: file.lastModified || new Date().toISOString(),
+        extension: /\.\w{1,10}$/.exec(file.name)?.[0] || "", cloudPath: path, itemKey: owner.itemKey, itemKeys: [owner.itemKey],
+      };
+    }
+    await this.provider.writeVersioned(this.path, JSON.stringify(manifest, null, 2), version);
+    await this.remember(manifest);
+    return unlisted;
+  }
+
+  /**
    * The cloud folder was emptied or is new. Its former entries are no accident
    * to be repaired: what the user deleted must not come back by itself.
    */

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { transferMonitor } from "../../src/modules/core/transfer-monitor";
 import { awaitsDecision, enterPassphrase, folderRecord } from "../../src/modules/crypto/folder";
 import { CloudGate, gated } from "../../src/modules/providers/cloud-gate";
-import { encryptionForm, encryptionStatus } from "../../src/modules/ui/encryption-settings";
+import { damageStatus, encryptionForm, encryptionStatus } from "../../src/modules/ui/encryption-settings";
 import { Cloud, createClient } from "./file-world";
 import { ENCRYPTED } from "./sealed-world";
 import { MemoryCloud, Profile, str, useDisk } from "./crypto-cloud";
@@ -117,6 +117,43 @@ it("a passphrase that Zotero is slow to write to disk is not called unsaved", as
   expect(await made.prepare(cloud.provider(), "webdav", F)).toMatchObject({ encrypted: true, warning: "" });
   expect(await enterPassphrase("webdav", PASS)).toBe(true);
 }, 20000);
+
+describe("damaged files in the cloud", () => {
+  const show = (lists: string[], engine: any, changed = vi.fn()) => {
+    const element = damageStatus(document, { key: "webdav", provider: { damagedLists: lists } as any }, engine, changed);
+    document.body.appendChild(element);
+    return { element, changed, click: () => element.querySelector("button")!.click() };
+  };
+  it("nothing is shown when all is well", () => {
+    expect(show([], { damagedFiles: () => [] }).element.childElementCount).toBe(0);
+  });
+  it("a list is made again only on a click, and the user is told where the copy is", async () => {
+    const notice = vi.spyOn(transferMonitor, "notice");
+    const rebuildLists = vi.fn(async () => ({ copies: ["manifest.damaged-1.json"], unlisted: 2 }));
+    const { element, changed, click } = show(["manifest.json"], { damagedFiles: () => [], rebuildLists });
+    expect(element.textContent).toBe("zotcloud-enc-rebuild-whatzotcloud-enc-rebuild");
+    expect(rebuildLists).not.toHaveBeenCalled();
+    click();
+    await vi.waitFor(() => expect(changed).toHaveBeenCalledTimes(1));
+    expect(rebuildLists).toHaveBeenCalledWith("webdav");
+    expect(notice.mock.calls[0][1]).toBe("zotcloud-enc-rebuilt zotcloud-enc-rebuilt-unlisted");
+  });
+  it("a failure is shown there, and nothing goes on", async () => {
+    const { element, changed, click } = show(["manifest.json"], { damagedFiles: () => [], rebuildLists: async () => { throw new Error("507 full"); } });
+    click();
+    await vi.waitFor(() => expect(element.textContent).toContain("507 full"));
+    expect(changed).not.toHaveBeenCalled();
+  });
+  it("change files are named, and left out only on a click", async () => {
+    const files = [{ mark: "log/x/1.json", name: "1.json", device: "Laptop" }];
+    const goOnWithout = vi.fn(async () => {});
+    const { changed, click } = show([], { damagedFiles: () => files, goOnWithout });
+    expect(goOnWithout).not.toHaveBeenCalled();
+    click();
+    await vi.waitFor(() => expect(changed).toHaveBeenCalled());
+    expect(goOnWithout).toHaveBeenCalledWith("webdav", files);
+  });
+});
 
 describe("connection card", () => {
   const actions = () => ({ changed: vi.fn(), newFolder: vi.fn() });
