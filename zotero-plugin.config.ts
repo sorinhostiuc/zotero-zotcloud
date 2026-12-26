@@ -16,6 +16,8 @@ export default defineConfig({
   dist: ".scaffold/build",
   build: {
     assets: "addon/**/*.*",
+    // Keep the file and message names as written; strings are read by name.
+    fluent: { prefixFluentMessages: false, prefixLocaleFiles: false, dts: false },
     define: {
       addonName: pkg.config.addonName,
       addonID: pkg.config.addonID,
