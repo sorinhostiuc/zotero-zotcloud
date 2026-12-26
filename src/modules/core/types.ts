@@ -173,6 +173,8 @@ export interface AuthToken {
   refreshToken?: string;
   expiresAt: number;
   tokenType: string;
+  /** pCloud: the API host of the account's region. */
+  apiHost?: string;
 }
 
 /** Cloud provider quota info */

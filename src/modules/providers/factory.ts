@@ -25,7 +25,7 @@ export function createProvider(type: ProviderType): CloudProvider {
   switch (type) {
     case "webdav":
     case "pcloud-webdav":
-      return new WebDAVProvider();
+      return new WebDAVProvider(type);
     case "google-drive":
       return new GoogleDriveProvider();
     case "dropbox":

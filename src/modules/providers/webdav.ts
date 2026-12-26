@@ -9,6 +9,147 @@ import { cleanRemotePath, deletablePath } from "../utils/remote-path";
 
 /** After the last byte is sent the server may still be writing a large file. */
 const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
+import {
+  getSecret, migrateSecrets, readSecret, removeSecret, SECRETS, setSecret, settleSecrets, unsavedOrigin,
+} from "../core/credentials";
+import { transferMonitor } from "../core/transfer-monitor";
+
+/*
+ * Each connection has its own settings. "webdav" keeps the original names;
+ * "pcloud-webdav" shared them in earlier versions.
+ */
+const SHARED = { prefs: "extensions.zotcloud.webdav", secret: SECRETS.webdav };
+const PCLOUD = { prefs: "extensions.zotcloud.pcloud-webdav", secret: SECRETS.pcloudWebdav };
+
+const slot = (key: string) => (key === "pcloud-webdav" ? PCLOUD : SHARED);
+
+function pref(name: string): string {
+  return String(Zotero.Prefs.get(name) || "");
+}
+
+function savedConnections(): string[] {
+  try {
+    const keys = JSON.parse(pref("extensions.zotcloud.providers") || "[]").map((c: any) => c.key);
+    if (keys.length > 0) return keys;
+  } catch { /* unreadable list */ }
+  return [pref("extensions.zotcloud.provider")];
+}
+
+/** A pcloud-webdav connection made by an earlier version, still on the shared settings. */
+function inherits(key: string): boolean {
+  return slot(key) === PCLOUD && !pref(`${PCLOUD.prefs}.url`);
+}
+
+function cleanUrl(url: string): string {
+  return url
+    // Fix double-prefixed URLs from previous bug: https://http:/host → http:/host
+    .replace(/^https?:\/\/(https?:)/i, "$1")
+    // Fix single-slash protocols: http:/host → http://host
+    .replace(/^(https?):\/([^/])/i, "$1://$2")
+    .replace(/\/+$/, ""); // strip trailing slash → avoid //ZotCloud
+}
+
+/** A URL typed as https://user:password@host must not be saved or logged whole. */
+function splitUserInfo(url: string): { url: string; username: string; password: string } {
+  const match = url.match(/^(https?:\/\/)([^/?#]*)@(.*)$/i);
+  if (!match) return { url, username: "", password: "" };
+  const [username, ...rest] = match[2].split(":");
+  const decode = (s: string) => {
+    try { return decodeURIComponent(s); } catch { return s; }
+  };
+  return { url: match[1] + match[3], username: decode(username), password: decode(rest.join(":")) };
+}
+
+/** Saved URL and user name. `inherit` is for connections that already exist. */
+export function webdavSettings(key: string, inherit = true): { url: string; username: string } {
+  const from = inherit && inherits(key) ? SHARED : slot(key);
+  return {
+    url: splitUserInfo(cleanUrl(pref(`${from.prefs}.url`))).url,
+    username: pref(`${from.prefs}.username`),
+  };
+}
+
+/** The server a password belongs to: it is sent to no other. */
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin.toLowerCase();
+  } catch {
+    return url.toLowerCase();
+  }
+}
+
+const bindingPref = (own: typeof SHARED) => `${own.prefs}.passwordOrigin`;
+
+const binding = (own: typeof SHARED, url: string) => ({ pref: bindingPref(own), origin: originOf(url) });
+
+/** The saved password for `url`, or "" if there is none or it is another server's. */
+export async function webdavPassword(
+  key: string,
+  inherit = true,
+  url = webdavSettings(key, inherit).url,
+): Promise<string> {
+  let from = slot(key);
+  let value = await getSecret(from.secret);
+  if (value === null && inherit && inherits(key)) {
+    from = SHARED;
+    value = await getSecret(from.secret);
+  }
+  if (!value) return "";
+  const bound = unsavedOrigin(from.secret) ?? pref(bindingPref(from));
+  if (bound && bound !== originOf(url)) {
+    transferMonitor.notice(`password:${key}`,
+      `${key}: the saved password belongs to another server and was not sent. Disconnect and connect again.`);
+    return "";
+  }
+  transferMonitor.clearNotice(`password:${key}`);
+  return value;
+}
+
+/**
+ * Give an existing pcloud-webdav connection its own copy of the shared settings.
+ * False if it still depends on the shared password and no copy could be made.
+ */
+async function separatePCloud(): Promise<boolean> {
+  const saved = savedConnections();
+  if (!saved.includes("pcloud-webdav") || !inherits("pcloud-webdav")) return true;
+  const { url, username } = webdavSettings("webdav");
+  if (!url) return true;
+  const shared = await readSecret(SHARED.secret);
+  if (shared.failed) return false;
+  const password = await webdavPassword("webdav");
+  // If this fails the connection keeps using the shared settings.
+  if (password && !(await setSecret(PCLOUD.secret, password, username, binding(PCLOUD, url)))) return false;
+  Zotero.Prefs.set(`${PCLOUD.prefs}.url`, url);
+  Zotero.Prefs.set(`${PCLOUD.prefs}.username`, username);
+  Zotero.Prefs.set(bindingPref(PCLOUD), originOf(url));
+  if (saved.includes("webdav")) {
+    log("WebDAV and pCloud (WebDAV) were saved with one shared server; disconnect and reconnect one of them if it is wrong");
+  } else if (password) {
+    await removeSecret(SHARED.secret);
+  }
+  return true;
+}
+
+/** Run once at startup, before connections are restored. */
+export async function prepareCredentials(): Promise<void> {
+  const typed = splitUserInfo(cleanUrl(pref(`${SHARED.prefs}.url`)));
+  if (typed.username || typed.password) {
+    if (!typed.password || (await readSecret(SHARED.secret)).value || (await setSecret(SHARED.secret, typed.password, typed.username))) {
+      if (!pref(`${SHARED.prefs}.username`)) Zotero.Prefs.set(`${SHARED.prefs}.username`, typed.username);
+      Zotero.Prefs.set(`${SHARED.prefs}.url`, typed.url);
+    }
+  }
+  // Record which server each saved password is for, before anything can change
+  // the URL. Earlier versions write the preference together with the URL.
+  for (const own of [SHARED, PCLOUD]) {
+    const url = splitUserInfo(cleanUrl(pref(`${own.prefs}.url`))).url;
+    const fresh = own === SHARED && pref(`${SHARED.prefs}._password`);
+    if (url && (fresh || !pref(bindingPref(own)))) Zotero.Prefs.set(bindingPref(own), originOf(url));
+  }
+  await settleSecrets();
+  await separatePCloud();
+  await migrateSecrets();
+}
 
 /**
  * WebDAV provider implementation.
@@ -33,43 +174,62 @@ export class WebDAVProvider implements CloudProvider {
     return this.strongETags;
   }
 
-  constructor() {
-    this.loadConfig();
+  /** Set by configure(): then the saved password must not be used instead. */
+  private typedIn = false;
+
+  constructor(private readonly key: string = "webdav") {
+    const { url, username } = webdavSettings(key);
+    this.baseUrl = url;
+    this.username = username;
   }
 
-  private loadConfig() {
-    let savedUrl = (Zotero.Prefs.get("extensions.zotcloud.webdav.url") as string) || "";
-    // Clean up any mangled URLs from previous bugs
-    savedUrl = savedUrl.replace(/^https?:\/\/(https?:)/i, "$1");
-    savedUrl = savedUrl.replace(/^(https?):\/([^/])/i, "$1://$2");
-    savedUrl = savedUrl.replace(/\/+$/, ""); // strip trailing slash → avoid //ZotCloud
-    this.baseUrl = savedUrl;
-    this.username =
-      (Zotero.Prefs.get("extensions.zotcloud.webdav.username") as string) || "";
-    // Load password from credential manager
-    this.password = this.loadPassword();
+  getUrl(): string {
+    return this.baseUrl;
   }
 
-  /** Configure the WebDAV connection */
+  /** Use these values for this object only; persist() saves them. */
   configure(url: string, username: string, password: string) {
-    let normalized = url.trim().replace(/\/+$/, "");
-    // Fix double-prefixed URLs from previous bug: https://http:/host → http:/host
-    normalized = normalized.replace(/^https?:\/\/(https?:)/i, "$1");
-    // Fix single-slash protocols: http:/host → http://host
-    normalized = normalized.replace(/^(https?):\/([^/])/i, "$1://$2");
+    let normalized = cleanUrl(url.trim().replace(/\/+$/, ""));
     if (normalized && !/^https?:\/\//i.test(normalized)) {
       normalized = "https://" + normalized;
     }
-    this.baseUrl = normalized;
-    this.username = username;
-    this.password = password;
+    const typed = splitUserInfo(normalized);
+    this.baseUrl = typed.url;
+    this.username = username || typed.username;
+    this.password = password || typed.password;
+    this.typedIn = true;
+  }
 
-    Zotero.Prefs.set("extensions.zotcloud.webdav.url", this.baseUrl);
-    Zotero.Prefs.set("extensions.zotcloud.webdav.username", this.username);
-    this.savePassword(password);
+  /** Save the values of a connection that has just signed in. */
+  async persist(): Promise<void> {
+    const own = slot(this.key);
+    if (own === SHARED && !(await separatePCloud())) {
+      throw new Error("pCloud (WebDAV) still uses the same saved password, which cannot be read or saved now. " +
+        "Unlock Zotero's password store and try again, or disconnect pCloud (WebDAV) first.");
+    }
+    const previous = pref(`${own.prefs}.url`);
+    // What stays stored if saving fails is still the previous server's password.
+    if (previous && !pref(bindingPref(own))) Zotero.Prefs.set(bindingPref(own), originOf(previous));
+    const changed = previous !== this.baseUrl || pref(`${own.prefs}.username`) !== this.username;
+    const stored = await setSecret(own.secret, this.password, this.username, binding(own, this.baseUrl));
+    // An old clear-text password must not be sent to a different server later.
+    if (!stored && changed && own === SHARED) Zotero.Prefs.clear(`${SHARED.prefs}._password`);
+    Zotero.Prefs.set(`${own.prefs}.url`, this.baseUrl);
+    Zotero.Prefs.set(`${own.prefs}.username`, this.username);
+  }
+
+  /** Load the password if it is still missing; nothing is sent without one. */
+  private async ensurePassword(): Promise<void> {
+    if (!this.typedIn && !this.password) {
+      this.password = await webdavPassword(this.key, true, this.baseUrl);
+    }
+    if (!this.password) {
+      throw new Error("WebDAV authentication failed: no saved password for this server. Reconnect it in ZotCloud Settings.");
+    }
   }
 
   async authenticate(): Promise<AuthToken> {
+    if (!this.typedIn) this.password = await webdavPassword(this.key, true, this.baseUrl);
     if (!this.baseUrl) {
       throw new Error("WebDAV URL not configured");
     }
@@ -91,10 +251,7 @@ export class WebDAVProvider implements CloudProvider {
     }
 
     // Test connection with PROPFIND on base URL
-    const passHint = this.password.length > 2
-      ? this.password[0] + "***" + this.password[this.password.length - 1]
-      : "***";
-    log(`WebDAV auth: url=${this.baseUrl}, user=${this.username}, pass=${passHint} (len=${this.password.length})`);
+    log(`WebDAV auth: url=${this.baseUrl}`);
     try {
       await this.propfind("/");
       this._authenticated = true;
@@ -114,9 +271,14 @@ export class WebDAVProvider implements CloudProvider {
 
   async disconnect(): Promise<void> {
     this._authenticated = false;
-    this.removePassword();
-    // Also clear pref fallback (removePassword only handles nsILoginManager)
-    try { Zotero.Prefs.clear("extensions.zotcloud.webdav._password"); } catch { /* ok */ }
+    // If pcloud-webdav could not get its own copy, the shared one stays for it.
+    if (slot(this.key) !== SHARED || (await separatePCloud())) {
+      const alsoShared = inherits(this.key) && !savedConnections().includes("webdav");
+      await removeSecret(slot(this.key).secret);
+      if (alsoShared) await removeSecret(SHARED.secret);
+    }
+    this.password = "";
+    this.typedIn = false;
     log("WebDAV disconnected");
   }
 
@@ -324,101 +486,6 @@ export class WebDAVProvider implements CloudProvider {
     return "chrome://zotcloud/content/icons/webdav.svg";
   }
 
-  // --- Credential Manager ---
-
-  private savePassword(password: string) {
-    // Always save to prefs as reliable fallback
-    Zotero.Prefs.set("extensions.zotcloud.webdav._password", password);
-
-    try {
-      const loginManager = Components.classes[
-        "@mozilla.org/login-manager;1"
-      ].getService(Components.interfaces.nsILoginManager);
-
-      // Remove existing login
-      this.removePassword();
-
-      const loginInfo = Components.classes[
-        "@mozilla.org/login-manager/loginInfo;1"
-      ].createInstance(Components.interfaces.nsILoginInfo);
-
-      loginInfo.init(
-        "chrome://zotcloud",
-        null,
-        "ZotCloud WebDAV",
-        this.username,
-        password,
-        "",
-        "",
-      );
-
-      loginManager.addLogin(loginInfo);
-    } catch (err) {
-      logError("Failed to save password to credential manager (prefs fallback active)", err);
-    }
-  }
-
-  private loadPassword(): string {
-    // Try nsILoginManager first
-    try {
-      const loginManager = Components.classes[
-        "@mozilla.org/login-manager;1"
-      ].getService(Components.interfaces.nsILoginManager);
-
-      const logins = loginManager.findLogins(
-        "chrome://zotcloud",
-        null,
-        "ZotCloud WebDAV",
-      );
-
-      log(`nsILoginManager: found ${logins.length} login(s)`);
-      if (logins.length > 0) {
-        log("Loaded WebDAV password from nsILoginManager");
-        return logins[0].password;
-      }
-    } catch (err) {
-      log("nsILoginManager unavailable: " + String(err));
-    }
-
-    // Fall back to prefs
-    try {
-      const pwd = Zotero.Prefs.get(
-        "extensions.zotcloud.webdav._password",
-      ) as string;
-      if (pwd) {
-        log("Loaded WebDAV password from prefs fallback (length=" + pwd.length + ")");
-        return pwd;
-      }
-      log("No WebDAV password in prefs either");
-    } catch (err) {
-      log("Prefs fallback failed: " + String(err));
-    }
-
-    return "";
-  }
-
-  private removePassword() {
-    // Only remove from nsILoginManager — do NOT touch prefs here.
-    // Pref cleanup happens explicitly in disconnect().
-    try {
-      const loginManager = Components.classes[
-        "@mozilla.org/login-manager;1"
-      ].getService(Components.interfaces.nsILoginManager);
-
-      const logins = loginManager.findLogins(
-        "chrome://zotcloud",
-        null,
-        "ZotCloud WebDAV",
-      );
-
-      for (const login of logins) {
-        loginManager.removeLogin(login);
-      }
-    } catch {
-      // nsILoginManager not available — nothing to remove from it
-    }
-  }
-
   // --- HTTP helpers ---
 
   private static B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -527,6 +594,7 @@ export class WebDAVProvider implements CloudProvider {
     responseType?: XMLHttpRequestResponseType,
     transfer?: TransferOptions,
   ): Promise<XMLHttpRequest> {
+    await this.ensurePassword();
     // Send credentials in an Authorization: Basic header, NOT embedded in the
     // URL. URL-embedded credentials get written verbatim — password included —
     // into Zotero's own HTTP debug log (http://user:pass@host…). A header keeps

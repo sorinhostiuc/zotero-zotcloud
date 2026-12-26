@@ -145,6 +145,9 @@ export class SyncEngine {
   removeProvider(key: string): void {
     this.connections = this.connections.filter(c => c.key !== key);
     this.replica.targets.delete(key);
+    // Forget the saved entry too: saveConnectionState keeps the ones it does not know.
+    Zotero.Prefs.set("extensions.zotcloud.providers",
+      JSON.stringify(SyncEngine.savedConfigs().filter(c => c.key !== key)));
 
     // Update active provider to first remaining connection
     if (this._isSyncing) {
@@ -1366,11 +1369,22 @@ export class SyncEngine {
       lastSyncedTimestamp: c.lastSyncedTimestamp,
       enabled: c.enabled,
     }));
+    // Connections not restored (yet, or because it failed) stay saved.
+    configs.push(...SyncEngine.savedConfigs().filter(s => !configs.some(c => c.key === s.key)));
     Zotero.Prefs.set("extensions.zotcloud.providers", JSON.stringify(configs));
 
     // Also update legacy single-provider pref for backward compat
     if (configs.length > 0) {
       Zotero.Prefs.set("extensions.zotcloud.provider", configs[0].key);
+    }
+  }
+
+  private static savedConfigs(): ProviderConnectionConfig[] {
+    try {
+      const saved = JSON.parse(Zotero.Prefs.get("extensions.zotcloud.providers") as string);
+      return Array.isArray(saved) ? saved : [];
+    } catch {
+      return [];
     }
   }
 
