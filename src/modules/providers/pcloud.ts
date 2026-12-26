@@ -1,4 +1,6 @@
-import { AuthOptions, CloudProvider } from "./provider";
+import {
+  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, VersionedData,
+} from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
   OAuthConfig,
@@ -9,6 +11,7 @@ import {
 } from "./oauth-helper";
 import { log } from "../utils/logger";
 import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
+import { NotFoundError } from "../utils/errors";
 
 /**
  * pCloud provider.
@@ -20,6 +23,7 @@ import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/tr
 export class PCloudProvider implements CloudProvider {
   private token: AuthToken | null = null;
   private apiBase: string = "https://api.pcloud.com";
+  readonly atomicVersions = false; // no conditional uploads
 
   private readonly oauthConfig: OAuthConfig = {
     providerName: "pCloud",
@@ -130,6 +134,9 @@ export class PCloudProvider implements CloudProvider {
     if (linkData.result === 1000 || linkData.result === 2000) {
       throw new AuthRequiredError("pCloud");
     }
+    if (linkData.result === 2002 || linkData.result === 2005 || linkData.result === 2009) {
+      throw new NotFoundError(remotePath);
+    }
     if (linkData.error) {
       throw new Error(`pCloud download failed: ${linkData.error}`);
     }
@@ -138,6 +145,21 @@ export class PCloudProvider implements CloudProvider {
     const response = await guard(fetch(downloadUrl), options.token);
     if (!response.ok) throw new Error(`pCloud download failed: ${response.status}`);
     return readBody(response, options);
+  }
+
+  async readVersioned(remotePath: string): Promise<VersionedData> {
+    const data = await this.download(remotePath);
+    return { data, version: await contentVersion(data) };
+  }
+
+  async writeVersioned(
+    remotePath: string,
+    data: ArrayBuffer | string,
+    expected: string | null,
+  ): Promise<string | null> {
+    await checkUnchanged(remotePath, expected, await readIfPresent(() => this.readVersioned(remotePath)));
+    await this.upload(remotePath, data);
+    return contentVersion(data);
   }
 
   async delete(remotePath: string): Promise<void> {

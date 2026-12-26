@@ -1,7 +1,10 @@
-import { CloudProvider } from "./provider";
+import {
+  checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, VersionedData,
+} from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { log, logError } from "../utils/logger";
 import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
+import { ConflictError, httpError, NotFoundError } from "../utils/errors";
 
 /**
  * WebDAV provider implementation.
@@ -19,6 +22,12 @@ export class WebDAVProvider implements CloudProvider {
   private username: string = "";
   private password: string = "";
   private _authenticated = false;
+  /** True once the server has sent a strong ETag, usable in If-Match. */
+  private strongETags = false;
+
+  get atomicVersions(): boolean {
+    return this.strongETags;
+  }
 
   constructor() {
     this.loadConfig();
@@ -115,25 +124,8 @@ export class WebDAVProvider implements CloudProvider {
     remotePath: string,
     data: ArrayBuffer | string,
   ): Promise<FileMetadata> {
-    const url = this.resolvePath(remotePath);
-    const body =
-      typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
-
-    // Ensure parent directory exists
-    const parentPath = remotePath.substring(0, remotePath.lastIndexOf("/"));
-    if (parentPath) {
-      await this.ensureDirectory(parentPath);
-    }
-
-    const xhr = await this.rawRequest("PUT", url, body, {
-      "Content-Type": "application/octet-stream",
-    });
-
-    if (xhr.status < 200 || xhr.status >= 300) {
-      throw new Error(
-        `WebDAV PUT ${remotePath} failed: ${xhr.status} ${xhr.statusText}`,
-      );
-    }
+    const body = toBytes(data);
+    const xhr = await this.put(remotePath, body);
 
     return {
       name: remotePath.split("/").pop() || "",
@@ -146,20 +138,82 @@ export class WebDAVProvider implements CloudProvider {
   }
 
   async download(remotePath: string, options?: TransferOptions): Promise<ArrayBuffer> {
+    return (await this.get(remotePath, options)).response as ArrayBuffer;
+  }
+
+  async readVersioned(remotePath: string): Promise<VersionedData> {
+    const xhr = await this.get(remotePath);
+    const data = xhr.response as ArrayBuffer;
+    const etag = this.strongETag(xhr);
+    return { data, version: etag ?? await contentVersion(data) };
+  }
+
+  async writeVersioned(
+    remotePath: string,
+    data: ArrayBuffer | string,
+    expected: string | null,
+  ): Promise<string | null> {
+    const current = await readIfPresent(() => this.readVersioned(remotePath));
+    await checkUnchanged(remotePath, expected, current);
+
+    // The server repeats the check atomically, if it honours these headers.
+    const condition: Record<string, string> = {};
+    if (expected === null) condition["If-None-Match"] = "*";
+    else if (current?.version?.startsWith('"')) condition["If-Match"] = current.version;
+
+    const body = toBytes(data);
+    const etag = this.strongETag(await this.put(remotePath, body, condition));
+    if (etag) return etag;
+
+    // No ETag in the answer: take one only from a copy that is really ours.
+    const written = await this.readVersioned(remotePath);
+    return await contentVersion(written.data) === await contentVersion(body) ? written.version : null;
+  }
+
+  private strongETag(xhr: XMLHttpRequest): string | null {
+    const etag = xhr.getResponseHeader("ETag");
+    if (!etag || !etag.startsWith('"')) return null; // weak ones do not work with If-Match
+    this.strongETags = true;
+    return etag;
+  }
+
+  private async get(remotePath: string, options?: TransferOptions): Promise<XMLHttpRequest> {
+    const url = this.resolvePath(remotePath);
+    const xhr = await this.rawRequest(
+      "GET", url, undefined, { "Cache-Control": "no-cache" }, "arraybuffer", options,
+    );
+    if (xhr.status === 404) throw new NotFoundError(remotePath);
+    if (xhr.status !== 200) throw this.failure(`GET ${remotePath}`, xhr);
+    return xhr;
+  }
+
+  private async put(
+    remotePath: string,
+    body: Uint8Array,
+    headers: Record<string, string> = {},
+  ): Promise<XMLHttpRequest> {
     const url = this.resolvePath(remotePath);
 
-    const xhr = await this.rawRequest("GET", url, undefined, {}, "arraybuffer", options);
-
-    if (xhr.status === 404) {
-      throw new Error(`File not found: ${remotePath}`);
-    }
-    if (xhr.status !== 200) {
-      throw new Error(
-        `WebDAV GET ${remotePath} failed: ${xhr.status} ${xhr.statusText}`,
-      );
+    // Ensure parent directory exists
+    const parentPath = remotePath.substring(0, remotePath.lastIndexOf("/"));
+    if (parentPath) {
+      await this.ensureDirectory(parentPath);
     }
 
-    return xhr.response as ArrayBuffer;
+    const xhr = await this.rawRequest("PUT", url, body, {
+      "Content-Type": "application/octet-stream",
+      ...headers,
+    });
+
+    if (xhr.status === 412) throw new ConflictError(remotePath);
+    if (xhr.status < 200 || xhr.status >= 300) throw this.failure(`PUT ${remotePath}`, xhr);
+    return xhr;
+  }
+
+  private failure(what: string, xhr: XMLHttpRequest): Error {
+    return httpError(
+      "WebDAV", what, xhr.status, xhr.statusText, xhr.getResponseHeader?.("Retry-After"),
+    );
   }
 
   async delete(remotePath: string): Promise<void> {
@@ -209,7 +263,7 @@ export class WebDAVProvider implements CloudProvider {
     const xml = await this.propfind(remotePath, "0");
     const results = this.parsePropfindSelf(xml, remotePath);
     if (!results) {
-      throw new Error("File not found: " + remotePath);
+      throw new NotFoundError(remotePath);
     }
     return results;
   }
@@ -574,7 +628,7 @@ export class WebDAVProvider implements CloudProvider {
       return xhr.responseText;
     }
     if (xhr.status === 404) {
-      throw new Error(`Not found: ${remotePath}`);
+      throw new NotFoundError(remotePath);
     }
     if (xhr.status === 401) {
       throw new Error("Authentication failed — check username and password");

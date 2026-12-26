@@ -1,4 +1,6 @@
-import { AuthOptions, CloudProvider } from "./provider";
+import {
+  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, VersionedData,
+} from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
   OAuthConfig,
@@ -10,6 +12,7 @@ import {
 } from "./oauth-helper";
 import { log, logError } from "../utils/logger";
 import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
+import { NotFoundError } from "../utils/errors";
 
 /**
  * Google Drive provider.
@@ -26,6 +29,7 @@ const UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3";
 export class GoogleDriveProvider implements CloudProvider {
   private token: AuthToken | null = null;
   private folderCache = new Map<string, string>(); // path → folderId
+  readonly atomicVersions = false; // v3 has no conditional writes
 
   private readonly oauthConfig: OAuthConfig = {
     providerName: "Google Drive",
@@ -176,7 +180,7 @@ export class GoogleDriveProvider implements CloudProvider {
     await this.ensureAuth();
 
     const fileId = await this.resolveFileId(remotePath);
-    if (!fileId) throw new Error(`File not found: ${remotePath}`);
+    if (!fileId) throw new NotFoundError(remotePath);
 
     const response = await this.apiRequest(
       `${API_BASE}/files/${fileId}?alt=media`,
@@ -187,6 +191,21 @@ export class GoogleDriveProvider implements CloudProvider {
     );
 
     return readBody(response, options);
+  }
+
+  async readVersioned(remotePath: string): Promise<VersionedData> {
+    const data = await this.download(remotePath);
+    return { data, version: await contentVersion(data) };
+  }
+
+  async writeVersioned(
+    remotePath: string,
+    data: ArrayBuffer | string,
+    expected: string | null,
+  ): Promise<string | null> {
+    await checkUnchanged(remotePath, expected, await readIfPresent(() => this.readVersioned(remotePath)));
+    await this.upload(remotePath, data);
+    return contentVersion(data);
   }
 
   async delete(remotePath: string): Promise<void> {
@@ -255,7 +274,7 @@ export class GoogleDriveProvider implements CloudProvider {
     await this.ensureAuth();
 
     const fileId = await this.resolveFileId(remotePath);
-    if (!fileId) throw new Error(`File not found: ${remotePath}`);
+    if (!fileId) throw new NotFoundError(remotePath);
 
     const response = await this.apiRequest(
       `${API_BASE}/files/${fileId}?fields=id,name,size,modifiedTime,mimeType`,
