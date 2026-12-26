@@ -15,6 +15,9 @@ import { debounce } from "../utils/debounce";
 import { log, logError } from "../utils/logger";
 import { errorMessage, isNotFoundError } from "../utils/transfer";
 import { generateUUID } from "../utils/uuid";
+import { getPref } from "../utils/prefs";
+import { sealProvider } from "../utils/lifecycle";
+import { tr } from "../utils/l10n";
 
 /**
  * A single provider connection with its own cloud folder and sync state.
@@ -61,6 +64,7 @@ export class SyncEngine {
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private debouncedSync: () => void;
   private _isSyncing = false;
+  private _stopped = false;
 
   // Multi-provider: array of active connections
   private connections: ProviderConnection[] = [];
@@ -77,9 +81,7 @@ export class SyncEngine {
     this.conflictResolver = new ConflictResolver();
     this.queueManager = new QueueManager();
 
-    const debounceMs =
-      (Zotero.Prefs.get("extensions.zotcloud.syncDebounceMs") as number) ||
-      30000;
+    const debounceMs = getPref("syncDebounceMs") || 30000;
     this.debouncedSync = debounce(() => this.syncNow(), debounceMs);
   }
 
@@ -88,7 +90,7 @@ export class SyncEngine {
   /** Add a provider connection. If key already exists, replaces it. */
   addProvider(key: string, provider: CloudProvider, cloudFolder?: string): void {
     const folder = cloudFolder ||
-      (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) ||
+      getPref("cloudFolderPath") ||
       "/ZotCloud";
 
     // Remove existing connection with same key
@@ -106,7 +108,7 @@ export class SyncEngine {
     // Restore lastSyncedTimestamp from saved config if available
     try {
       const savedConfigs = JSON.parse(
-        (Zotero.Prefs.get("extensions.zotcloud.providers") as string) || "[]",
+        getPref("providers") || "[]",
       ) as ProviderConnectionConfig[];
       const saved = savedConfigs.find(c => c.key === key);
       if (saved) {
@@ -115,6 +117,7 @@ export class SyncEngine {
     } catch { /* parse error, ignore */ }
 
     this.connections.push(conn);
+    if (this._stopped) sealProvider(provider); // e.g. a sign-in that outlived the add-on
 
     // Set as active provider (backward compat)
     this.provider = provider;
@@ -154,7 +157,7 @@ export class SyncEngine {
    * Adds or replaces the connection using the provider type from prefs as key.
    */
   setProvider(provider: CloudProvider) {
-    const key = (Zotero.Prefs.get("extensions.zotcloud.provider") as string) || "default";
+    const key = getPref("provider") || "default";
     this.addProvider(key, provider);
   }
 
@@ -187,15 +190,14 @@ export class SyncEngine {
 
   /** Schedule a debounced sync (called after item changes) */
   scheduleSync() {
-    this.debouncedSync();
+    if (!this._stopped) this.debouncedSync();
   }
 
-  /** Start periodic sync timer */
+  /** (Re)start the periodic timer. An interval of 0 is "Manual only". */
   startPeriodicSync() {
     this.stopPeriodicSync();
-    const interval =
-      (Zotero.Prefs.get("extensions.zotcloud.syncInterval") as number) ||
-      300000;
+    const interval = Number(getPref("syncInterval"));
+    if (this._stopped || !(interval > 0)) return;
     this.syncTimer = setInterval(() => this.syncNow(), interval);
     log(`Periodic sync started (every ${interval / 1000}s)`);
   }
@@ -208,10 +210,45 @@ export class SyncEngine {
     }
   }
 
-  /** Stop everything */
+  /**
+   * Stop for good (the add-on is disabled or replaced): no timer, and no
+   * request leaves this engine afterwards. To only end the periodic timer,
+   * use stopPeriodicSync().
+   */
   stop() {
+    this._stopped = true;
     this.stopPeriodicSync();
     this.queueManager.stop();
+    transferMonitor.token.cancel();
+    for (const conn of this.connections) sealProvider(conn.provider);
+    sealProvider(this.provider);
+  }
+
+  /**
+   * True once stop() was called. Every loop that uploads, deletes or applies
+   * must check it (or call throwIfStopped) before its next step.
+   */
+  get stopped(): boolean {
+    return this._stopped;
+  }
+
+  throwIfStopped(): void {
+    if (this._stopped) throw new TransferCancelledError();
+  }
+
+  get isSyncing(): boolean {
+    return this._isSyncing;
+  }
+
+  /** Run something that writes to the cloud while no sync runs beside it. */
+  async runExclusive<T>(task: () => Promise<T>): Promise<T> {
+    if (this._isSyncing) throw new Error(tr("zotcloud-error-busy"));
+    this._isSyncing = true;
+    try {
+      return await task();
+    } finally {
+      this._isSyncing = false;
+    }
   }
 
   // --- Background attachment downloads ---
@@ -243,7 +280,7 @@ export class SyncEngine {
    * and are retried later with growing delays; `force` retries them now.
    */
   private async drainDownloads(force = false): Promise<{ failed: number; total: number; stoppedBy?: Error }> {
-    if (!this.attachmentSync || !Zotero.Prefs.get("extensions.zotcloud.syncAttachments")) {
+    if (!this.attachmentSync || !getPref("syncAttachments")) {
       return { failed: 0, total: 0 };
     }
 
@@ -331,7 +368,7 @@ export class SyncEngine {
    * They never retried them, and a normal sync does not look for them.
    */
   private async queueFilesMissedEarlier(): Promise<void> {
-    if (!this.provider || !Zotero.Prefs.get("extensions.zotcloud.syncAttachments")) return;
+    if (!this.provider || !getPref("syncAttachments")) return;
     const checked = String(Zotero.Prefs.get(MISSING_CHECKED_PREF) || "").split(",").filter(Boolean);
     if (checked.includes(this.activeKey())) return;
     try {
@@ -422,7 +459,9 @@ export class SyncEngine {
    * Syncs with ALL connected providers sequentially.
    */
   async syncNow(options: { manual?: boolean; retryFailed?: boolean } = {}): Promise<void> {
-    if (options.manual) transferMonitor.resume();
+    if (this._stopped) return;
+    // While a cancelled run is still winding down, resuming would hand it a new token.
+    if (options.manual && !this._isSyncing) transferMonitor.resume();
     if (transferMonitor.paused) {
       log("Automatic sync paused by the user, skipping");
       return;
@@ -687,6 +726,7 @@ export class SyncEngine {
     // 3. Apply cloud-only items locally (items on cloud but not local)
     let appliedFromCloud = 0;
     for (const event of cloudEvents) {
+      this.throwIfStopped();
       const key = event.entityKey;
       if (event.entityType === "item" && !localItemKeys.has(key)) {
         try {
@@ -743,6 +783,7 @@ export class SyncEngine {
           let uploaded = 0;
           transferMonitor.beginRun("Uploading attachments", attachmentEvents.length, false);
           for (const event of attachmentEvents) {
+            this.throwIfStopped();
             try {
               const item = Zotero.Items.getByLibraryAndKey(event.libraryID, event.entityKey);
               if (item) {
@@ -764,6 +805,7 @@ export class SyncEngine {
       // Upload changelog
       const batchSize = 1000;
       for (let i = 0; i < events.length; i += batchSize) {
+        this.throwIfStopped();
         const batch = events.slice(i, i + batchSize);
         const batchId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const remotePath = `${cloudFolder}/changelog/${this.stateManager.deviceId}/${batchId}.json`;
@@ -1172,6 +1214,7 @@ export class SyncEngine {
   }
 
   private async applyRemoteEventForced(event: ChangeEvent): Promise<boolean> {
+    this.throwIfStopped();
     let applyOk = true;
     this.changeTracker.isSyncing = true;
     try {
@@ -1207,7 +1250,7 @@ export class SyncEngine {
     log("Deleting all cloud data...");
 
     try {
-      this.stop();
+      this.stopPeriodicSync();
 
       const runOnProvider = async (conn?: ProviderConnection) => {
         if (conn) {
@@ -1249,6 +1292,7 @@ export class SyncEngine {
       logError("Delete cloud data failed", err);
     } finally {
       this._isSyncing = false;
+      if (this.connections.length > 0) this.startPeriodicSync();
     }
   }
 
@@ -1322,6 +1366,7 @@ export class SyncEngine {
         transferMonitor.beginRun("Uploading attachments", attachmentEvents.length, false);
         for (let i = 0; i < attachmentEvents.length; i++) {
           const event = attachmentEvents[i];
+          this.throwIfStopped();
           try {
             const item = Zotero.Items.getByLibraryAndKey(
               event.libraryID,
@@ -1354,6 +1399,7 @@ export class SyncEngine {
 
       const batchSize = 1000;
       for (let i = 0; i < events.length; i += batchSize) {
+        this.throwIfStopped();
         const batch = events.slice(i, i + batchSize);
         const batchId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const remotePath = `${cloudFolder}/changelog/${this.stateManager.deviceId}/${batchId}.json`;
@@ -1412,9 +1458,9 @@ export class SyncEngine {
     const events: ChangeEvent[] = [];
     const libraryID = Zotero.Libraries.userLibraryID;
 
-    const syncStandaloneNotes = Zotero.Prefs.get("extensions.zotcloud.syncStandaloneNotes");
-    const syncChildNotes = Zotero.Prefs.get("extensions.zotcloud.syncChildNotes");
-    const syncAnnotations = Zotero.Prefs.get("extensions.zotcloud.syncAnnotations");
+    const syncStandaloneNotes = getPref("syncStandaloneNotes");
+    const syncChildNotes = getPref("syncChildNotes");
+    const syncAnnotations = getPref("syncAnnotations");
 
     const items = activeLibraryItems(await Zotero.Items.getAll(libraryID));
     for (const item of items) {
@@ -1673,6 +1719,7 @@ export class SyncEngine {
         const token = transferMonitor.token;
         transferMonitor.beginRun("Uploading attachments", attachmentEvents.length, true);
         for (const event of attachmentEvents) {
+          this.throwIfStopped();
           // Nothing is published yet, so the next sync simply starts over.
           token.throwIfCancelled();
           const item = Zotero.Items.getByLibraryAndKey(
@@ -1695,6 +1742,7 @@ export class SyncEngine {
       if (deleteEvents.length > 0) {
         log(`Processing ${deleteEvents.length} delete events for cloud attachments...`);
         for (const event of deleteEvents) {
+          this.throwIfStopped();
           try {
             const count = await this.attachmentSync.deleteAttachmentByItemKey(event.entityKey);
             if (count > 0) {
@@ -1710,6 +1758,7 @@ export class SyncEngine {
     // Batch events (max 1000 per batch per spec)
     const batchSize = 1000;
     for (let i = 0; i < events.length; i += batchSize) {
+        this.throwIfStopped();
       const batch = events.slice(i, i + batchSize);
       const batchId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const remotePath = `${cloudFolder}/changelog/${deviceId}/${batchId}.json`;
@@ -1854,6 +1903,7 @@ export class SyncEngine {
 
   /** Apply a single remote change event to the local Zotero library */
   private async applyRemoteEvent(event: ChangeEvent): Promise<boolean> {
+    this.throwIfStopped();
     if (event.deviceId === this.stateManager.deviceId) return true;
 
     let applyOk = true;
@@ -1933,7 +1983,7 @@ export class SyncEngine {
         // queue entry is dropped later, whereas a missing entry would never be
         // noticed. The transfer itself runs after all metadata is applied.
         if (event.data.attachmentHash && this.attachmentSync && item.isAttachment() &&
-            Zotero.Prefs.get("extensions.zotcloud.syncAttachments")) {
+            getPref("syncAttachments")) {
           await PendingDownloads.add(
             this.activeKey(), event.libraryID, event.entityKey, event.data.attachmentHash,
           );
@@ -2113,7 +2163,7 @@ export class SyncEngine {
   /** Load saved connection configs (used by hooks.ts to restore providers) */
   static loadConnectionConfigs(): ProviderConnectionConfig[] {
     try {
-      const json = Zotero.Prefs.get("extensions.zotcloud.providers") as string;
+      const json = getPref("providers");
       if (json) {
         const configs = JSON.parse(json) as ProviderConnectionConfig[];
         if (Array.isArray(configs) && configs.length > 0) {
@@ -2123,10 +2173,10 @@ export class SyncEngine {
     } catch { /* parse error */ }
 
     // Migrate from legacy single-provider pref
-    const legacy = Zotero.Prefs.get("extensions.zotcloud.provider") as string;
+    const legacy = getPref("provider");
     if (legacy) {
       const cloudFolder =
-        (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) || "/ZotCloud";
+        getPref("cloudFolderPath") || "/ZotCloud";
       return [{
         key: legacy,
         type: legacy,
@@ -2162,7 +2212,7 @@ export class SyncEngine {
     // Multi-provider: use the active connection's cloud folder
     if (this._activeCloudFolder) return this._activeCloudFolder;
     return (
-      (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) ||
+      getPref("cloudFolderPath") ||
       "/ZotCloud"
     );
   }
@@ -2356,7 +2406,7 @@ export class SyncEngine {
   ): Promise<void> {
     if (!this.provider) return;
 
-    const encrypt = !!Zotero.Prefs.get("extensions.zotcloud.encryptData");
+    const encrypt = !!getPref("encryptData");
     if (encrypt) {
       const password = this.getEncryptionPassword();
       const encrypted = await Encryption.encryptString(jsonData, password);
@@ -2370,7 +2420,7 @@ export class SyncEngine {
   private async encryptedDownload(remotePath: string): Promise<string> {
     if (!this.provider) throw new Error("No provider");
 
-    const encrypt = !!Zotero.Prefs.get("extensions.zotcloud.encryptData");
+    const encrypt = !!getPref("encryptData");
     if (encrypt) {
       try {
         const data = await this.provider.download(remotePath + ".enc");

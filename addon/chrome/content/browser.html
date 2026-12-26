@@ -11,7 +11,7 @@
   --bg-tertiary: #eeeee8;
   --text-primary: #1a1a1a;
   --text-secondary: #6b6b6b;
-  --text-tertiary: #999999;
+  --text-tertiary: #707070;
   --border: #e0e0d8;
   --border-hover: #c0c0b8;
   --blue-50: #E6F1FB;
@@ -29,7 +29,7 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --bg-primary: #1e1e1e; --bg-secondary: #2a2a2a; --bg-tertiary: #333333;
-    --text-primary: #e8e8e8; --text-secondary: #999999; --text-tertiary: #666666;
+    --text-primary: #e8e8e8; --text-secondary: #999999; --text-tertiary: #929292;
     --border: #3a3a3a; --border-hover: #4a4a4a;
     --blue-50: #0C447C; --blue-400: #85B7EB; --blue-600: #B5D4F4;
     --green-400: #5DCAA5; --green-600: #9FE1CB; --green-bg: #085041;
@@ -846,55 +846,47 @@ function buildPagination(total, pageSize, currentPage, onNavigate) {
 }
 
 // --- Authenticated download ---
-async function authenticatedDownload(remotePath, filename, btnElement) {
-  const origText = btnElement ? btnElement.textContent : '';
-  try {
-    if (btnElement) { btnElement.textContent = 'Downloading...'; btnElement.disabled = true; }
-    console.log('[ZotCloud Browser] Downloading: ' + remotePath);
-    const blob = await cloudDownloadBlob(remotePath);
-    console.log('[ZotCloud Browser] Blob size: ' + blob.size + ', type: ' + blob.type);
+/** Ask where to save. Returns null if the user gave up. */
+async function chooseSavePath(filename) {
+  const fp = Components.classes['@mozilla.org/filepicker;1']
+    .createInstance(Components.interfaces.nsIFilePicker);
+  const mode = Components.interfaces.nsIFilePicker.modeSave;
+  // Zotero 8 and later want a BrowsingContext, Zotero 7 a window.
+  try { fp.init(window.browsingContext, filename, mode); }
+  catch { fp.init(window, filename, mode); }
+  fp.defaultString = filename;
+  const ext = filename.includes('.') ? filename.split('.').pop() : '';
+  if (ext) fp.defaultExtension = ext;
+  fp.appendFilters(Components.interfaces.nsIFilePicker.filterAll);
+  const rv = await new Promise(resolve => fp.open(resolve));
+  return rv === Components.interfaces.nsIFilePicker.returnOK ||
+    rv === Components.interfaces.nsIFilePicker.returnReplace ? fp.file.path : null;
+}
 
+async function authenticatedDownload(remotePath, filename, btnElement) {
+  const cell = btnElement.parentNode;
+  cell.querySelectorAll('.download-error').forEach(e => e.remove());
+  const label = btnElement.lastChild.textContent;
+  try {
+    // Ask first: the dialog then follows the click, not a long download.
+    const path = await chooseSavePath(filename);
+    if (path === null) return;
+    btnElement.lastChild.textContent = ' \u2026';
+    btnElement.disabled = true;
+    const blob = await cloudDownloadBlob(remotePath);
     if (blob.size === 0) {
       throw new Error('Server returned empty file (0 bytes)');
     }
-
-    // In Zotero chrome:// context, use nsIFilePicker + IOUtils to save
-    if (typeof Components !== 'undefined') {
-      try {
-        const fp = Components.classes['@mozilla.org/filepicker;1']
-          .createInstance(Components.interfaces.nsIFilePicker);
-        fp.init(window, 'Save ' + filename, Components.interfaces.nsIFilePicker.modeSave);
-        fp.defaultString = filename;
-        const ext = filename.includes('.') ? filename.split('.').pop() : '';
-        if (ext) fp.defaultExtension = ext;
-        fp.appendFilters(Components.interfaces.nsIFilePicker.filterAll);
-        const rv = await new Promise(resolve => fp.open(resolve));
-        if (rv === Components.interfaces.nsIFilePicker.returnOK || rv === Components.interfaces.nsIFilePicker.returnReplace) {
-          const arrayBuf = await blob.arrayBuffer();
-          await IOUtils.write(fp.file.path, new Uint8Array(arrayBuf));
-          console.log('[ZotCloud Browser] Saved to: ' + fp.file.path);
-        }
-        if (btnElement) { btnElement.textContent = origText; btnElement.disabled = false; }
-        return;
-      } catch (e) {
-        console.log('[ZotCloud Browser] nsIFilePicker failed: ' + e + ', falling back to blob URL');
-      }
-    }
-
-    // Fallback: blob URL download
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename || remotePath.split('/').pop() || 'download';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(url), 120000);
-    if (btnElement) { btnElement.textContent = origText; btnElement.disabled = false; }
+    await IOUtils.write(path, new Uint8Array(await blob.arrayBuffer()));
   } catch (err) {
     console.error('[ZotCloud Browser] Download error:', err);
-    if (btnElement) { btnElement.textContent = origText; btnElement.disabled = false; }
-    alert('Download failed: ' + (err.message || String(err)) + '\nPath: ' + remotePath);
+    // In the row, not in a dialog: the user may be typing elsewhere by now.
+    const note = h('div', { className: 'download-error', role: 'alert', style: { color: 'var(--red-600)', fontSize: '11px', whiteSpace: 'normal' } },
+      Zotero.ZotCloud.tr('zotcloud-browser-download-failed', { error: err.message || String(err) }));
+    cell.appendChild(note);
+  } finally {
+    btnElement.lastChild.textContent = label;
+    btnElement.disabled = false;
   }
 }
 
@@ -1004,6 +996,8 @@ document.getElementById('btn-connect-provider').addEventListener('click', () => 
   if (key) connectProvider(key);
 });
 document.getElementById('btn-refresh-provider').addEventListener('click', loadData);
+
+Zotero?.ZotCloud?.initBrowserPage?.(document);
 
 // Step 1: Set up provider UI and load saved WebDAV credentials
 const defaultProviderKey = setupProviderUI();
