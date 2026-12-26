@@ -208,3 +208,80 @@ export function fakeDropbox() {
   });
   return { fetch: handle, files, folders, calls, state, put };
 }
+
+/** pCloud answers HTTP 200 with a "result" code. */
+export function fakePCloud(region: "api" | "eapi" = "api") {
+  const files = new Map<string, Uint8Array>();
+  const folders = new Set<string>(["/"]);
+  const calls: Call[] = [];
+  const state = { fail: null as null | ((c: Call) => Response | null) };
+  const ok = (extra: object = {}) => json({ result: 0, ...extra });
+  const error = (result: number, message: string) => json({ result, error: message });
+  const parentOf = (p: string) => p.slice(0, p.lastIndexOf("/")) || "/";
+  const info = (path: string) => ({
+    name: path.split("/").pop(), isfolder: folders.has(path), size: files.get(path)?.length ?? 0,
+    fileid: [...files.keys()].indexOf(path),
+  });
+
+  const handle = vi.fn(async (input: string, init: any = {}) => {
+    const call = { method: init.method || "GET", url: input, headers: init.headers || {}, body: init.body };
+    calls.push(call);
+    const injected = state.fail?.(call);
+    if (injected) return injected;
+    const url = new URL(input);
+    if (url.hostname === "content.pcloud.com") return new Response(files.get(decodeURIComponent(url.pathname)) as BodyInit);
+    if (url.hostname !== `${region}.pcloud.com` || call.headers.Authorization !== "Bearer t") {
+      return error(2000, "Log in failed.");
+    }
+    const method = url.pathname.slice(1);
+    const path = url.searchParams.get("path") ?? "";
+    switch (method) {
+      case "userinfo": return ok({ quota: 100, usedquota: 1 });
+      case "createfolderifnotexists":
+        if (!folders.has(parentOf(path))) return error(2002, "A component of parent directory does not exist.");
+        folders.add(path);
+        return ok();
+      case "uploadfile": {
+        if (!folders.has(path)) return error(2005, "Directory does not exist.");
+        const boundary = call.headers["Content-Type"].split("boundary=")[1];
+        const raw: Uint8Array = call.body;
+        const all = str(raw);
+        const head = all.slice(0, all.indexOf("\r\n\r\n") + 4);
+        const filename = /filename="([^"]*)"/.exec(head)![1];
+        const start = bytes(head).length;
+        const data = raw.slice(start, raw.length - bytes(`\r\n--${boundary}--\r\n`).length);
+        const target = `${path === "/" ? "" : path}/${filename}`;
+        files.set(target, data);
+        return ok({ metadata: [info(target)] });
+      }
+      case "getfilelink":
+        return files.has(path)
+          ? ok({ hosts: ["content.pcloud.com"], path: encodeURI(path).replace(/#/g, "%23").replace(/\?/g, "%3F") })
+          : error(2009, "File not found.");
+      case "listfolder":
+        if (!folders.has(path)) return error(2005, "Directory does not exist.");
+        return ok({ metadata: { contents: [...folders, ...files.keys()]
+          .filter(p => p !== "/" && p !== path && parentOf(p) === path).map(info) } });
+      case "stat":
+        return files.has(path) || folders.has(path) ? ok({ metadata: info(path) }) : error(2009, "File not found.");
+      case "deletefile":
+        return files.delete(path) ? ok() : error(2009, "File not found.");
+      case "deletefolderrecursive":
+        if (!folders.has(path)) return error(2005, "Directory does not exist.");
+        for (const p of [...files.keys()]) if (p.startsWith(path + "/")) files.delete(p);
+        for (const p of [...folders]) if (p === path || p.startsWith(path + "/")) folders.delete(p);
+        return ok();
+      case "renamefile": {
+        const from = url.searchParams.has("fileid")
+          ? [...files.keys()][Number(url.searchParams.get("fileid"))] : path;
+        const data = files.get(from);
+        if (!data) return error(2009, "File not found.");
+        files.delete(from);
+        files.set(url.searchParams.get("topath")!, data);
+        return ok();
+      }
+      default: return error(1, "unknown method");
+    }
+  });
+  return { fetch: handle, files, folders, calls, state };
+}
