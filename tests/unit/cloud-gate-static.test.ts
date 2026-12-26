@@ -169,6 +169,12 @@ describe("no way around the gate", () => {
   });
 });
 
+it("what the Cloud Browser calls on the add-on is there", () => {
+  const called = [...read("addon/chrome/content/browser.html").matchAll(/Zotero\.ZotCloud\.(\w+)\(/g)].map(m => m[1]);
+  expect(called).toContain("openWebDAVFolder");
+  for (const name of called) expect(read("src/hooks.ts")).toMatch(new RegExp(`\\.${name} = `));
+});
+
 describe("texts", () => {
   it("Romanian counts in its three forms", () => {
     const text = read("addon/locale/ro-RO/zotcloud-encryption.ftl");
