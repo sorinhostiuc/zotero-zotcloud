@@ -192,7 +192,7 @@ export class WebDAVProvider implements CloudProvider {
     const own = slot(this.key);
     if (own === SHARED && !(await separatePCloud())) {
       throw new Error("pCloud (WebDAV) still uses the same saved password, which cannot be read or saved now. " +
-        "Unlock Zotero's password store and try again.");
+        "Unlock Zotero's password store and try again, or disconnect pCloud (WebDAV) first.");
     }
     const previous = pref(`${own.prefs}.url`);
     // What stays stored if saving fails is still the previous server's password.

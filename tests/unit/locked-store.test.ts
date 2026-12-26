@@ -93,11 +93,93 @@ describe("locked password store (C-01)", () => {
     expect(secretPrefs()).toEqual([]);
   });
 
-  it("asks for the primary password only through unlockStore()", async () => {
-    const { unlockStore } = await credentials();
+});
+
+describe.each([7, 10, 11] as const)("locked and empty store on Zotero %i (C-09)", (version) => {
+  beforeEach(() => {
+    useLogins(version);
     logins.isLoggedIn = false;
+  });
+
+  it("asks once on a user action although nothing is stored", async () => {
+    const { unlockStore } = await credentials();
+    expect(await unlockStore()).toBe("open");
+    expect(logins.dialogs).toBe(1);
+    expect(logins.isLoggedIn).toBe(true);
+    expect(await unlockStore()).toBe("open");
+    expect(logins.dialogs).toBe(1);
+  });
+
+  it("saves a connection made in that state, across a restart", async () => {
+    await (await credentials()).unlockStore();
+    await connect("webdav", "https://nas.example", "nas", "SECRET-nas");
+    await restart();
+    logins.isLoggedIn = false;
+    const sent = network();
+    await expect((await restored("webdav")).list("/")).rejects.toThrow(/locked/);
+    await (await credentials()).unlockStore();
+    await (await restored("webdav")).list("/");
+    expect(sent).toEqual([{ url: "https://nas.example/", login: "nas:SECRET-nas" }]);
+  });
+
+  it("keeps everything when the dialog is cancelled, and asks again next time", async () => {
+    const { storeTokens, removeTokens } = await oauth();
+    const { unlockStore } = await credentials();
+    await storeTokens("Dropbox", token("held"));
+    logins.answer = "cancel";
+    expect(await unlockStore()).toBe("cancelled");
+    expect(logins.dialogs).toBe(1);
+    expect(await notices()).toContainEqual(expect.stringMatching(/still locked/));
+    logins.answer = "accept";
+    expect(await unlockStore()).toBe("open");
+    expect(logins.dialogs).toBe(2);
+    expect(logins.all()).toHaveLength(1); // what memory held is now saved
+    await removeTokens("Dropbox");
+  });
+
+  it("never asks from background work", async () => {
+    const { storeTokens, loadTokens, removeTokens } = await oauth();
+    const { settleSecrets } = await credentials();
+    await storeTokens("Dropbox", token("x"));
+    await loadTokens("Dropbox");
+    await removeTokens("Dropbox");
+    await settleSecrets();
+    await restart();
+    await expect((await restored("webdav")).authenticate()).rejects.toThrow();
+    expect(logins.dialogs).toBe(0);
+    expect(logins.prompts).toBe(0);
+  });
+});
+
+describe("asking for the primary password (C-09)", () => {
+  beforeEach(() => { logins.isLoggedIn = false; });
+
+  it("falls back to the secret decoder ring without a token API", async () => {
+    const classes = (globalThis as any).Components.classes;
+    delete classes["@mozilla.org/security/pk11tokendb;1"];
+    classes["@mozilla.org/security/sdr;1"] = { getService: () => ({ encryptString: () => logins.ask() }) };
+    expect(await (await credentials()).unlockStore()).toBe("open");
+    expect(logins.dialogs).toBe(1);
+  });
+
+  it("says so when there is no way to ask", async () => {
+    delete (globalThis as any).Components.classes["@mozilla.org/security/pk11tokendb;1"];
+    expect(await (await credentials()).unlockStore()).toBe("unavailable");
+  });
+
+  it("treats a dialog that closes without an error as cancelled", async () => {
+    logins.ask = () => {};
+    expect(await (await credentials()).unlockStore()).toBe("cancelled");
+  });
+
+  it("does not stack a second dialog", async () => {
+    const { unlockStore } = await credentials();
+    let second: Promise<string> | undefined;
+    const ask = logins.ask;
+    logins.ask = () => { second ??= unlockStore(); ask(); };
     await unlockStore();
-    expect(logins.prompts).toBeGreaterThan(0);
+    await second;
+    expect(logins.dialogs).toBe(1);
   });
 });
 
@@ -187,6 +269,19 @@ describe("Disconnect with the store closed (C-03)", () => {
     await vi.waitFor(() => expect(logins.all()).toEqual([]));
     expect((await credentials()).removalPending()).toBe(false);
     expect(await notices()).toEqual([]);
+  });
+
+  it("does not delete the sign-in that replaced it", async () => {
+    const first = await oauth();
+    await first.storeTokens("Dropbox", token("old"));
+    logins.isLoggedIn = false;
+    await first.removeTokens("Dropbox");
+    await first.storeTokens("Dropbox", token("new"));
+    logins.isLoggedIn = true;
+    observers.get("passwordmgr-crypto-login").observe();
+    await (await credentials()).settleSecrets();
+    expect((await first.loadTokens("Dropbox"))?.accessToken).toBe("access-new");
+    expect((await credentials()).removalPending()).toBe(false);
   });
 
   it("still deletes it at the next start", async () => {

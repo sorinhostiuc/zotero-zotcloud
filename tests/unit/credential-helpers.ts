@@ -10,19 +10,30 @@ export function fakeLogins(version: 7 | 10 | 11, broken = false) {
     /** Calls made while locked: each one would have opened the unlock dialog. */
     prompts: 0,
     broken,
+    /** What the user does with the unlock dialog, and how often it appeared. */
+    answer: "accept" as "accept" | "cancel",
+    dialogs: 0,
   };
   const check = () => {
     if (!self.isLoggedIn) { self.prompts++; throw new Error("cancelled"); }
     if (self.broken) throw new Error("unavailable");
   };
   const find = (origin: string, realm: string | null | undefined) => {
-    check();
-    return logins.filter(l => l.origin === origin && (realm === undefined || l.httpRealm === realm));
+    const found = logins.filter(l => l.origin === origin && (realm === undefined || l.httpRealm === realm));
+    // Gecko decrypts what matches: with nothing stored it asks nothing.
+    if (found.length || self.broken) check();
+    return found;
   };
   const add = (l: any) => { check(); logins.push(l); };
   const remove = (l: any) => { check(); logins = logins.filter(x => x !== l); };
   const modify = (a: any, b: any) => { check(); logins[logins.indexOf(a)] = b; };
   const gone = () => { throw new Error("is not a function"); };
+  self.ask = () => {
+    if (self.isLoggedIn) return;
+    self.dialogs++;
+    if (self.answer === "cancel") throw new Error("NS_ERROR_FAILURE");
+    self.isLoggedIn = true;
+  };
   return Object.assign(self, {
     searchLoginsAsync: async (q: any) => find(q.origin, q.httpRealm),
     addLoginAsync: async (l: any) => add(l),
@@ -43,7 +54,27 @@ export let observers: Map<string, any>;
 export function useLogins(version: 7 | 10 | 11, broken = false) {
   logins = fakeLogins(version, broken);
   (globalThis as any).Services.logins = logins;
+  const current = logins;
   (globalThis as any).Components.classes = {
+    // Gecko 115 and 140 have the first, Gecko 153 only the second.
+    ...(version === 11
+      ? {
+        "@mozilla.org/security/internalkeytoken;1": {
+          createInstance: () => ({ login: () => current.ask() }),
+        },
+      }
+      : {
+        "@mozilla.org/security/pk11tokendb;1": {
+          getService: () => ({
+            getInternalKeyToken: () => ({
+              login: (force: boolean) => {
+                if (force !== false) throw new Error("must not force a new prompt");
+                current.ask();
+              },
+            }),
+          }),
+        },
+      }),
     "@mozilla.org/login-manager;1": { getService: () => logins },
     "@mozilla.org/login-manager/loginInfo;1": {
       createInstance: () => ({

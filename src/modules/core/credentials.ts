@@ -313,15 +313,70 @@ export async function settleSecrets(): Promise<void> {
 }
 
 /**
- * Opens the unlock dialog if the store is locked. Only for something the user
- * has just clicked: background work must never take the focus.
+ * The ways to make Gecko ask for the primary password whatever is stored; a
+ * login search asks nothing when there is no login to decrypt. Each returns the
+ * call that asks, or throws if this version of Zotero does not have it.
  */
-export async function unlockStore(): Promise<void> {
-  if (!isLocked()) return;
+const PASSWORD_DIALOGS: Array<() => () => void> = [
+  // Zotero 7-10 (Gecko 115 and 140)
+  () => {
+    const token = (Components.classes as any)["@mozilla.org/security/pk11tokendb;1"]
+      .getService((Components.interfaces as any).nsIPK11TokenDB).getInternalKeyToken();
+    return () => token.login(false);
+  },
+  // Zotero 11 (Gecko 153)
+  () => {
+    const token = (Components.classes as any)["@mozilla.org/security/internalkeytoken;1"]
+      .createInstance((Components.interfaces as any).nsIPKCS11Token);
+    return () => token.login();
+  },
+  // Any version: encrypting anything needs the key
+  () => {
+    const ring = (Components.classes as any)["@mozilla.org/security/sdr;1"]
+      .getService((Components.interfaces as any).nsISecretDecoderRing);
+    return () => ring.encryptString("ZotCloud");
+  },
+];
+
+let asking = false;
+
+export type Unlock = "open" | "cancelled" | "unavailable";
+
+export const STILL_LOCKED =
+  "Zotero's password store is still locked, so nothing was saved or changed. Try again to be asked for the password.";
+
+/**
+ * Asks for the primary password, once, if the store is locked. Only for
+ * something the user has just clicked: background work must never take the
+ * focus. "unavailable" means this Zotero offers no way to ask.
+ */
+export async function unlockStore(): Promise<Unlock> {
+  if (!isLocked()) return "open";
+  // A second click while the dialog is up must not stack another one.
+  if (asking || (Services as any).logins.uiBusy) return "cancelled";
+  let ask: (() => void) | undefined;
+  for (const dialog of PASSWORD_DIALOGS) {
+    try {
+      ask = dialog();
+      break;
+    } catch { /* not in this version */ }
+  }
+  if (!ask) return "unavailable";
+  asking = true;
   try {
-    await (Services as any).logins.searchLoginsAsync({ origin: ORIGIN });
-  } catch { /* the user cancelled */ }
+    ask();
+  } catch { /* cancelled */ } finally {
+    asking = false;
+  }
+  if (isLocked()) {
+    transferMonitor.notice(
+      LOCKED_NOTICE,
+      "Zotero's password store is still locked. Choose Tools > ZotCloud - Sync Now to be asked again.",
+    );
+    return "cancelled";
+  }
   await settleSecrets();
+  return "open";
 }
 
 /** Move every secret still in a preference to the password manager. */

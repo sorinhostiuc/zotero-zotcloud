@@ -11,7 +11,7 @@ import {
 } from "../providers/factory";
 import { WebDAVProvider, webdavPassword, webdavSettings } from "../providers/webdav";
 import {
-  getSecret, removalPending, searchLogins, SECRETS, setSecret, unlockStore,
+  getSecret, removalPending, searchLogins, SECRETS, setSecret, STILL_LOCKED, unlockStore,
 } from "../core/credentials";
 import { transferMonitor } from "../core/transfer-monitor";
 import { log, logError } from "../utils/logger";
@@ -449,6 +449,11 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
     importBtn.style.marginBottom = "8px";
     form.appendChild(importBtn);
     importBtn.addEventListener("click", async () => {
+      if ((await unlockStore()) === "cancelled") {
+        statusDiv.textContent = STILL_LOCKED;
+        statusDiv.style.color = "#a32d2d";
+        return;
+      }
       const zotCreds = await loadZoteroWebDAVCredentials();
       if (zotCreds) {
         urlInput.value = zotCreds.url;
@@ -495,7 +500,6 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
     try {
       statusDiv.textContent = "Testing...";
       statusDiv.style.color = "#6b6b6b";
-      await unlockStore();
       await provider.authenticate();
       statusDiv.textContent = "Connection successful!";
       statusDiv.style.color = "#0f6e56";
@@ -527,8 +531,9 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
     try {
       statusDiv.textContent = "Connecting...";
       statusDiv.style.color = "#6b6b6b";
+      // Asked before the first save, or it would only last until Zotero closes
+      if ((await unlockStore()) === "cancelled") throw new Error(STILL_LOCKED);
       // Nothing is saved unless the server accepts these values
-      await unlockStore();
       await provider.authenticate();
       await provider.persist();
       const cloudFolder = folderInput.value || "/ZotCloud";
@@ -704,9 +709,9 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
       statusDiv.textContent = "Opening browser for authorization...";
       statusDiv.style.color = "#6b6b6b";
 
+      if ((await unlockStore()) === "cancelled") throw new Error(STILL_LOCKED);
       Zotero.Prefs.set(idPref, clientId);
       if (config.needsSecret && clientSecretInput) {
-        await unlockStore();
         previousSecret = await getSecret(clientSecretName(type));
         secretChanged = true;
         await setSecret(clientSecretName(type), clientSecretInput.value.trim());

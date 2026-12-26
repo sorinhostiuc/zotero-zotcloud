@@ -115,8 +115,84 @@ it("tells the user when Disconnect has to wait for the unlock", async () => {
   document.body.innerHTML = '<div id="zotcloud-settings-root"></div>';
   const { initPreferences } = await import("../../src/modules/ui/preferences");
   initPreferences(document);
-  logins.isLoggedIn = false; // the user cancels the unlock dialog
+  logins.isLoggedIn = false;
+  logins.answer = "cancel";
   button(document, "Disconnect").click();
   await settled();
   expect(document.body.textContent).toContain("removed as soon as you unlock it");
+});
+
+describe("connecting with a locked, empty store (C-09)", () => {
+  async function filled() {
+    logins.isLoggedIn = false;
+    const made = await webdavForm();
+    made.fill("https://dav.example");
+    return made;
+  }
+
+  it("asks once and saves the sign-in", async () => {
+    const { form } = await filled();
+    button(form, "Connect").click();
+    await settled();
+    expect(logins.dialogs).toBe(1);
+    expect(logins.all().map((l: any) => l.password)).toEqual(["SECRET-form"]);
+  });
+
+  it("saves nothing on Cancel, says why, and can be tried again", async () => {
+    const { form, status } = await filled();
+    logins.answer = "cancel";
+    button(form, "Connect").click();
+    await settled();
+    expect(logins.dialogs).toBe(1);
+    expect(status()).toMatch(/still locked, so nothing was saved/);
+    expect([...prefs]).toEqual([]);
+    expect(requests).toEqual([]);
+    expect(engine.addProvider).not.toHaveBeenCalled();
+    expect(form.querySelectorAll("input")[2].value).toBe("SECRET-form");
+
+    logins.answer = "accept";
+    button(form, "Connect").click();
+    await settled();
+    expect(logins.dialogs).toBe(2);
+    expect(logins.all()).toHaveLength(1);
+    expect(engine.addProvider).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks before importing Zotero's own password, and says why on Cancel", async () => {
+    logins.isLoggedIn = false;
+    logins.answer = "cancel";
+    const { form, status } = await webdavForm();
+    button(form, "Import from Zotero").click();
+    await settled();
+    expect(logins.dialogs).toBe(1);
+    expect(status()).toMatch(/still locked/);
+  });
+
+  it("does not ask for Test Connection, which saves nothing", async () => {
+    const { form } = await filled();
+    button(form, "Test Connection").click();
+    await settled();
+    expect(logins.dialogs).toBe(0);
+  });
+
+  it("asks before an OAuth connect and changes nothing on Cancel", async () => {
+    logins.isLoggedIn = false;
+    logins.answer = "cancel";
+    prefs.set(P + "dropbox.clientId", "before");
+    document.body.innerHTML = '<div id="zotcloud-settings-root"></div>';
+    const { initPreferences } = await import("../../src/modules/ui/preferences");
+    initPreferences(document);
+    [...document.querySelectorAll<HTMLElement>(".zotcloud-dropdown > div:last-child > div")]
+      .find(e => e.textContent === "Dropbox (OAuth)")!.click();
+    button(document.querySelector(".zotcloud-provider-list")!, "Connect").click();
+    const form = document.getElementById("zotcloud-oauth-config")!;
+    form.querySelector("input")!.value = "typed";
+    button(form, "Authenticate & Connect").click();
+    await settled();
+    expect(logins.dialogs).toBe(1);
+    expect(form.textContent).toContain("still locked");
+    expect(prefs.get(P + "dropbox.clientId")).toBe("before");
+    expect(engine.addProvider).not.toHaveBeenCalled();
+    expect(button(form, "Authenticate & Connect").disabled).toBe(false);
+  });
 });
