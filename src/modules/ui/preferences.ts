@@ -18,7 +18,9 @@ import { log, logError } from "../utils/logger";
 import { getPref } from "../utils/prefs";
 import { localizeForm, tr } from "../utils/l10n";
 import { transferMonitor } from "../core/transfer-monitor";
+import { say } from "../crypto/messages";
 import { confirmPlan, ConfirmPlan } from "./confirm-plan";
+import { encryptionForm, encryptionStatus } from "./encryption-settings";
 import { appendFileActions, prepareDelete, preparePush } from "./file-actions";
 import { actionOutcome } from "./outcome";
 
@@ -104,7 +106,8 @@ function buildPlan(
       provider: getProviderLabel(c.key as ProviderType) || c.provider.getName(),
       folder: c.cloudFolder,
     })),
-    summary: tr(`zotcloud-confirm-${kind}-summary`),
+    summary: tr(`zotcloud-confirm-${kind}-summary`) +
+      (kind === "disconnect" && connections.some(c => c.provider.encrypted) ? ` ${say("zotcloud-enc-disconnect-note")}` : ""),
     groups: groups.filter(group => group.names.length > 0),
     irreversible: tr(`zotcloud-confirm-${kind}-irreversible`),
   };
@@ -285,6 +288,9 @@ function buildProviderSection(doc: Document, syncEngine: SyncEngine): HTMLElemen
   const container = el(doc, "div");
   container.className = "zotcloud-provider-list";
 
+  const showConnectionForm = (type: ProviderType, encryptedFolder = "") =>
+    (isWebDAVProvider(type) ? showWebDAVConfig : showOAuthConfig)(doc, container, syncEngine, type, encryptedFolder);
+
   // Show ALL connected providers (multi-provider support)
   const connections = syncEngine.getConnections();
 
@@ -303,6 +309,14 @@ function buildProviderSection(doc: Document, syncEngine: SyncEngine): HTMLElemen
     if (isWebDAVProvider(conn.key as ProviderType)) {
       info.appendChild(httpHint(doc, webdavSettings(conn.key).url));
     }
+
+    info.appendChild(encryptionStatus(doc, conn, {
+      changed: () => {
+        initPreferences(doc);
+        syncEngine.syncNow({ manual: true }).catch(err => logError("Sync failed", err));
+      },
+      newFolder: () => showConnectionForm(conn.key as ProviderType, `${conn.cloudFolder.replace(/\/+$/, "")}-encrypted`),
+    }));
 
     const disconnectBtn = doc.createElement("button") as HTMLButtonElement;
     disconnectBtn.textContent = tr("zotcloud-provider-disconnect");
@@ -353,12 +367,7 @@ function buildProviderSection(doc: Document, syncEngine: SyncEngine): HTMLElemen
     const type = selectedProvider as ProviderType;
     if (!type) return;
 
-    if (isWebDAVProvider(type)) {
-      showWebDAVConfig(doc, container, syncEngine, type);
-      return;
-    }
-
-    showOAuthConfig(doc, container, syncEngine, type);
+    showConnectionForm(type);
   });
 
   addRow.appendChild(providerDropdown);
@@ -443,7 +452,7 @@ async function loadZoteroWebDAVCredentials(): Promise<{ url: string; username: s
   }
 }
 
-function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: SyncEngine, providerType: ProviderType = "webdav"): void {
+function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: SyncEngine, providerType: ProviderType = "webdav", encryptedFolder = ""): void {
   const existing = doc.getElementById("zotcloud-webdav-config");
   if (existing) existing.remove();
   // Also remove OAuth config if visible
@@ -528,7 +537,10 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
   form.appendChild(fieldLabel(doc, "Cloud folder path"));
   const folderInput = textInput(doc, (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) || "/ZotCloud", "width:100%;font-size:12px;height:32px;padding:5px 10px;border:1px solid #e0e0d8;border-radius:4px;background-color:#ffffff;color:#1a1a1a;box-sizing:border-box;box-sizing:border-box;margin-bottom:8px;");
   folderInput.placeholder = "/ZotCloud";
+  if (encryptedFolder) folderInput.value = encryptedFolder;
   form.appendChild(folderInput);
+  const encryption = encryptionForm(doc, { ticked: !!encryptedFolder });
+  form.appendChild(encryption.element);
 
   // Import from Zotero button (only for plain WebDAV, not presets)
   if (!preset) {
@@ -616,6 +628,7 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
     }
     connecting.add(providerType);
     connectBtn.disabled = testBtn.disabled = true;
+    let undo: (() => Promise<void>) | null = null;
     try {
       statusDiv.textContent = "Connecting...";
       statusDiv.style.color = "#6b6b6b";
@@ -623,16 +636,22 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
       if ((await unlockStore()) === "cancelled") throw new Error(STILL_LOCKED);
       // Nothing is saved unless the server accepts these values
       await provider.authenticate();
+      const prepared = await encryption.prepare(provider, providerType, folderInput.value || "/ZotCloud");
+      const cloudFolder = prepared.folder;
+      undo = prepared.undo;
       await provider.persist();
-      const cloudFolder = folderInput.value || "/ZotCloud";
-      Zotero.Prefs.set("extensions.zotcloud.cloudFolderPath", cloudFolder);
+      firstSyncError = prepared.warning;
+      // The default for services connected later, which may not be encrypted.
+      if (!prepared.encrypted) Zotero.Prefs.set("extensions.zotcloud.cloudFolderPath", cloudFolder);
       // Multi-provider: add connection (doesn't remove existing providers)
       syncEngine.addProvider(providerType, provider, cloudFolder);
+      undo = null;
       Zotero.Prefs.set("extensions.zotcloud.provider", providerType);
       statusDiv.textContent = "Running initial sync...";
       await firstSync(syncEngine, providerType);
       initPreferences(doc);
     } catch (err) {
+      await undo?.().catch(error => logError("Could not put back the former encryption settings", error));
       statusDiv.textContent = "Failed: " + (err instanceof Error ? err.message : String(err));
       statusDiv.style.color = "#a32d2d";
     } finally {
@@ -695,7 +714,7 @@ const OAUTH_CONFIG: Record<string, { prefPrefix: string; needsSecret: boolean; h
   },
 };
 
-function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: SyncEngine, type: ProviderType): void {
+function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: SyncEngine, type: ProviderType, encryptedFolder = ""): void {
   const existing = doc.getElementById("zotcloud-oauth-config");
   if (existing) existing.remove();
   // Also remove WebDAV config if visible
@@ -758,6 +777,10 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
 
   // Buttons
   const btnRow = el(doc, "div", "display:flex;gap:8px;align-items:center;");
+  const encryption = encryptionForm(doc, {
+    ownFolder: (encryptedFolder || getPref("cloudFolderPath") || "/ZotCloud").replace(/-encrypted$/, ""), ticked: !!encryptedFolder,
+  });
+  form.appendChild(encryption.element);
   const connectBtn = styledButton(doc, "Authenticate & Connect", true);
   const helpLink = el(doc, "a", "font-size:11px;color:#185fa5;cursor:pointer;text-decoration:underline;", "Open developer console");
   (helpLink as HTMLAnchorElement).href = "#";
@@ -791,6 +814,7 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
     let previousSecret: string | null = null;
     let secretChanged = false;
     let signedIn = false;
+    let undo: (() => Promise<void>) | null = null;
 
     try {
       connectBtn.textContent = "Connecting...";
@@ -810,15 +834,19 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
       await provider.authenticate({ interactive: true });
       signedIn = true;
       // Multi-provider: add connection (doesn't remove existing providers)
-      const cloudFolder =
-        (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) || "/ZotCloud";
-      syncEngine.addProvider(type, provider, cloudFolder);
+      const prepared = await encryption.prepare(provider, type,
+        (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) || "/ZotCloud");
+      undo = prepared.undo;
+      syncEngine.addProvider(type, provider, prepared.folder);
+      undo = null;
+      firstSyncError = prepared.warning;
       Zotero.Prefs.set("extensions.zotcloud.provider", type);
 
       statusDiv.textContent = "Running initial sync...";
       await firstSync(syncEngine, type);
       initPreferences(doc);
     } catch (err) {
+      await undo?.().catch(error => logError("Could not put back the former encryption settings", error));
       if (!signedIn) {
         Zotero.Prefs.set(idPref, previousId);
         if (secretChanged) await setSecret(clientSecretName(type), previousSecret || "");
@@ -886,31 +914,21 @@ function buildSyncOptions(doc: Document, syncEngine: SyncEngine): HTMLElement {
     { pref: "syncAnnotations", label: tr("zotcloud-settings-sync-annotations") },
     { pref: "syncOnStartup", label: tr("zotcloud-settings-sync-on-startup") },
     { pref: "syncOnChange", label: tr("zotcloud-settings-sync-on-change") },
-    { pref: "encryptData", label: tr("zotcloud-settings-encrypt") },
   ];
 
   const cbGroup = el(doc, "div");
   cbGroup.className = "zotcloud-checkbox-group";
-  // Encryption is not implemented yet: say so instead of showing a ticked box.
-  const encryptionNote = el(doc, "div", "font-size:11px;color:#a32d2d;");
+  // Chosen when a folder is connected; the former option encrypted nothing.
+  const encryptionNote = el(doc, "div", "font-size:11px;color:#6b6b6b;", say("zotcloud-enc-option-note"));
   encryptionNote.id = "zotcloud-encryption-note";
-  encryptionNote.setAttribute("role", "alert");
-  if (getPref("encryptData")) encryptionNote.textContent = tr("zotcloud-encryption-unavailable");
 
   for (const cb of checkboxes) {
     const label = doc.createElement("label");
     const input = doc.createElement("input") as HTMLInputElement;
     input.type = "checkbox";
     input.id = `zotcloud-option-${cb.pref}`;
-    input.checked = cb.pref !== "encryptData" && !!getPref(cb.pref);
+    input.checked = !!getPref(cb.pref);
     input.addEventListener("change", () => {
-      if (cb.pref === "encryptData") {
-        input.checked = false;
-        Zotero.Prefs.set("extensions.zotcloud.encryptData", false);
-        transferMonitor.clearNotice("encryption");
-        encryptionNote.textContent = tr("zotcloud-encryption-unavailable");
-        return;
-      }
       Zotero.Prefs.set(`extensions.zotcloud.${cb.pref}`, input.checked);
     });
     label.appendChild(input);

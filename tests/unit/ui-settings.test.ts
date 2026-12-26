@@ -240,16 +240,12 @@ describe("settings window", () => {
     expect(actions.pushToCloud).not.toHaveBeenCalled();
   });
 
-  it("the encryption box refuses with an explanation", () => {
+  it("the option that encrypted nothing is gone, with a hint where encryption is chosen", () => {
     set("encryptData", true);
     render();
-    const box = document.getElementById("zotcloud-option-encryptData") as HTMLInputElement;
-    const note = document.getElementById("zotcloud-encryption-note")!;
-    expect(box.checked).toBe(false);
-    box.click();
-    expect(box.checked).toBe(false);
-    expect(note.textContent).toContain("not available yet");
-    expect(getPref("encryptData")).toBe(false);
+    expect(document.getElementById("zotcloud-option-encryptData")).toBeNull();
+    expect(document.getElementById("zotcloud-encryption-note")!.textContent).toBe("zotcloud-enc-option-note");
+    expect(getPref("encryptData")).toBe(true); // still to be decided, on the card of the connection
   });
 
   it("shows the stored 'Manual only' and 'No limit' and the defaults (E-13)", () => {

@@ -5,6 +5,7 @@ import { SyncEngine, ProviderConnectionConfig } from "./modules/core/sync-engine
 import { initToolbar } from "./modules/ui/toolbar";
 import { initPreferences } from "./modules/ui/preferences";
 import { transferMonitor } from "./modules/core/transfer-monitor";
+import { openWebDAVFolder } from "./modules/ui/browser-connection";
 import { initProgressWindow, openProgressWindow, closeProgressWindow } from "./modules/ui/progress-window";
 import { closeConflictsWindow, initConflictsWindow, openConflictsWindow } from "./modules/ui/conflicts-window";
 import { CloudProvider } from "./modules/providers/provider";
@@ -16,7 +17,7 @@ import {
   webdavSettings,
 } from "./modules/providers/webdav";
 import { createProvider, isWebDAVProvider, ProviderType } from "./modules/providers/factory";
-import { disposeCredentials, unlockStore } from "./modules/core/credentials";
+import { connectionNotice, disposeCredentials, unlockStore } from "./modules/core/credentials";
 import { log, logError } from "./modules/utils/logger";
 import { errorMessage } from "./modules/utils/transfer";
 import { getPref, settleAttachmentLimit, takeNewlyDefaultedOptions } from "./modules/utils/prefs";
@@ -86,6 +87,8 @@ async function onStartup() {
     // The Cloud Browser asks for the login here, so it never travels in a URL.
     (Zotero.ZotCloud as any).getWebDAVLogin = async (key: string) =>
       ({ ...webdavSettings(key), password: await webdavPassword(key) });
+    (Zotero.ZotCloud as any).openWebDAVFolder = (login: Parameters<typeof openWebDAVFolder>[1]) =>
+      openWebDAVFolder(syncEngine, login);
     // Move secrets left in preferences to the password manager
     await prepareCredentials()
       .catch(err => logError("Could not prepare the saved sign-ins", err));
@@ -117,9 +120,6 @@ function announceSettings(): void {
   if (defaulted.length) {
     const options = defaulted.map(name => tr(`zotcloud-option-${name}`)).join(", ");
     transferMonitor.notice("defaults", tr("zotcloud-notice-defaults", { options }), true);
-  }
-  if (getPref("encryptData")) {
-    transferMonitor.notice("encryption", tr("zotcloud-notice-not-encrypted"));
   }
 }
 
@@ -160,7 +160,7 @@ async function restoreProvider(engine: SyncEngine) {
       restoredCount++;
     } catch (err) {
       logError(`Failed to restore provider ${config.key}`, err);
-      transferMonitor.notice(`sync:${config.key}`, `${config.key}: ${errorMessage(err)}`);
+      connectionNotice(config.key, err);
       // Don't clear the saved provider — user can reconnect manually
     }
   }
@@ -209,7 +209,7 @@ async function signIn(provider: CloudProvider, key: string): Promise<void> {
     await provider.authenticate();
   } catch (err) {
     logError(`${key} is not signed in yet`, err);
-    transferMonitor.notice(`sync:${key}`, `${key}: ${errorMessage(err)}`);
+    connectionNotice(key, err);
   }
 }
 

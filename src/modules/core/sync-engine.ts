@@ -1,4 +1,4 @@
-import { upgradeSecrets } from "./credentials";
+import { connectionNotice, upgradeSecrets } from "./credentials";
 import { CloudManifest, ConflictChoice, ConflictRecord } from "./types";
 import { StateManager } from "./state-manager";
 import { CloudChanges, CloudLog, PreparedSnapshot, Remote } from "./cloud-log";
@@ -23,7 +23,7 @@ import { normalizeCloudFolder } from "../utils/remote-path";
 import { TransferCancelledError, transferMonitor } from "./transfer-monitor";
 import { activeLibraryItems } from "./snapshot";
 import { CloudProvider } from "../providers/provider";
-import { Encryption } from "../crypto/encryption";
+import { CloudGate, gated } from "../providers/cloud-gate";
 import { debounce } from "../utils/debounce";
 import { log, logError } from "../utils/logger";
 import { errorMessage } from "../utils/transfer";
@@ -37,7 +37,7 @@ import { tr } from "../utils/l10n";
  */
 export interface ProviderConnection {
   key: string;
-  provider: CloudProvider;
+  provider: CloudGate;
   cloudFolder: string;
   attachmentSync: AttachmentSync;
   lastSyncedTimestamp: number;
@@ -103,10 +103,12 @@ export class SyncEngine {
   // --- Provider management ---
 
   /** Add a provider connection. If key already exists, replaces it. */
-  addProvider(key: string, provider: CloudProvider, cloudFolder?: string): void {
+  addProvider(key: string, signedIn: CloudProvider, cloudFolder?: string): void {
     const folder = cloudFolder ||
       getPref("cloudFolderPath") ||
       "/ZotCloud";
+    // From here on nobody reaches the provider except through the gate.
+    const provider = gated(signedIn, key, folder);
 
     // Remove existing connection with same key
     this.connections = this.connections.filter(c => c.key !== key);
@@ -365,7 +367,7 @@ export class SyncEngine {
       throw new TransferCancelledError(`Cancelled: ${run.total - run.done} of ${run.total} files not downloaded`);
     }
     if (run.stoppedBy) {
-      transferMonitor.notice(`sync:${conn.key}`, `${conn.key}: ${errorMessage(run.stoppedBy)}`);
+      connectionNotice(conn.key, run.stoppedBy);
     }
     if (run.done < run.total) throw new Error(`${run.total - run.done}/${run.total} attachments could not be downloaded`);
   }
@@ -611,7 +613,7 @@ export class SyncEngine {
         } catch (err) {
           if (err instanceof TransferCancelledError) throw err;
           failures.push(conn.key);
-          transferMonitor.notice(`sync:${conn.key}`, `${conn.key}: ${errorMessage(err)}`);
+          connectionNotice(conn.key, err);
           logError(`Sync failed for ${conn.key}`, err);
         }
       }
@@ -1465,48 +1467,5 @@ export class SyncEngine {
 
   private decodeBuffer(data: ArrayBuffer): string {
     return new TextDecoder().decode(data);
-  }
-
-  /** Upload data, encrypting if the preference is enabled */
-  private async encryptedUpload(
-    remotePath: string,
-    jsonData: string,
-  ): Promise<void> {
-    if (!this.provider) return;
-
-    const encrypt = !!getPref("encryptData");
-    if (encrypt) {
-      const password = this.getEncryptionPassword();
-      const encrypted = await Encryption.encryptString(jsonData, password);
-      await this.provider.upload(remotePath + ".enc", encrypted);
-    } else {
-      await this.provider.upload(remotePath, jsonData);
-    }
-  }
-
-  /** Download data, decrypting if encrypted */
-  private async encryptedDownload(remotePath: string): Promise<string> {
-    if (!this.provider) throw new Error("No provider");
-
-    const encrypt = !!getPref("encryptData");
-    if (encrypt) {
-      try {
-        const data = await this.provider.download(remotePath + ".enc");
-        const password = this.getEncryptionPassword();
-        return await Encryption.decryptString(data, password);
-      } catch {
-        // Fall through to unencrypted
-      }
-    }
-
-    const data = await this.provider.download(remotePath);
-    return this.decodeBuffer(data);
-  }
-
-  private getEncryptionPassword(): string {
-    const password =
-      (Zotero.Prefs.get("extensions.zotcloud.encryptionPassword") as string) ||
-      this.stateManager.deviceId;
-    return password;
   }
 }

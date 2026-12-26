@@ -186,6 +186,8 @@ export interface CloudProvider {
    * file is read again and compared just before the write.
    */
   readonly atomicVersions: boolean;
+  /** Names on the server say nothing: patterns for folders and file names are pointless there. */
+  readonly encrypted?: boolean;
 
   /** Read a file with a token for writeVersioned(). Throws NotFoundError. */
   readVersioned(path: string): Promise<VersionedData>;

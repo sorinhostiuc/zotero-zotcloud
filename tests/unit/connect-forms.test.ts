@@ -27,6 +27,7 @@ beforeEach(() => {
   Zotero.HTTP = {
     request: async (_m: string, url: string) => {
       requests.push(url);
+      if (url.endsWith("/encryption.json")) return { status: 404, responseText: "" };
       return { status: 207, responseText: "<multistatus xmlns='DAV:'/>" };
     },
   };
@@ -197,5 +198,119 @@ describe("connecting with a locked, empty store (C-09)", () => {
     expect(prefs.get(P + "dropbox.clientId")).toBe("before");
     expect(engine.addProvider).not.toHaveBeenCalled();
     expect(button(form, "Authenticate & Connect").disabled).toBe(false);
+  });
+});
+
+describe("encryption in the connection form", () => {
+  it("an encrypted folder is not connected without its passphrase, and nothing is saved", async () => {
+    const { createHeader } = await import("../../src/modules/crypto/format");
+    const { text } = await createHeader("patru cuvinte fara legatura");
+    const request = (globalThis as any).Zotero.HTTP.request;
+    (globalThis as any).Zotero.HTTP.request = async (m: string, url: string, o: any) => {
+      if (!url.endsWith("/encryption.json")) return request(m, url, o);
+      const response = new TextEncoder().encode(text).buffer;
+      return { status: 200, response, responseText: text, getResponseHeader: () => null };
+    };
+    const { form, fill, status } = await webdavForm();
+    fill("https://dav.example");
+    button(form, "Connect").click();
+    await vi.waitFor(() => expect(status()).toContain("zotcloud-enc-needs-passphrase"));
+    expect(engine.addProvider).not.toHaveBeenCalled();
+    expect(logins.all()).toEqual([]);
+    expect((document.getElementById("zotcloud-encrypt-folder") as HTMLInputElement).checked).toBe(true);
+  });
+
+  it.each([["webdav", "zotcloud-webdav-config"], ["dropbox", "zotcloud-oauth-config"]])(
+    "the second choice on the card of %s opens its form for a new encrypted folder", async (key, id) => {
+      prefs.set(P + "encryptData", true);
+      const { gated } = await import("../../src/modules/providers/cloud-gate");
+      engine.connections = [{ key, enabled: true, cloudFolder: "/ZotCloud", lastSyncedTimestamp: 0,
+        provider: gated({ getName: () => key } as any, key, "/ZotCloud") }];
+      await webdavForm().catch(() => null); // draws the settings
+      button(document, "zotcloud-enc-choice-new-folder").click();
+      const form = document.getElementById(id)!;
+      expect(form.querySelector<HTMLInputElement>("#zotcloud-encrypt-folder")!.checked).toBe(true);
+      expect([...form.querySelectorAll("input")].map(i => i.value)).toContain("/ZotCloud-encrypted");
+      expect(prefs.get(P + "encryptData")).toBe(true);
+    });
+
+  it.each([false, true])("the OAuth form makes the encrypted folder before it connects, and forgets it if that fails (%s)", async (fails) => {
+    const { DropboxProvider } = await import("../../src/modules/providers/dropbox");
+    const { MemoryCloud } = await import("./crypto-cloud");
+    const errors = await import("../../src/modules/utils/errors");
+    const cloud = new MemoryCloud();
+    const provider = cloud.provider({ errors });
+    for (const name of ["authenticate", "upload", "delete", "list", "mkdir", "writeVersioned", "readVersioned", "download"] as const) {
+      vi.spyOn(DropboxProvider.prototype, name).mockImplementation(provider[name]);
+    }
+    prefs.set(P + "encryptData", true);
+    const { gated } = await import("../../src/modules/providers/cloud-gate");
+    engine.connections = [{ key: "dropbox", enabled: true, cloudFolder: "/ZotCloud", lastSyncedTimestamp: 0,
+      provider: gated(provider, "dropbox", "/ZotCloud") }];
+    await webdavForm().catch(() => null);
+    button(document, "zotcloud-enc-choice-new-folder").click();
+    const form = document.getElementById("zotcloud-oauth-config")!;
+    form.querySelector<HTMLInputElement>("input")!.value = "client";
+    for (const id of ["zotcloud-passphrase", "zotcloud-passphrase-again"]) {
+      form.querySelector<HTMLInputElement>(`#${id}`)!.value = "patru cuvinte fara legatura";
+    }
+    if (fails) engine.addProvider.mockImplementation(() => { throw new Error("not saved"); });
+    button(form, "Authenticate & Connect").click();
+    await vi.waitFor(() => expect(engine.addProvider).toHaveBeenCalledTimes(1), 5000);
+    expect(engine.addProvider.mock.calls[0][2]).toBe("/ZotCloud-encrypted");
+    if (fails) await vi.waitFor(() => expect(form.textContent).toContain("not saved"), 5000);
+    expect(prefs.has(P + "encryption.dropbox")).toBe(!fails);
+    expect(cloud.paths()).toEqual(["/ZotCloud-encrypted/encryption.json"]);
+    vi.restoreAllMocks();
+  });
+
+  async function connectEncrypted(persist: () => Promise<void>) {
+    const { WebDAVProvider } = await import("../../src/modules/providers/webdav");
+    const { MemoryCloud } = await import("./crypto-cloud");
+    const errors = await import("../../src/modules/utils/errors");
+    const cloud = new MemoryCloud(), provider = cloud.provider({ errors });
+    for (const name of ["authenticate", "upload", "delete", "list", "mkdir", "writeVersioned", "readVersioned", "download"] as const) {
+      vi.spyOn(WebDAVProvider.prototype, name).mockImplementation(provider[name]);
+    }
+    vi.spyOn(WebDAVProvider.prototype, "persist").mockImplementation(persist);
+    const made = await webdavForm();
+    made.fill("https://dav.example");
+    document.getElementById("zotcloud-encrypt-folder")!.click();
+    for (const id of ["zotcloud-passphrase", "zotcloud-passphrase-again"]) {
+      (document.getElementById(id) as HTMLInputElement).value = "patru cuvinte fara legatura";
+    }
+    return made;
+  }
+
+  it("K-01: a connection that cannot be saved leaves the former decision, and says why", async () => {
+    prefs.set(P + "encryption.webdav", JSON.stringify({ state: "plain", folder: "/ZotCloud" }));
+    const { form, status } = await connectEncrypted(async () => { throw new Error("disk full"); });
+    button(form, "Connect").click();
+    await vi.waitFor(() => expect(status()).toContain("disk full"), 5000);
+    expect(JSON.parse(prefs.get(P + "encryption.webdav"))).toEqual({ state: "plain", folder: "/ZotCloud" });
+    expect(engine.addProvider).not.toHaveBeenCalled();
+    vi.restoreAllMocks();
+  });
+
+  it("K-07: an encrypted folder does not become the default for other services", async () => {
+    prefs.set(P + "cloudFolderPath", "/Library");
+    const { form } = await connectEncrypted(async () => {});
+    (form.querySelector('input[placeholder="/ZotCloud"]') as HTMLInputElement).value = "/Secret";
+    button(form, "Connect").click();
+    await vi.waitFor(() => expect(engine.addProvider).toHaveBeenCalled(), 5000);
+    expect(engine.addProvider.mock.calls[0][2]).toBe("/Secret");
+    expect(prefs.get(P + "cloudFolderPath")).toBe("/Library");
+    vi.restoreAllMocks();
+  });
+
+  it("Disconnect says that the passphrase goes too", async () => {
+    engine.connections = [{ key: "dropbox", enabled: true, cloudFolder: "/ZotCloud", lastSyncedTimestamp: 0,
+      provider: { getName: () => "Dropbox", encrypted: true, disconnect: async () => {} } }];
+    document.body.innerHTML = '<div id="zotcloud-settings-root"></div>';
+    const { initPreferences } = await import("../../src/modules/ui/preferences");
+    initPreferences(document);
+    button(document, "Disconnect").click();
+    await settled();
+    expect(document.body.textContent).toContain("zotcloud-enc-disconnect-note");
   });
 });

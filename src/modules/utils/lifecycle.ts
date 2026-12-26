@@ -30,6 +30,7 @@ export const PROVIDER_REQUESTS = [
  */
 export function sealProvider(provider: any): void {
   if (!provider) return;
+  provider.sealWith?.(sealProvider); // the one behind a gate as well
   provider.sealed = true;
   if ("token" in provider) provider.token = null; // only in memory
   for (const name of PROVIDER_REQUESTS) {

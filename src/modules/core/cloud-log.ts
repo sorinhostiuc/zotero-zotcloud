@@ -7,6 +7,7 @@ import { conflictsOf, EntityState, isGone, parseStamp, stateOf } from "./conflic
 import { Incoming, mergeIncoming, Replica, UpgradeInfo } from "./replica";
 import { StateManager } from "./state-manager";
 import { PendingEntity, SyncStore } from "./sync-store";
+import { EncryptedDataError } from "../crypto/errors";
 import { CloudProvider } from "../providers/provider";
 import { log, logError } from "../utils/logger";
 import { ConflictError } from "../utils/errors";
@@ -313,7 +314,8 @@ export class CloudLog {
     let incomplete = false;
     const problem = (name: string, err: unknown) => {
       problems.push(`${name}: ${errorMessage(err)}`);
-      if (!(err instanceof DamagedFileError)) incomplete = true;
+      // Reading a damaged file again cannot help, encrypted or not. It stays where it is.
+      if (!(err instanceof DamagedFileError || err instanceof EncryptedDataError)) incomplete = true;
     };
     const files: string[] = [];
     const logs = await this.logFiles(remote, manifest, all);

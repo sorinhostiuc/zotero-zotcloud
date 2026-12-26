@@ -1,3 +1,4 @@
+import { ENCRYPTED } from "./sealed-world";
 import { describe, it, expect } from "vitest";
 import { Cloud, createClient, FOLDER, LIST } from "./file-world";
 
@@ -42,7 +43,7 @@ describe("erasing an item is owner-aware and keeps the cloud file", () => {
 });
 
 describe("reorganize", () => {
-  it("E-14: reports files it could not move and loses none", async () => {
+  it.skipIf(ENCRYPTED)("E-14: reports files it could not move and loses none", async () => {
     const { cloud, sync } = await world({ [hash]: entry({ itemKeys: ["A"] }) });
     const client = await createClient(cloud, "d");
     client.add("A", "data");
@@ -103,7 +104,7 @@ describe("G-11: names written by 0.1.11", () => {
     return { path: cloud.manifest().files[sha("one")].cloudPath, touched };
   }
 
-  it("stay where they are", async () => {
+  it.skipIf(ENCRYPTED)("stay where they are", async () => {
     const long = "x".repeat(230);
     for (const [journal, title, cloudPath] of [
       ["J. Clin. Oncol.", "T1", "attachments/J. Clin. Oncol./T1.pdf"],
@@ -114,7 +115,7 @@ describe("G-11: names written by 0.1.11", () => {
     ]) expect(await upgraded(journal, title, cloudPath), cloudPath).toEqual({ path: cloudPath, touched: [] });
   });
 
-  it("but a file whose folder is really another one moves, to a name under today's rules", async () => {
+  it.skipIf(ENCRYPTED)("but a file whose folder is really another one moves, to a name under today's rules", async () => {
     const { path } = await upgraded("J. Clin. Oncol.", "T1", "attachments/Lancet/T1.pdf");
     expect(path).toMatch(/^attachments\/J\. Clin\. Oncol\/T1-[0-9a-f]{8}\.pdf$/);
   });

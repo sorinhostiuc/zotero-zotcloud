@@ -1,3 +1,4 @@
+import { sealed } from "../unit/sealed-world";
 import { createRequire } from "node:module";
 import { vi } from "vitest";
 import { oldVersion } from "./legacy";
@@ -308,7 +309,7 @@ function machine(client: Client): any {
     Item, Collection,
     version: "7.0.32",
     log: (text: string) => { client.output.push(text); }, debug() {},
-    Prefs: { get: (name: string) => client.prefs.get(name), set: (name: string, value: any) => client.prefs.set(name, value) },
+    Prefs: { get: (name: string) => client.prefs.get(name), set: (name: string, value: any) => client.prefs.set(name, value), clear: (name: string) => client.prefs.delete(name) },
     DataDirectory: { dir: "/data" },
     DBConnection: class { constructor() { return database(client.syncDB) as any; } },
     DB: database(client.zoteroDB),
@@ -588,17 +589,21 @@ async function load(client: Client): Promise<any> {
   };
   client.app = app;
   for (const config of SyncEngine.loadConnectionConfigs()) {
-    engine.addProvider(config.key, client.provider(client.clouds?.[config.key]), config.cloudFolder);
+    engine.addProvider(config.key, throughEncryption(client, client.provider(client.clouds?.[config.key]), config.key, config.cloudFolder), config.cloudFolder);
   }
   return app;
 }
+
+/** Old versions know no encryption: for them the provider stays as it is. */
+const throughEncryption = (client: Client, provider: any, key: string, folder = "/ZotCloud") =>
+  client.source ? provider : sealed(provider, folder, key, client.clouds?.[key] || client.cloud);
 
 export interface Client { clouds?: Record<string, Cloud> }
 
 export async function connect(client: Client, key = "webdav", cloud = client.cloud): Promise<void> {
   client.use();
   (client.clouds ||= {})[key] = cloud;
-  client.app.engine.addProvider(key, client.provider(cloud), "/ZotCloud");
+  client.app.engine.addProvider(key, throughEncryption(client, client.provider(cloud), key), "/ZotCloud");
   await client.app.engine.initialSyncForConnection(key);
 }
 

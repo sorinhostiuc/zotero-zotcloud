@@ -8,54 +8,38 @@ const Zotero = window.Zotero || window.opener?.Zotero ||
         ?.getMostRecentWindow("navigator:browser")?.Zotero
     : null);
 
-let baseUrl = '', authHeader = '', cloudFolder = '/ZotCloud';
+let cloudFolder = '/ZotCloud';
 let manifest = null, attachManifest = null, snapshot = [], changelogs = [];
 let lastManifestError = null;
 
-// --- Provider mode (for OAuth providers: Google Drive, Dropbox, pCloud) ---
-let activeProviderKey = null;  // null = WebDAV direct mode
-let activeProvider = null;     // CloudProvider instance from sync engine
+// --- Everything is read through ZotCloud's gate, which decrypts and checks it ---
+let activeProvider = null;     // CloudGate of a connection, or of the WebDAV form
 
-/** Download text content from cloud — works in both WebDAV and provider modes */
+/** Download text content from cloud */
 async function cloudDownloadText(path) {
-  if (activeProvider) {
-    const data = await activeProvider.download(path);
-    return new TextDecoder().decode(data);
-  }
-  return (await webdavFetch(path)).text();
+  return new TextDecoder().decode(await activeProvider.download(path));
 }
 
 /** Download JSON from cloud */
 async function cloudDownloadJSON(path) {
-  if (activeProvider) {
-    const data = await activeProvider.download(path);
-    return JSON.parse(new TextDecoder().decode(data));
-  }
-  return (await webdavFetch(path)).json();
+  return JSON.parse(await cloudDownloadText(path));
 }
 
 /** Download blob from cloud */
 async function cloudDownloadBlob(path) {
-  if (activeProvider) {
-    const data = await activeProvider.download(path);
-    const contentType = path.endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream';
-    return new Blob([data], { type: contentType });
-  }
-  const res = await webdavFetch(path, { responseType: 'blob' });
-  return res.blob();
+  const data = await activeProvider.download(path);
+  const contentType = path.endsWith('.pdf') ? 'application/pdf' : 'application/octet-stream';
+  return new Blob([data], { type: contentType });
 }
 
 /** List directory contents from cloud */
 async function cloudListDir(path) {
-  if (activeProvider) {
-    const files = await activeProvider.list(path);
-    return files.map(f => ({
-      name: f.name,
-      href: f.path,
-      isDir: f.isDirectory,
-    }));
-  }
-  return listDir(path);
+  const files = await activeProvider.list(path);
+  return files.map(f => ({
+    name: f.name,
+    href: f.path,
+    isDir: f.isDirectory,
+  }));
 }
 
 // --- DOM helpers ---
@@ -141,81 +125,21 @@ function svgDownloadIcon() {
   return svg;
 }
 
-// --- WebDAV ---
-// Use XMLHttpRequest instead of fetch() because fetch() cannot handle
-// self-signed SSL certificates in Zotero's chrome:// context.
-// XMLHttpRequest with mozBackgroundRequest=false shows the cert dialog.
-async function webdavFetch(path, opts = {}) {
-  // URL-encode each path segment (preserve / separators)
-  const safePath = path.split('/').map(seg => seg ? encodeURIComponent(seg) : '').join('/');
-  const url = baseUrl + (safePath.startsWith('/') ? safePath : '/' + safePath);
-  const method = opts.method || 'GET';
-  const wantBlob = opts.responseType === 'blob';
-  const allHeaders = { 'Authorization': authHeader, ...(opts.headers || {}) };
-
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open(method, url, true);
-    if (wantBlob) xhr.responseType = 'blob';
-    try { xhr.mozBackgroundRequest = false; } catch(e) {}
-    for (const [k, v] of Object.entries(allHeaders)) xhr.setRequestHeader(k, v);
-
-    xhr.onload = () => {
-      if (xhr.status >= 400 && xhr.status !== 207) {
-        reject(new Error(xhr.status + ' ' + xhr.statusText + ': ' + path));
-        return;
-      }
-      // Return a fetch-Response-like object
-      resolve({
-        ok: xhr.status >= 200 && xhr.status < 300,
-        status: xhr.status,
-        statusText: xhr.statusText,
-        text: () => wantBlob ? Promise.reject(new Error('Cannot read text from blob response')) : Promise.resolve(xhr.responseText),
-        json: () => wantBlob ? Promise.reject(new Error('Cannot read JSON from blob response')) : Promise.resolve(JSON.parse(xhr.responseText)),
-        blob: () => wantBlob ? Promise.resolve(xhr.response) : Promise.resolve(new Blob([xhr.responseText], { type: xhr.getResponseHeader('content-type') || 'application/octet-stream' })),
-        arrayBuffer: () => wantBlob ? xhr.response.arrayBuffer() : Promise.resolve(new TextEncoder().encode(xhr.responseText).buffer),
-        headers: { get: (h) => xhr.getResponseHeader(h) },
-      });
-    };
-    xhr.onerror = () => reject(new Error('Network error: ' + method + ' ' + path));
-    xhr.ontimeout = () => reject(new Error('Timeout: ' + method + ' ' + path));
-    xhr.timeout = 60000;
-    xhr.send(opts.body || null);
-  });
-}
-async function downloadJSON(path) { return (await webdavFetch(path)).json(); }
-async function listDir(path) {
-  const body = '<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><allprop/></propfind>';
-  const res = await webdavFetch(path, { method: 'PROPFIND', headers: { 'Content-Type': 'application/xml; charset=utf-8', 'Depth': '1' }, body });
-  const xml = await res.text();
-  const doc = new DOMParser().parseFromString(xml, 'application/xml');
-  const responses = doc.getElementsByTagNameNS('DAV:', 'response');
-  const normalizedBase = (baseUrl + path).replace(/\/+$/, '');
-  const normalizedBasePath = new URL(normalizedBase).pathname.replace(/\/+$/, '');
-  const items = [];
-  for (let i = 0; i < responses.length; i++) {
-    const r = responses[i];
-    let href = decodeURIComponent(r.getElementsByTagNameNS('DAV:', 'href')[0]?.textContent || '').replace(/\/+$/, '');
-    if (href === normalizedBase || href === normalizedBasePath || decodeURIComponent(href) === normalizedBasePath) continue;
-    const isDir = r.getElementsByTagNameNS('DAV:', 'collection').length > 0;
-    const name = href.split('/').filter(Boolean).pop() || '';
-    items.push({ name, href, isDir });
-  }
-  return items;
-}
-
 // --- Connect ---
 document.getElementById('btn-connect').addEventListener('click', connect);
 document.getElementById('btn-refresh').addEventListener('click', loadData);
 
 async function connect() {
-  baseUrl = document.getElementById('webdav-url').value.trim().replace(/\/+$/, '');
-  if (!baseUrl.match(/^https?:\/\//)) baseUrl = 'https://' + baseUrl;
   cloudFolder = document.getElementById('webdav-folder').value.trim() || '/ZotCloud';
-  authHeader = 'Basic ' + btoa(document.getElementById('webdav-user').value + ':' + document.getElementById('webdav-pass').value);
   const status = document.getElementById('conn-status');
   status.textContent = 'Connecting...'; status.className = 'status';
   try {
+    activeProvider = await Zotero.ZotCloud.openWebDAVFolder({
+      url: document.getElementById('webdav-url').value,
+      username: document.getElementById('webdav-user').value,
+      password: document.getElementById('webdav-pass').value,
+      folder: cloudFolder,
+    });
     await loadData();
     status.textContent = 'Connected'; status.className = 'status connected';
     document.getElementById('btn-refresh').style.display = '';
@@ -753,7 +677,6 @@ async function connectProvider(key) {
   try {
     const conn = Zotero.ZotCloud.syncEngine.getConnection(key);
     if (!conn) throw new Error('Provider "' + key + '" not connected in ZotCloud. Connect it first in ZotCloud Settings.');
-    activeProviderKey = key;
     activeProvider = conn.provider;
     cloudFolder = conn.cloudFolder || '/ZotCloud';
     console.log('[ZotCloud Browser] Using provider: ' + conn.provider.getName() + ', folder: ' + cloudFolder);
@@ -762,7 +685,6 @@ async function connectProvider(key) {
     document.getElementById('btn-refresh-provider').style.display = '';
   } catch (err) {
     status.textContent = 'Error: ' + (err.message || err); status.className = 'status';
-    activeProviderKey = null;
     activeProvider = null;
   }
 }
