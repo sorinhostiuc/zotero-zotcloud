@@ -151,9 +151,14 @@ export class CloudLog {
     return manifest;
   }
 
-  /** Who else is here, for ApplyOptions. */
-  peers(manifest: CloudManifest): { peers: boolean; legacyPeers: boolean } {
-    const peers = Object.entries(manifest.devices).some(([id, device]) => id !== this.me && !isOldPeer(device));
+  /**
+   * Who else is here, for ApplyOptions. A device seen once is remembered: old
+   * versions write manifest.json back from a copy that may lack it.
+   */
+  async peers(remote: Remote, manifest: CloudManifest): Promise<{ peers: boolean; legacyPeers: boolean }> {
+    const listed = Object.entries(manifest.devices).some(([id, device]) => id !== this.me && !isOldPeer(device));
+    const peers = !!await this.store.getMeta(`peers:${remote.key}`) || listed;
+    if (listed) await this.store.setMeta(`peers:${remote.key}`, true);
     return { peers, legacyPeers: this.hasOldPeers(manifest) };
   }
 

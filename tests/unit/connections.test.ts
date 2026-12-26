@@ -71,6 +71,20 @@ describe("two connections (contract 9)", () => {
   });
 });
 
+describe("a manifest.json an old version wrote back from an older copy", () => {
+  it("does not make this device think it is alone", async () => {
+    const cloud = new Cloud();
+    const a = new Client("A", cloud), b = new Client("B", cloud);
+    await a.start(); await b.start(); await connect(a); await connect(b); await sync(a);
+    const log = a.app.engine.cloudLog, remote = { key: "webdav" };
+    const full = cloud.json(`${F}/manifest.json`);
+    a.use();
+    expect((await log.peers(remote, full)).peers).toBe(true);
+    const { "dev-B": _missing, ...devices } = full.devices;
+    expect((await log.peers(remote, { ...full, devices })).peers).toBe(true);
+  });
+});
+
 describe("change files of the same millisecond", () => {
   for (const [add, remove] of [["7-aaa", "7-zzz"], ["7-zzz", "7-aaa"]]) {
     it(`of an old version: a deletion comes after the addition (${add}, ${remove})`, async () => {

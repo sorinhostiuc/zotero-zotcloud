@@ -289,8 +289,15 @@ export class Run {
     const open = await fieldsOf(first);
     for (const client of others) expect(await fieldsOf(client)).toEqual(open);
     const disputed = new Set(Object.keys(open).map(id => id.split("/")[2]));
-    const reduced = (client: Client) => {
+    const reduced = async (client: Client) => {
       const { items, collections } = client.view();
+      // Moved into one that is in the Trash here: it stays where it is until
+      // that one is restored. What was recorded must be the same everywhere.
+      const recorded = new Map<string, string>();
+      for (const key of Object.keys(collections)) {
+        recorded.set(key, (await client.app.replica.store.get(`u/collection/${key}`))?.f.parentKey || "");
+      }
+      const absent = (key: string) => !!recorded.get(key) && !collections[recorded.get(key)!];
       // A collection whose parent is not there is shown at the top; an item is not shown.
       const skip = (key: string, map: Record<string, any>, alone = false): boolean =>
         disputed.has(key) || (!alone && !!map[key]?.parent && (!map[map[key].parent] || skip(map[key].parent, map)));
@@ -298,10 +305,11 @@ export class Run {
         items: Object.fromEntries(Object.entries(items).filter(([key]) => !skip(key, items))
           .map(([key, i]) => [key, { ...i, collections: i.collections.filter((c: string) => !disputed.has(c) && collections[c]) }])),
         collections: Object.fromEntries(Object.entries(collections).filter(([key]) => !skip(key, collections, true))
-          .map(([key, c]) => [key, { ...c, parent: collections[c.parent] && !disputed.has(c.parent) ? c.parent : "" }])),
+          .map(([key, c]) => [key, { ...c, recorded: disputed.has(recorded.get(key)!) ? "" : recorded.get(key),
+            parent: collections[c.parent] && !disputed.has(c.parent) && !absent(key) ? c.parent : "" }])),
       };
     };
-    for (const client of others) expect(reduced(client)).toEqual(reduced(first));
+    for (const client of others) expect(await reduced(client)).toEqual(await reduced(first));
   }
 
   /** Entities whose versions differ between computers, for the error message. */
