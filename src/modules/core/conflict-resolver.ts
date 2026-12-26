@@ -127,8 +127,15 @@ export function conflictsOf(state: EntityState): Record<string, Sibling[]> | nul
 
 const sameElement = (a: Sibling, b: Sibling): boolean => a.s === b.s && sameValue(a.v, b.v);
 
-const elements = (state: EntityState, name: string): Sibling[] =>
-  [{ v: state.f[name], s: stampFor(state, name) }, ...(state.x?.[name] || [])];
+/**
+ * All values of a name. One that is not mentioned at all is empty on every
+ * device that created the entity: two may have done so independently.
+ */
+function elements(state: EntityState, name: string): Sibling[] {
+  const mentioned = name in state.f || name in state.s || !!state.x?.[name];
+  const others = mentioned ? state.x?.[name] || [] : (state.x?.[DEFAULT] || []).map(({ s }) => ({ v: undefined, s }));
+  return [{ v: state.f[name], s: stampFor(state, name) }, ...others];
+}
 
 /** Did `state` already include this value (and possibly replace it)? */
 function includes(state: EntityState, name: string, element: Sibling): boolean {
@@ -168,10 +175,14 @@ export function normalize(state: EntityState): EntityState {
     [DEFAULT]: base,
     ...sorted(state.s, name => name !== DEFAULT && (state.s[name] !== base)),
   };
+  // Empty everywhere since the creation: the same as not mentioned.
+  const isDefault = (name: string) => name !== DEFAULT && isEmpty(state.f[name]) && !(name in s) &&
+    state.x![name].every(e => isEmpty(e.v)) &&
+    state.x![name].map(e => e.s).join() === (state.x![DEFAULT] || []).map(e => e.s).join();
   const used = new Set(Object.values(s));
   for (const siblings of Object.values(state.x || {})) for (const sibling of siblings) used.add(sibling.s);
   const out: EntityState = { f: sorted(state.f, name => !isEmpty(state.f[name])) || {}, s, v: sorted(state.v, () => true) || {} };
-  const x = sorted(state.x, name => state.x![name].length > 0);
+  const x = sorted(state.x, name => state.x![name].length > 0 && !isDefault(name));
   const o = sorted(state.o, name => state.o![name].length > 0);
   const c = sorted(state.c, stamp => {
     const { device, seq } = parseStamp(stamp);
