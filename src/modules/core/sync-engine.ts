@@ -831,6 +831,7 @@ export class SyncEngine {
     if (plan.blockers.length) return plan;
     return this.runExclusive(async () => {
       await this.prepare();
+      for (const conn of this.connections) if (conn.enabled) await this.cloudLog.readManifest(this.remoteOf(conn)); // repairs a cut-off one
       const here = await localHashes(await Zotero.Items.getAll(Zotero.Libraries.userLibraryID));
       for (const target of this.targets()) {
         const part = await planPushTarget(target, here);
@@ -862,6 +863,7 @@ export class SyncEngine {
       const approved = plan?.connections.find(c => c.key === conn.key);
       if (plan && !approved) throw new Error("this connection was not in the confirmed list");
       const startedAt = Date.now();
+      await this.cloudLog.readManifest(this.remoteOf(conn)); // repairs a cut-off one
       const { content, done } = await this.pushContent(conn);
       const result = await executePush(target, content, transferMonitor.token, {
         fingerprint: approved?.fingerprint,

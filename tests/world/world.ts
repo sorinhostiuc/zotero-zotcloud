@@ -610,6 +610,8 @@ async function load(client: Client): Promise<any> {
   const { sharedForm } = await import("../../src/modules/core/conflict-resolver");
   const { transferMonitor } = await import("../../src/modules/core/transfer-monitor");
   const cloudPlan = await import("../../src/modules/core/cloud-plan");
+  const { manifestRepair } = await import("../../src/modules/core/cloud-log");
+  if (manifestRepair) manifestRepair.wait = 0;
   const state = new StateManager();
   await state.init();
   const replica = new Replica(state);
