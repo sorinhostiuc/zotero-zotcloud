@@ -11,7 +11,10 @@ const PASS = "patru cuvinte fara legatura";
 const F = "/ZotCloud";
 let cloud: MemoryCloud, profile: Profile;
 
+const webCrypto = globalThis.crypto; // a simulated client replaces it
+
 beforeEach(() => {
+  vi.stubGlobal("crypto", webCrypto);
   vi.restoreAllMocks();
   document.body.textContent = "";
   transferMonitor.clearNotice("credentials"); // of a test before
@@ -183,4 +186,27 @@ it.skipIf(ENCRYPTED)("a sync without the passphrase sends nothing and gives one 
   expect(cloud.requests).toEqual([]);
   expect(client.monitor.getState().notices.map((n: any) => n.text).filter((t: string) => t.includes("zotcloud-enc")))
     .toEqual(["webdav: zotcloud-enc-passphrase-missing"]);
+});
+
+it.skipIf(ENCRYPTED)("a sync with a locked password store sends nothing and gives one notice for all connections", async () => {
+  type Notice = { text: string };
+  const keys = ["webdav", "dropbox"];
+  for (const key of keys) {
+    document.body.textContent = "";
+    const made = form({ ticked: true });
+    type("zotcloud-passphrase", PASS); type("zotcloud-passphrase-again", PASS);
+    await made.prepare(cloud.provider(), key, `${F}-${key}`);
+  }
+  const client = await createClient(new Cloud(), "devA");
+  for (const key of keys) {
+    client.prefs.set(`extensions.zotcloud.encryption.${key}`, profile.prefs.get(`extensions.zotcloud.encryption.${key}`));
+    client.engine.addProvider(key, cloud.provider(), `${F}-${key}`);
+  }
+  client.add("P1", "MARKER");
+  profile.logins.isLoggedIn = false;
+  cloud.requests = [];
+  for (const manual of [false, true]) await client.sync({ manual });
+  expect(cloud.requests).toEqual([]);
+  expect(client.monitor.getState().notices.map((n: Notice) => n.text).filter((t: string) => /locked/.test(t)))
+    .toEqual([expect.stringContaining("To sync, unlock it")]);
 });

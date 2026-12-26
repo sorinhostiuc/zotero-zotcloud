@@ -16,7 +16,7 @@ import {
   webdavSettings,
 } from "./modules/providers/webdav";
 import { createProvider, isWebDAVProvider, ProviderType } from "./modules/providers/factory";
-import { disposeCredentials, unlockStore } from "./modules/core/credentials";
+import { connectionNotice, disposeCredentials, unlockStore } from "./modules/core/credentials";
 import { log, logError } from "./modules/utils/logger";
 import { errorMessage } from "./modules/utils/transfer";
 import { getPref, takeNewlyDefaultedOptions } from "./modules/utils/prefs";
@@ -157,7 +157,7 @@ async function restoreProvider(engine: SyncEngine) {
       restoredCount++;
     } catch (err) {
       logError(`Failed to restore provider ${config.key}`, err);
-      transferMonitor.notice(`sync:${config.key}`, `${config.key}: ${errorMessage(err)}`);
+      connectionNotice(config.key, err);
       // Don't clear the saved provider — user can reconnect manually
     }
   }
@@ -206,7 +206,7 @@ async function signIn(provider: CloudProvider, key: string): Promise<void> {
     await provider.authenticate();
   } catch (err) {
     logError(`${key} is not signed in yet`, err);
-    transferMonitor.notice(`sync:${key}`, `${key}: ${errorMessage(err)}`);
+    connectionNotice(key, err);
   }
 }
 

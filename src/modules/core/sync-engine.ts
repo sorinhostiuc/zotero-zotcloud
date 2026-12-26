@@ -1,4 +1,4 @@
-import { upgradeSecrets } from "./credentials";
+import { connectionNotice, upgradeSecrets } from "./credentials";
 import { CloudManifest, ConflictChoice, ConflictRecord } from "./types";
 import { StateManager } from "./state-manager";
 import { CloudChanges, CloudLog, PreparedSnapshot, Remote } from "./cloud-log";
@@ -367,7 +367,7 @@ export class SyncEngine {
       throw new TransferCancelledError(`Cancelled: ${run.total - run.done} of ${run.total} files not downloaded`);
     }
     if (run.stoppedBy) {
-      transferMonitor.notice(`sync:${conn.key}`, `${conn.key}: ${errorMessage(run.stoppedBy)}`);
+      connectionNotice(conn.key, run.stoppedBy);
     }
     if (run.done < run.total) throw new Error(`${run.total - run.done}/${run.total} attachments could not be downloaded`);
   }
@@ -613,7 +613,7 @@ export class SyncEngine {
         } catch (err) {
           if (err instanceof TransferCancelledError) throw err;
           failures.push(conn.key);
-          transferMonitor.notice(`sync:${conn.key}`, `${conn.key}: ${errorMessage(err)}`);
+          connectionNotice(conn.key, err);
           logError(`Sync failed for ${conn.key}`, err);
         }
       }

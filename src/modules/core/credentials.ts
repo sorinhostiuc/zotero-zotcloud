@@ -1,6 +1,6 @@
 import { transferMonitor } from "./transfer-monitor";
 import { log } from "../utils/logger";
-import { AuthRequiredError } from "../utils/transfer";
+import { AuthRequiredError, errorMessage } from "../utils/transfer";
 
 /**
  * Secrets live in Zotero's password manager, on every Zotero version. They are
@@ -25,6 +25,12 @@ export class SecretsLockedError extends AuthRequiredError {
     this.name = "SecretsLockedError";
     this.message = "Zotero's password store is locked. ZotCloud carries on once it is unlocked.";
   }
+}
+
+/** What stopped a connection. A locked store stops them all, and one notice about it is enough. */
+export function connectionNotice(key: string, err: unknown): void {
+  if (err instanceof SecretsLockedError) transferMonitor.clearNotice(`sync:${key}`);
+  else transferMonitor.notice(`sync:${key}`, `${key}: ${errorMessage(err)}`);
 }
 
 export const SECRETS = {
