@@ -1,0 +1,33 @@
+{
+ "passphrase": "corect cal baterie agraf\u0103 \ufb01n",
+ "header": "{\"format\": \"zotcloud-encryption\", \"version\": 1, \"folderId\": \"AAECAwQFBgcICQoLDA0ODw==\", \"kdf\": {\"name\": \"PBKDF2-SHA-256\", \"salt\": \"ZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+f4CBgoM=\", \"iterations\": 600000}, \"check\": \"PvsVKFckNEUJaQg141AwaNL3tm5GXeL77nuSSRUHXe8=\"}",
+ "names": [
+  {
+   "parent": "",
+   "name": "manifest.json",
+   "stored": "L-YFaIf5HkwmAdDz5HlEGQ8nH6BhMTxDoCIUDhxeB-564vdKf-8XzBABs07F-c4pAytEUZVtKwNQLbBHl8AHiCyjmrs8MAowbrPLUK_RiNIVmMytp0WRyyYi53uFMu0T"
+  },
+  {
+   "parent": "attachments",
+   "name": "_manifest.json",
+   "stored": "Ua6u7_rYsuBBi0CfObZDPn0OAdTLLEKVuMbAATQlM8cWgrROsD-CP4q6skEqwZi_YS1awLS8pj0dDVH_9MHXxD-Ts_uOJQdKtTWlkJiPg6mM9L8KuygknQoy7X25mFZL"
+  },
+  {
+   "parent": "attachments/\u0218tefan",
+   "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.pdf",
+   "stored": "Ui_wl4kgDlArH4O81NJmgPsLmwjfNwJB8ZlUzrd_6y_MhSsputWcWnF96lTJ0hUTqaQNoHMKKhF5QP9hc2CXYKdNdIKpMQR8hx36nr7oErD5LCKNnlEf--ZiOQUl62QiH5zJNW4cx5ASMuvN-5DMnco7DB1lQ3UwOenQwyzCaMc"
+  }
+ ],
+ "small": {
+  "path": "attachments/x.pdf",
+  "sequence": 1766750000123,
+  "content": "SW50cm9kdWNlcmUgyJlpIG1ldG9kZQ==",
+  "stored": "WkNMRU5DAAEAAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eH8jJysvMzc7P/////sOuNxALFDDnEFcomjmSjKzEpv3tZ54jb5Z/QWjVwotpJLSIwCEd4Pp/ijuIoKPG58L0Sa46Jg=="
+ },
+ "large": {
+  "path": "attachments/\u0219.pdf",
+  "sequence": 0,
+  "sha256": "1d3cf166b60af3cffc3361069d87b384b8174f14e75207bbaa666ca8e7956635",
+  "storedSha256": "d1fc070846770bf3540fd8bbd6e2585d5f0c721312ef94f4e2f6cd2136298d7a"
+ }
+}

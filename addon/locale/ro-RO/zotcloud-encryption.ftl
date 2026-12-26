@@ -1,0 +1,43 @@
+# Erori și avertizări
+zotcloud-enc-decide = Încărcările sunt oprite. „Criptează datele înainte de încărcare” era bifată, dar versiunile anterioare nu criptau nimic: ce se află în acest dosar din cloud este stocat necriptat. Alegeți în setările ZotCloud: continuați fără criptare sau conectați un dosar nou, criptat. Descărcările funcționează în continuare și nu s-a șters nimic.
+zotcloud-enc-passphrase-missing = Fraza de acces pentru criptare nu este salvată pe acest calculator. Introduceți-o în setările ZotCloud. Până atunci nu se încarcă și nu se descarcă nimic.
+zotcloud-enc-passphrase-wrong = Această frază de acces nu deschide dosarul criptat sau fișierul encryption.json a fost modificat.
+zotcloud-enc-created-elsewhere = Alt dispozitiv tocmai a criptat acest dosar cu altă frază de acces. Conectați din nou și introduceți-o pe aceea.
+zotcloud-enc-folder-not-empty = Acest dosar conține deja date. Criptarea are nevoie de un dosar nou și gol; în acesta nu s-a schimbat nimic.
+zotcloud-enc-folder-is-encrypted = Acest dosar din cloud este criptat. Conectați-l din nou în setările ZotCloud și introduceți fraza lui de acces. Nu s-a trimis nimic.
+zotcloud-enc-closed = Setările de criptare ale acestei conexiuni lipsesc sau aparțin altui dosar. Conectați din nou în setările ZotCloud. Nu s-a trimis nimic.
+zotcloud-enc-header-missing = Fișierul encryption.json lipsește din dosarul criptat din cloud. Nu s-a trimis nimic. Dacă dosarul a fost golit sau șters, conectați unul nou.
+zotcloud-enc-header-changed = Fișierul encryption.json din dosarul din cloud nu este cel cu care s-a conectat acest calculator. Nu s-a trimis nimic. Dacă dosarul a fost înlocuit intenționat, conectați-l din nou.
+zotcloud-enc-header-invalid = Fișierul encryption.json din dosarul din cloud este deteriorat sau nu a fost scris de ZotCloud.
+zotcloud-enc-header-version = Acest dosar a fost criptat de o versiune mai nouă de ZotCloud. Actualizați ZotCloud pe acest calculator.
+zotcloud-enc-header-kdf = Fișierul encryption.json cere parametri de criptare nesiguri, așa că dosarul a fost refuzat.
+zotcloud-enc-damaged = { $path } din dosarul criptat este deteriorat, modificat sau nu a fost scris de un dispozitiv care cunoaște fraza de acces. Nu a fost folosit.
+zotcloud-enc-rollback = Serverul a trimis o versiune a fișierului { $path } mai veche decât cea văzută deja de acest calculator. Nu a fost folosită. Dacă pe server s-a restaurat o copie de rezervă, acceptați-o în setările ZotCloud.
+zotcloud-enc-foreign = { $connection }: în dosarul criptat sunt { $count } elemente care nu au fost criptate de ZotCloud. Ele sunt ignorate. Este posibil ca o versiune mai veche de ZotCloud de pe alt dispozitiv să scrie acolo: deconectați-o.
+zotcloud-enc-name-too-long = Acest nume este prea lung pentru un dosar criptat.
+zotcloud-enc-file-too-large = Acest fișier este prea mare pentru a fi criptat.
+zotcloud-enc-outside = { $path } este în afara dosarului criptat din cloud.
+zotcloud-enc-reserved = Această cale este rezervată pentru ZotCloud.
+
+# Fraza de acces
+zotcloud-enc-passphrase-short = Folosiți cel puțin 12 caractere, de exemplu patru sau cinci cuvinte fără legătură între ele.
+zotcloud-enc-passphrase-simple = Această frază de acces este prea ușor de ghicit. Folosiți patru sau cinci cuvinte fără legătură între ele.
+zotcloud-enc-passphrase-differs = Cele două fraze de acces nu sunt identice.
+
+# Setări
+zotcloud-enc-option = Criptează acest dosar (AES-256)
+zotcloud-enc-folder = Dosar din cloud (nou sau deja criptat)
+zotcloud-enc-passphrase = Frază de acces
+zotcloud-enc-passphrase-again = Fraza de acces, încă o dată (doar pentru un dosar nou)
+zotcloud-enc-warning = Notați fraza de acces. Nimeni nu o poate recupera: fără ea, datele din cloud nu pot fi citite pe niciun dispozitiv. Biblioteca locală nu este afectată.
+zotcloud-enc-what = Titlurile, notele, fișierele și numele lor sunt criptate înainte de încărcare. Serverul vede în continuare câte fișiere sunt, dimensiunea exactă a fiecăruia și când se schimbă. Dosarul trebuie să fie nou și gol sau unul criptat cu ZotCloud pe alt dispozitiv. Versiunile mai vechi de ZotCloud nu îl pot folosi. Șabloanele pentru dosare și nume de fișiere nu au efect într-un dosar criptat.
+zotcloud-enc-needs-passphrase = Acest dosar este criptat. Introduceți fraza lui de acces și conectați din nou.
+zotcloud-enc-session-only = Fraza de acces nu a putut fi salvată în managerul de parole Zotero. Va trebui să o introduceți din nou după repornirea Zotero.
+zotcloud-enc-option-note = Criptarea se alege pentru fiecare dosar din cloud, când îl conectați. Un dosar care conține deja date necriptate nu poate fi convertit: conectați unul nou și gol.
+zotcloud-enc-state-encrypted = Criptat (AES-256)
+zotcloud-enc-state-plain = Necriptat
+zotcloud-enc-choice-continue = Continuă fără criptare
+zotcloud-enc-choice-new-folder = Conectează un dosar nou, criptat...
+zotcloud-enc-save = Salvează fraza de acces
+zotcloud-enc-accept = Acceptă versiunea mai veche din cloud
+zotcloud-enc-disconnect-note = Și fraza de acces pentru criptare este ștearsă de pe acest calculator. Veți avea nevoie de ea pentru a conecta din nou acest dosar.
