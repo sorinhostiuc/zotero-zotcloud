@@ -10,7 +10,6 @@ import { TransferCancelledError, transferMonitor } from "./transfer-monitor";
 import { Snapshot, activeLibraryItems } from "./snapshot";
 import { orderDependencies } from "./event-order";
 import { CloudProvider } from "../providers/provider";
-import { Encryption } from "../crypto/encryption";
 import { debounce } from "../utils/debounce";
 import { log, logError } from "../utils/logger";
 import { errorMessage, isNotFoundError } from "../utils/transfer";
@@ -2405,48 +2404,5 @@ export class SyncEngine {
         throw err;
       }
     }
-  }
-
-  /** Upload data, encrypting if the preference is enabled */
-  private async encryptedUpload(
-    remotePath: string,
-    jsonData: string,
-  ): Promise<void> {
-    if (!this.provider) return;
-
-    const encrypt = !!Zotero.Prefs.get("extensions.zotcloud.encryptData");
-    if (encrypt) {
-      const password = this.getEncryptionPassword();
-      const encrypted = await Encryption.encryptString(jsonData, password);
-      await this.provider.upload(remotePath + ".enc", encrypted);
-    } else {
-      await this.provider.upload(remotePath, jsonData);
-    }
-  }
-
-  /** Download data, decrypting if encrypted */
-  private async encryptedDownload(remotePath: string): Promise<string> {
-    if (!this.provider) throw new Error("No provider");
-
-    const encrypt = !!Zotero.Prefs.get("extensions.zotcloud.encryptData");
-    if (encrypt) {
-      try {
-        const data = await this.provider.download(remotePath + ".enc");
-        const password = this.getEncryptionPassword();
-        return await Encryption.decryptString(data, password);
-      } catch {
-        // Fall through to unencrypted
-      }
-    }
-
-    const data = await this.provider.download(remotePath);
-    return this.decodeBuffer(data);
-  }
-
-  private getEncryptionPassword(): string {
-    const password =
-      (Zotero.Prefs.get("extensions.zotcloud.encryptionPassword") as string) ||
-      this.stateManager.deviceId;
-    return password;
   }
 }
