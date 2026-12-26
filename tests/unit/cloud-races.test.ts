@@ -32,6 +32,9 @@ const isPdf = (path: string) => path.endsWith(".pdf");
 async function erased(): Promise<Client> {
   const a = await createClient(cloud, "devA");
   a.add("GONE", "same"); await changed(a, "GONE"); await a.sync();
+  // Logs of the same millisecond have no order: another device could apply the
+  // deletion first, keep the item, and so rightly keep the file.
+  await new Promise(resolve => realSetTimeout(resolve, 3));
   a.items.delete("GONE"); await changed(a, "GONE", "delete"); await a.sync();
   return a;
 }
