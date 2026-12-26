@@ -7,7 +7,12 @@ import { transferMonitor } from "./modules/core/transfer-monitor";
 import { initProgressWindow, openProgressWindow, closeProgressWindow } from "./modules/ui/progress-window";
 import { CloudProvider } from "./modules/providers/provider";
 import { runMigrations } from "./modules/utils/migration";
-import { WebDAVProvider } from "./modules/providers/webdav";
+import {
+  prepareCredentials,
+  WebDAVProvider,
+  webdavPassword,
+  webdavSettings,
+} from "./modules/providers/webdav";
 import { createProvider, isWebDAVProvider, ProviderType } from "./modules/providers/factory";
 import { log, logError } from "./modules/utils/logger";
 import { errorMessage } from "./modules/utils/transfer";
@@ -56,6 +61,12 @@ async function onStartup() {
     (Zotero.ZotCloud as any).initPreferences = initPreferences;
     (Zotero.ZotCloud as any).transferMonitor = transferMonitor;
     (Zotero.ZotCloud as any).initProgressWindow = initProgressWindow;
+    // The Cloud Browser asks for the login here, so it never travels in a URL.
+    (Zotero.ZotCloud as any).getWebDAVLogin = async (key: string) =>
+      ({ ...webdavSettings(key), password: await webdavPassword(key) });
+    // Move secrets left in preferences to the password manager
+    await prepareCredentials()
+      .catch(err => logError("Could not prepare the saved sign-ins", err));
     // Auto-restore provider from saved prefs
     await restoreProvider(syncEngine);
     syncEngine.showPendingFailures()
@@ -166,14 +177,13 @@ async function restoreSingleProvider(
   const providerType = config.type as ProviderType;
 
   if (isWebDAVProvider(providerType)) {
-    const url = Zotero.Prefs.get("extensions.zotcloud.webdav.url") as string;
-    const username = Zotero.Prefs.get("extensions.zotcloud.webdav.username") as string;
+    const { url, username } = webdavSettings(config.key);
     log(`WebDAV restore (${config.key}): url=${url ? "set" : "empty"}, username=${username ? "set" : "empty"}`);
     if (!url || !username) {
       log(`WebDAV config incomplete for ${config.key}, skipping`);
       return;
     }
-    const provider = new WebDAVProvider();
+    const provider = new WebDAVProvider(config.key);
     log(`WebDAV restore: authenticating to ${url}...`);
     await signIn(provider, config.key);
     engine.addProvider(config.key, provider, config.cloudFolder);
@@ -307,24 +317,10 @@ function setupUI(win: Window) {
         const first = connections[0];
         const isWebDAV = first.key.startsWith("webdav") || first.key.startsWith("pcloud-webdav");
         if (isWebDAV) {
-          // WebDAV: pass credentials directly for auto-connect
-          const url = Zotero.Prefs.get("extensions.zotcloud.webdav.url") as string;
-          const user = Zotero.Prefs.get("extensions.zotcloud.webdav.username") as string;
+          // WebDAV: the browser fetches the login itself, see getWebDAVLogin
+          params.set("webdav", first.key);
           const folder = first.cloudFolder;
-          if (url) params.set("url", url);
-          if (user) params.set("user", user);
           if (folder && folder !== "/ZotCloud") params.set("folder", folder);
-          try {
-            const loginManager = Components.classes[
-              "@mozilla.org/login-manager;1"
-            ].getService(Components.interfaces.nsILoginManager);
-            const logins = loginManager.findLogins(
-              "chrome://zotcloud", null, "ZotCloud WebDAV",
-            );
-            if (logins.length > 0) {
-              params.set("pass", logins[0].password);
-            }
-          } catch { /* ignore */ }
         } else {
           // OAuth provider: pass provider key — browser uses syncEngine API
           params.set("provider", first.key);
