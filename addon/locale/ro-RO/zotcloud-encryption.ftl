@@ -18,7 +18,7 @@ zotcloud-enc-foreign = { $count ->
     [few] { $connection }: în dosarul criptat sunt { $count } elemente care nu au fost criptate de ZotCloud. Ele sunt ignorate.
    *[other] { $connection }: în dosarul criptat sunt { $count } de elemente care nu au fost criptate de ZotCloud. Ele sunt ignorate.
   } Este posibil ca o versiune mai veche de ZotCloud de pe alt dispozitiv să scrie acolo: deconectați-o.
-zotcloud-enc-header-hidden = Acest dosar conține date criptate, dar serverul nu a trimis fișierul encryption.json. Dosarul nu a fost conectat ca dosar necriptat și nu s-au trimis date din bibliotecă. Restaurați encryption.json sau alegeți alt dosar.
+zotcloud-enc-header-hidden = Acest dosar pare să conțină date criptate, dar serverul nu a trimis fișierul encryption.json. Nu se trimite nimic acolo. Restaurați encryption.json sau alegeți alt dosar. Elementul care pare criptat: { $name }
 zotcloud-enc-being-created = Alt dispozitiv criptează acum acest dosar sau a fost întrerupt în timp ce îl cripta. Încercați din nou peste un minut sau alegeți alt dosar.
 zotcloud-enc-plain-arrived = În acest dosar s-a scris ceva necriptat în timp ce era criptat. Nu s-a șters nimic. Alegeți alt dosar pentru criptare. Pentru a-l folosi în continuare pe acesta fără criptare, ștergeți întâi encryption.json din el.
 zotcloud-enc-damaged-stored = { $path } din dosarul criptat este deteriorat, modificat sau nu a fost scris de un dispozitiv care cunoaște fraza de acces. Nu a fost folosit și nu a fost șters. Numele lui pe server: { $stored }

@@ -28,8 +28,11 @@ const MAX_HEADER_CHARS = 4096;
 /** Lengths of sealed names: 16 bytes and 80, 112, 144 or 160 more, in base64url. */
 const SEALED_NAME = /^(?:[\w-]{128}|[\w-]{171}|[\w-]{214}|[\w-]{235})$/;
 
+/** Such as a SHA-512 in hexadecimal. Encryption makes a name like that less than once in 10^28. */
+const FOREIGN_NAME = /^(?:[\da-fA-F]+|[^A-Z]+|[^a-z]+)$/;
+
 /** Has the form of a name in an encrypted folder. Needs no key, so it proves nothing about who wrote it. */
-export const looksSealed = (name: string): boolean => SEALED_NAME.test(name);
+export const looksSealed = (name: string): boolean => SEALED_NAME.test(name) && !FOREIGN_NAME.test(name);
 
 /** "ZCLENC", 0, version */
 const MAGIC = new Uint8Array([0x5a, 0x43, 0x4c, 0x45, 0x4e, 0x43, 0x00, VERSION]);

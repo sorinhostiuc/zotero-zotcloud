@@ -489,6 +489,14 @@ describe("a folder that is not encrypted", () => {
     expect(cloud.writes()).toEqual([]);
     expect(folderRecord(KEY)).toBeNull();
   });
+  it("K-10: a foreign name of the same length, such as a SHA-512, does not matter", async () => {
+    const hash = "0123456789abcdef".repeat(8);
+    for (const name of [hash, hash.toUpperCase(), "a-title-in-lower-case_".repeat(10).slice(0, 171)]) cloud.put(`${F}/${name}`, "x");
+    cloud.dirs.add(F);
+    await usePlainFolder(cloud.provider(), KEY, F);
+    await gated(cloud.provider(), KEY, F).upload(`${F}/a`, "x");
+    expect(await inspectFolder(cloud.provider(), F)).toBe("data");
+  });
   it("a listing that fails is not an empty folder", async () => {
     cloud.before = (op) => { if (op === "LIST") throw new Error("503"); };
     await fails(usePlainFolder(cloud.provider(), KEY, F), "503");

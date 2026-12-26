@@ -110,7 +110,8 @@ async function namesIn(inner: CloudProvider, folder: string): Promise<string[]> 
  * the server alone decides whether the header is there.
  */
 function refuseSealed(names: string[]): void {
-  if (names.some(looksSealed)) throw new EncryptionError(say("zotcloud-enc-header-hidden"));
+  const name = names.find(looksSealed);
+  if (name) throw new EncryptionError(say("zotcloud-enc-header-hidden", { name }));
 }
 
 /** What is at this place now, to show the right questions. Throws if anything is not certain. */
