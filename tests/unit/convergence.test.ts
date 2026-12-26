@@ -42,8 +42,8 @@ export class Run {
   private acting: Client | null = null;
   private userErased = new Set<string>();
 
-  /** `loses`: zotcloud.sqlite disappears now and then (G-16). */
-  constructor(readonly seed: number, readonly size: number, readonly oldTag?: string, readonly loses = false) {
+  /** `loses`: zotcloud.sqlite disappears now and then (G-16). `breaks`: some objects cannot be read for a while (G-21). */
+  constructor(readonly seed: number, readonly size: number, readonly oldTag?: string, readonly loses = false, readonly breaks = false) {
     this.rand = random(seed);
   }
 
@@ -88,7 +88,18 @@ export class Run {
     }
   }
 
+  /** The user still sees and edits an object that ZotCloud cannot read. */
   private async work(client: Client): Promise<void> {
+    const broken = this.broken(client);
+    for (const object of broken) object.broken = false;
+    const working = this.edits(client);
+    for (const object of broken) object.broken = true;
+    await working.catch((err) => { if (err?.name !== "UnloadedDataException") throw err; }); // read again by say()
+  }
+
+  private broken = (client: Client): any[] => [...client.items.values(), ...client.collections.values()].filter(o => o.broken);
+
+  private async edits(client: Client): Promise<void> {
     client.use();
     client.unloaded.clear(); // the user looks at My Library
     this.acting = client;
@@ -240,6 +251,11 @@ export class Run {
     if (client !== this.old) client.notLoaded = this.chance(0.5) ? [1] : [];
     // Now and then, several files are written within one millisecond.
     if (this.chance(time.still ? 0.2 : 0.05)) time.still = !time.still;
+    if (this.breaks && client !== this.old && this.chance(0.3)) {
+      const object: any = this.pick([...client.items.values(), ...client.collections.values()]);
+      if (object) object.broken = !object.broken;
+      if (object) this.history.push(`${client.name}: ${object.key} ${object.broken ? "cannot" : "can"} be read`);
+    }
     const dice = this.rand();
     if (dice < 0.62) return this.act(client);
     if (dice < 0.95) {
@@ -269,6 +285,12 @@ export class Run {
 
   async settle(): Promise<void> {
     time.still = false;
+    // Everything else goes on before they can be read again.
+    for (const client of this.clients) {
+      if (!this.broken(client).length) continue;
+      if (this.connected.has(client)) expect(await sync(client), `${client.name} with unreadable objects`).toBe(true);
+      for (const object of this.broken(client)) object.broken = false;
+    }
     for (let round = 0; round < 12; round++) {
       const from = this.cloud.log.length;
       if (this.old) await (this.connected.has(this.old) ? sync(this.old) : connect(this.old)).catch(() => {});
@@ -411,8 +433,8 @@ afterEach(() => { restoreClock(); vi.restoreAllMocks(); });
 
 const seeds = Array.from({ length: SEEDS }, (_, i) => FIRST + i);
 
-const run = async (seed: number, size: number, oldTag?: string, loses = false) => {
-  const run = new Run(seed, size, oldTag, loses);
+const run = async (seed: number, size: number, oldTag?: string, loses = false, breaks = false) => {
+  const run = new Run(seed, size, oldTag, loses, breaks);
   vi.spyOn(Math, "random").mockImplementation(random(-seed)); // every run of a seed is the same
   try {
     await run.go();
@@ -429,6 +451,12 @@ describe.each([2, 3])("%i computers", size => {
 describe("two computers that lose their database", () => {
   it.each(seeds)("converge without losing what the library and the cloud still have (seed %i)", seed => run(seed, 2, undefined, true));
   it.skipIf(!oldVersion(OLD_VERSIONS[0])).each(seeds)("also next to an old version (seed %i)", seed => run(seed, 2, OLD_VERSIONS[0], true));
+});
+
+describe("two computers where some objects cannot be read for a while", () => {
+  it.each(seeds)("converge without losing anything (seed %i)", seed => run(seed, 2, undefined, false, true));
+  it.each(seeds)("also when they lose their database (seed %i)", seed => run(seed, 2, undefined, true, true));
+  it.skipIf(!oldVersion(OLD_VERSIONS[0])).each(seeds)("also next to an old version (seed %i)", seed => run(seed, 2, OLD_VERSIONS[0], false, true));
 });
 
 describe.each(OLD_VERSIONS)("two computers and one with %s", tag => {

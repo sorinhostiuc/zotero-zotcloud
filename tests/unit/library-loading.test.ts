@@ -97,19 +97,6 @@ describe("another library is selected when Zotero starts", () => {
     await conflictFree(b);
   });
 
-  it("an object that cannot be read stops the first connect instead of leaving it out", async () => {
-    const cloud = new Cloud();
-    const a = new Client("A", cloud);
-    await a.start();
-    const { items } = await fill(a);
-    items[5].broken = true;
-    await expect(connect(a)).rejects.toThrow();
-    expect(a.app.state.status).toBe("error");
-    expect([...cloud.files.keys()].filter(path => /snapshots|manifest\.json$/.test(path))).toEqual([]);
-    items[5].broken = false;
-    expect(await sync(a)).toBe(true);
-    expect((await states(a)).size).toBe(16);
-  });
 });
 
 for (const tag of OLD_VERSIONS) describe.skipIf(!oldVersion(tag))(`first start after an upgrade from ${tag}, with another library selected`, () => {
@@ -164,16 +151,25 @@ for (const tag of OLD_VERSIONS) describe.skipIf(!oldVersion(tag))(`first start a
     await conflictFree(a); await conflictFree(b);
   });
 
-  it("one unreadable item: not set up, not idle, tried again", async () => {
-    const { a, items } = await history();
+  it("one unreadable item is left out, and its unsent edit is found when it can be read", async () => {
+    const { a, b, items } = await history();
+    await change(a, items[6], o => o.setField("title", "unsent"));
+    await change(a, items[7], o => o.setField("title", "sent"));
     items[6].broken = true;
     await upgrade(a);
-    expect(await sync(a)).toBe(false);
-    a.use();
-    expect(await a.app.replica.store.getMeta("seeded")).toBeUndefined();
-    items[6].broken = false;
     expect(await sync(a)).toBe(true);
+    a.use();
+    expect(await a.app.replica.store.getMeta("seeded")).toBeDefined();
+    expect((await states(a)).has(`u/item/${items[6].key}`)).toBe(false);
+    await all(a, b);
+    expect(b.view().items[items[7].key].title).toBe("sent");
+    expect(b.view().items[items[6].key].title).toBe("T6");
+    items[6].broken = false;
+    await all(a, b);
     expect((await states(a)).size).toBe(16);
-    await conflictFree(a);
+    expect(a.view().items[items[6].key].title).toBe("unsent");
+    b.use();
+    const visible = [b.view().items[items[6].key].title, ...(await b.app.engine.listConflicts()).flatMap((c: any) => c.fields.map((f: any) => f.remote))];
+    expect(visible).toContain("unsent");
   });
 });
