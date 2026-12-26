@@ -2,7 +2,10 @@
  * Buttons for the file operations of the engine (lot FILES): approving the
  * removal of cloud-only files with a Push, missing files, and interrupted
  * operations. Each appears only if the engine offers the call behind it.
- * There is deliberately no cloud cleanup button.
+ * There is deliberately no cloud cleanup button, and nothing here calls
+ * resumeOperation(): it removes the files listed when the operation started,
+ * which another device may be using by now. An interrupted Push or Delete is
+ * done again instead, from a fresh plan with its own list and confirmation.
  */
 import { logError } from "../utils/logger";
 import { tr } from "../utils/l10n";
@@ -27,7 +30,13 @@ interface Operation {
   kind: "push" | "cleanup" | "delete";
   connection: string;
   startedAt: number;
-  data: { remove: Array<{ path: string }> };
+  phase: "uploading" | "removing";
+  /** `created`: what an unfinished push has added, and abandoning it removes. */
+  data: { created: string[] };
+}
+interface RemovalPlan {
+  connections: Array<{ remove: string[]; foreign: string[] }>;
+  blockers: string[];
 }
 interface FileEngine {
   planPush?(): Promise<PushPlan>;
@@ -35,7 +44,8 @@ interface FileEngine {
   listMissingFiles?(): Promise<MissingFile[]>;
   recoverMissingFiles?(ids: string[]): Promise<{ done: number; total: number }>;
   listInterruptedOperations?(): Promise<Operation[]>;
-  resumeOperation?(op: Operation): Promise<string>;
+  planDeleteCloudData?(): Promise<RemovalPlan>;
+  deleteAllCloudData(plan?: RemovalPlan): Promise<string | void>;
   abandonOperation?(op: Operation): Promise<void>;
 }
 
@@ -68,12 +78,34 @@ export async function preparePush(
   return () => files.pushToCloud(deleteAttachments ? { plan, deleteAttachments } : { plan });
 }
 
+/** The same for Delete cloud data. */
+export async function prepareDelete(
+  doc: Document, engine: unknown, general: ConfirmPlan,
+): Promise<(() => Promise<string | void>) | null> {
+  const files = engine as FileEngine;
+  if (!files.planDeleteCloudData) {
+    return await confirmPlan(doc, general) ? () => files.deleteAllCloudData() : null;
+  }
+  const plan = await files.planDeleteCloudData();
+  if (plan.blockers.length) throw new Error(plan.blockers.join("\n"));
+  const confirmed = await confirmPlan(doc, {
+    ...general,
+    groups: [
+      { title: tr("zotcloud-plan-removed"), names: plan.connections.flatMap(c => c.remove) },
+      { title: tr("zotcloud-plan-foreign"), names: plan.connections.flatMap(c => c.foreign) },
+    ].filter(group => group.names.length > 0),
+  });
+  return confirmed ? () => files.deleteAllCloudData(plan) : null;
+}
+
 /** The "Files and interrupted operations" part of the settings. */
 export function appendFileActions(
   parent: HTMLElement,
   doc: Document,
   engine: unknown,
   button: (label: string) => HTMLButtonElement,
+  /** What the Push and Delete buttons do, including their confirmation and result. */
+  again: Record<"push" | "delete", () => Promise<void>>,
 ): void {
   const files = engine as FileEngine;
   if (!files.listMissingFiles && !files.listInterruptedOperations) return;
@@ -116,30 +148,29 @@ export function appendFileActions(
       row.appendChild(make("span", "", tr(`zotcloud-operation-${op.kind}`, {
         time: new Date(op.startedAt).toLocaleString(), connection: op.connection,
       })));
-      // Finishing a cleanup would run the removal that is not offered yet.
       if (op.kind !== "cleanup") {
-        const finish = button(tr("zotcloud-operation-resume"));
-        finish.dataset.action = "resume";
-        finish.addEventListener("click", () => run(finish, async () => {
-          const approved = await confirmPlan(doc, {
-            title: tr("zotcloud-confirm-resume-title"),
-            action: tr("zotcloud-confirm-resume-action"),
-            targets: [],
-            summary: tr("zotcloud-confirm-resume-summary"),
-            groups: op.data.remove.length
-              ? [{ title: tr("zotcloud-plan-removed"), names: op.data.remove.map(file => file.path) }]
-              : [],
-            irreversible: tr("zotcloud-confirm-resume-irreversible"),
-          });
-          if (!approved) return;
-          try { return await files.resumeOperation!(op); }
+        const kind = op.kind;
+        const redo = button(tr(`zotcloud-operation-again-${kind}`));
+        redo.dataset.action = "again";
+        redo.addEventListener("click", () => run(redo, async () => {
+          try { await again[kind](); }
           finally { await showOperations(); }
         }));
-        row.appendChild(finish);
+        row.appendChild(redo);
       }
       const abandon = button(tr("zotcloud-operation-abandon"));
       abandon.dataset.action = "abandon";
       abandon.addEventListener("click", () => run(abandon, async () => {
+        // Only an unpublished push has anything to take back.
+        const added = op.kind === "push" && op.phase === "uploading" ? op.data.created : [];
+        if (added.length && !await confirmPlan(doc, {
+          title: tr("zotcloud-confirm-abandon-title"),
+          action: tr("zotcloud-operation-abandon"),
+          targets: [],
+          summary: tr("zotcloud-confirm-abandon-summary"),
+          groups: [{ title: tr("zotcloud-plan-removed"), names: added }],
+          irreversible: tr("zotcloud-confirm-abandon-irreversible"),
+        })) return;
         await files.abandonOperation!(op);
         await showOperations();
         return tr("zotcloud-operation-abandoned");

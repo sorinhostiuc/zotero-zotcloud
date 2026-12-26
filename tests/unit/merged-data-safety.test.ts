@@ -6,7 +6,7 @@
  */
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 const merged = existsSync(join(__dirname, "file-world.ts"));
 const world = () => import(/* @vite-ignore */ ["./file", "world"].join("-")) as Promise<any>;
@@ -53,5 +53,20 @@ describe.skipIf(!merged)("with upload-first Push", () => {
     await client.engine.pushToCloud();
     expect(incomplete()).toEqual([]);
     expect(Object.keys(cloud.manifest().files)).toHaveLength(3);
+  });
+
+  it("F-09: stop() during Force full sync ends as cancelled, not as an error", async () => {
+    const { Cloud, createClient } = await world();
+    const cloud = new Cloud();
+    const client = await createClient(cloud, "local");
+    for (const key of ["A1", "A2", "A3"]) client.add(key, `content of ${key}`);
+    const log = (globalThis as any).Zotero.log as ReturnType<typeof vi.fn>;
+    cloud.fault = ({ op, path }: { op: string; path: string }) => {
+      if (op === "PUT" && path.endsWith(".pdf") && !client.engine.stopped) {
+        return () => { client.engine.stop(); log.mockClear(); };
+      }
+    };
+    await expect(client.engine.forceFullSync()).rejects.toMatchObject({ name: "TransferCancelledError" });
+    expect(log.mock.calls.filter(call => String(call[0]).includes("ERROR"))).toEqual([]);
   });
 });

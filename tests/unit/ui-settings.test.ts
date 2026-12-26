@@ -121,7 +121,7 @@ describe("settings window", () => {
   let actions: Record<string, ReturnType<typeof vi.fn>>;
   let disconnect: ReturnType<typeof vi.fn>;
 
-  function render() {
+  function render(more: Record<string, unknown> = {}) {
     actions = {
       pushToCloud: vi.fn(async () => "Pushed"),
       pullFromCloud: vi.fn(async () => "Pulled"),
@@ -137,6 +137,7 @@ describe("settings window", () => {
     Z.ZotCloud = {
       syncEngine: {
         ...actions,
+        ...more,
         getConnections: () => [connection],
         getProvider: () => connection.provider,
         startPeriodicSync: vi.fn(),
@@ -174,6 +175,36 @@ describe("settings window", () => {
     (document.getElementById("zotcloud-confirm-accept") as HTMLButtonElement).click();
     await tick();
     expect(action()).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["Push again", "Push the local library to the cloud?", () => actions.pushToCloud],
+    ["Delete again", "Delete cloud data?", () => actions.deleteAllCloudData],
+  ])("'%s' on an interrupted operation asks anew and shows a failure as one (U-06, U-10)", async (label, title, action) => {
+    const kind = label === "Push again" ? "push" : "delete";
+    const resume = vi.fn();
+    render({
+      listInterruptedOperations: async () => [
+        { kind, phase: "removing", connection: "webdav", startedAt: 0, data: { created: [] } }],
+      resumeOperation: resume,
+    });
+    await tick();
+    button(label).click();
+    await tick();
+    expect(document.getElementById("zotcloud-confirm")!.textContent).toContain(title);
+    (document.getElementById("zotcloud-confirm-cancel") as HTMLButtonElement).click();
+    await tick();
+    expect(action()).not.toHaveBeenCalled();
+
+    action().mockResolvedValue("Done (errors: webdav: 1 file stays)");
+    button(label).click();
+    await tick();
+    (document.getElementById("zotcloud-confirm-accept") as HTMLButtonElement).click();
+    await tick();
+    const status = document.getElementById("zotcloud-action-status")!;
+    expect(status.textContent).toContain("\u2717");
+    expect(status.style.color).toBe("rgb(163, 45, 45)");
+    expect(resume).not.toHaveBeenCalled();
   });
 
   it("the encryption box refuses with an explanation", () => {

@@ -178,8 +178,9 @@ describe("file operations of the engine", () => {
     ]),
     recoverMissingFiles: vi.fn(async () => ({ done: 1, total: 1 })),
     listInterruptedOperations: vi.fn(async () => [
-      { kind: "push", connection: "webdav", startedAt: 0, data: { remove: [{ path: "/Z/old.json" }] } },
-      { kind: "cleanup", connection: "webdav", startedAt: 0, data: { remove: [] } },
+      { kind: "push", phase: "uploading", connection: "webdav", startedAt: 0, data: { created: ["/Z/half.json"] } },
+      { kind: "delete", phase: "removing", connection: "webdav", startedAt: 0, data: { created: [] } },
+      { kind: "cleanup", phase: "removing", connection: "webdav", startedAt: 0, data: { created: [] } },
     ]),
     resumeOperation: vi.fn(async () => "Finished"),
     abandonOperation: vi.fn(async () => {}),
@@ -211,13 +212,15 @@ describe("file operations of the engine", () => {
     expect(await prepared).toBeNull();
   });
 
+  let again: { push: any; delete: any };
   async function render(fake: unknown) {
+    again = { push: vi.fn(async () => {}), delete: vi.fn(async () => {}) };
     document.body.innerHTML = '<div id="root"></div>';
     appendFileActions(byId<HTMLElement>("root"), document, fake, (label) => {
       const button = document.createElement("button");
       button.textContent = label;
       return button;
-    });
+    }, again);
     await tick();
   }
 
@@ -237,25 +240,39 @@ describe("file operations of the engine", () => {
     expect(byId("zotcloud-files-status").textContent).toBe("Downloaded 1 of 1 files.");
   });
 
-  it("finishes (after asking) or abandons an interrupted operation, and offers no cleanup", async () => {
+  const actions = (name: string) => document.querySelectorAll<HTMLButtonElement>(`[data-action=${name}]`);
+
+  it("never resumes: Push and Delete are done again from scratch (U-06)", async () => {
     const fake = engine();
     await render(fake);
-    const actions = (name: string) => document.querySelectorAll<HTMLButtonElement>(`[data-action=${name}]`);
-    expect(actions("resume")).toHaveLength(1); // not for a cleanup
-    expect(actions("abandon")).toHaveLength(2);
-    actions("resume")[0].click();
-    await tick();
-    expect(byId("zotcloud-confirm").textContent).toContain("/Z/old.json");
+    expect([...actions("again")].map(b => b.textContent)).toEqual(["Push again", "Delete again"]);
+    for (const b of actions("again")) { b.click(); await tick(); }
+    expect(again.push).toHaveBeenCalledTimes(1);
+    expect(again.delete).toHaveBeenCalledTimes(1);
     expect(fake.resumeOperation).not.toHaveBeenCalled();
-    byId("zotcloud-confirm-accept").click();
-    await tick();
-    expect(fake.resumeOperation).toHaveBeenCalled();
-    actions("abandon")[1].click();
-    await tick();
-    expect(fake.abandonOperation).toHaveBeenCalledWith(expect.objectContaining({ kind: "cleanup" }));
     expect(document.body.textContent).not.toMatch(/clean ?up cloud|remove unused/i);
     expect(fake.planCloudCleanup).not.toHaveBeenCalled();
     expect(fake.executeCloudCleanup).not.toHaveBeenCalled();
+  });
+
+  it("abandoning an unfinished push lists what goes, and waits for a yes (U-08, U-09)", async () => {
+    const fake = engine();
+    await render(fake);
+    actions("abandon")[0].click();
+    await tick();
+    expect(byId("zotcloud-confirm").textContent).toContain("/Z/half.json");
+    byId("zotcloud-confirm-cancel").click();
+    await tick();
+    expect(fake.abandonOperation).not.toHaveBeenCalled();
+    actions("abandon")[0].click();
+    await tick();
+    byId("zotcloud-confirm-accept").click();
+    await tick();
+    expect(fake.abandonOperation).toHaveBeenCalledWith(expect.objectContaining({ kind: "push" }));
+    actions("abandon")[1].click(); // a delete: forgetting it removes nothing
+    await tick();
+    expect(byId("zotcloud-confirm")).toBeNull();
+    expect(fake.abandonOperation).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "delete" }));
   });
 
   it("shows nothing when the engine has no such calls", async () => {
