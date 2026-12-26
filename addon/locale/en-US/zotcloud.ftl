@@ -55,9 +55,10 @@ zotcloud-outcome-failed-files = { $count ->
         [one] { $count } file failed, see Transfer Progress
        *[other] { $count } files failed, see Transfer Progress
     }
-zotcloud-error-unreadable = { $count } object(s) of the Zotero library could not be read. Nothing was sent; ZotCloud tries again at the next sync. { $names }
+zotcloud-error-unreadable = { $count } object(s) of the Zotero library cannot be read, so this was not done and nothing was changed: { $names }
 zotcloud-notice-rebuilt = ZotCloud's own database (zotcloud.sqlite) was missing and is being rebuilt by comparing this library with the cloud. Differences appear as conflicts. Items erased here shortly before may come back.
 zotcloud-notice-manifest-repaired = { $connection }: manifest.json in the cloud was cut off, so no computer could sync. It was completed from the rest of the cloud data; a copy of the damaged file is in { $file }
+zotcloud-notice-unread = { $count } object(s) of the Zotero library cannot be read and are left out of syncing; everything else is synced. ZotCloud tries them again at every sync: { $names }
 zotcloud-notice-library = ZotCloud could not read the Zotero library completely, so it is not syncing. It tries again at every sync. { $error }
 zotcloud-error-busy = A sync is already in progress. Wait for it to finish.
 zotcloud-notice-defaults = Now on by default: { $options }. You can change this in ZotCloud Settings.

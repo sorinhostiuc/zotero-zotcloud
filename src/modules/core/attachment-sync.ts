@@ -19,6 +19,7 @@ import {
   ManifestEntry, ManifestStore, olderVersions, ownersOf, recordReplacement, samePathKey, setPath,
 } from "./attachment-manifest";
 import { FileState, LocalFile, statFile } from "./file-state";
+import { isUnloaded, loadLibrary, titleOf } from "./library-data";
 import { PendingUpload, PendingUploads } from "./pending-uploads";
 import { MAX_PARALLEL_TRANSFERS, transferSlots } from "./queue-manager";
 import { FileMetadata } from "./types";
@@ -389,7 +390,7 @@ export class AttachmentSync {
         if (token.cancelled) return false;
         const { item, entry } = job;
         const key = AttachmentSync.uploadKey(this.connection, item.libraryID, item.key);
-        const name = item.getDisplayTitle?.() || item.key;
+        const name = titleOf(item);
         let transfer: number | null = null;
         const own = token.child();
         try {
@@ -533,7 +534,7 @@ export class AttachmentSync {
     const { size } = await statFile(path);
     if (maxSize > 0 && size > maxSize) {
       transferMonitor.record("info",
-        `${item.getDisplayTitle?.() || item.key}: not uploaded, larger than the limit in Settings (${this.formatSize(size)})`);
+        `${titleOf(item)}: not uploaded, larger than the limit in Settings (${this.formatSize(size)})`);
       reportTooLarge(item, size);
       return "too-large";
     }
@@ -731,7 +732,7 @@ export class AttachmentSync {
   private async downloadAttachment(
     { item, hash }: DownloadJob, { files, purged }: AttachmentManifest, runToken: CancelToken, place: PoolPlace,
   ): Promise<DownloadOutcome> {
-    const label = item.getDisplayTitle?.() || item.key;
+    const label = titleOf(item);
     const entry = files[hash];
     if (!entry && purged?.[hash]) {
       transferMonitor.record("info", `${label}: its file was removed from the cloud by a cleanup`);
@@ -1104,16 +1105,18 @@ export class AttachmentSync {
   // --- Move / Reorganize ---
 
   /** Remember that an item's file should be elsewhere under the current settings. */
-  private planMove(item: any, hash: string, files: AttachmentManifest["files"], moves: Map<string, string>): void {
-    if (this.provider.encrypted) return; // names say nothing there
+  /** False if the item cannot be read, so its path is not known. */
+  private planMove(item: any, hash: string, files: AttachmentManifest["files"], moves: Map<string, string>): boolean {
+    if (this.provider.encrypted) return true; // names say nothing there
     const entry = files[hash];
     let wanted: string;
-    try { wanted = this.resolveCloudPath(item); } catch { return; }
+    try { wanted = this.resolveCloudPath(item); } catch { return false; }
     // Also without the suffix that keeps two files apart, as 0.1.11 names them.
     // A name written under the former rules (0.1.11 left "J. Clin. Oncol." with its
     // last dot) still works and stays; today's rules are for new files.
     const present = withoutSuffix(entryPath(hash, entry), hash).split("/").map(sanitize).join("/");
     if (present !== wanted) moves.set(hash, wanted);
+    return true;
   }
 
   /**
@@ -1272,17 +1275,23 @@ export class AttachmentSync {
   async reorganizeAttachments(): Promise<number> {
     const { files } = await this.manifests.read();
     const moves = new Map<string, string>();
+    let unreadable = 0;
     transferMonitor.beginRun("Reorganizing attachments", Object.keys(files).length, false);
     try {
+      await loadLibrary(Zotero.Libraries.userLibraryID);
       for (const [hash, entry] of Object.entries(files)) {
         transferMonitor.skipFile();
         if (entry.removedAt) continue;
         const item = ownersOf(entry)
           .map(key => Zotero.Items.getByLibraryAndKey(Zotero.Libraries.userLibraryID, key))
           .find(found => found && found.isAttachment());
-        if (item) this.planMove(item, hash, files, moves);
+        if (item && !this.planMove(item, hash, files, moves)) {
+          unreadable++;
+          logError(`${item.key} cannot be read, its file stays where it is`);
+        }
       }
-      const { moved, failed } = await this.moveFiles(moves);
+      const result = await this.moveFiles(moves);
+      const moved = result.moved, failed = result.failed + unreadable;
       log(`Reorganization complete: ${moved} files moved, ${failed} failed`);
       if (failed > 0) throw new Error(tr("zotcloud-reorganize-failed", { failed, moved }));
       return moved;
@@ -1443,19 +1452,21 @@ export class AttachmentSync {
       .map((c: any) => c.lastName || c.firstName || "");
 
     let title = "";
-    try { title = item.getField?.("title") || ""; } catch { /* */ }
+    // A file must not be named "Unknown" because its item cannot be read just now.
+    const ignore = (err: unknown) => { if (isUnloaded(err)) throw err; };
+    try { title = item.getField?.("title") || ""; } catch (err) { ignore(err); }
 
     let year = "";
     try {
       const date = item.getField?.("date") || "";
       const match = date.match(/\d{4}/);
       if (match) year = match[0];
-    } catch { /* */ }
+    } catch (err) { ignore(err); }
 
     let journal = "";
     try {
       journal = item.getField?.("publicationTitle") || item.getField?.("journalAbbreviation") || "";
-    } catch { /* */ }
+    } catch (err) { ignore(err); }
 
     let itemType = "";
     try { itemType = Zotero.ItemTypes.getName(item.itemTypeID) || ""; } catch { /* */ }

@@ -9,7 +9,7 @@ import {
   oursGone, ownerOf, parseStamp, replacedBaselines, sharedForm, stampFor, withLibrary,
 } from "./conflict-resolver";
 import { ChangeLog } from "./change-log";
-import { loadLibraries, loadLibrary } from "./library-data";
+import { loadLibraries, loadLibrary, titleOf } from "./library-data";
 import { PendingDownloads } from "./pending-downloads";
 import { StateManager } from "./state-manager";
 import { SyncStore } from "./sync-store";
@@ -55,6 +55,15 @@ export interface UpgradeInfo {
   snapshots: Record<string, number>;
   /** Unsent edits whose previous version is unknown on this device. */
   unknownBase: string[];
+}
+
+/** An object that cannot be read although its library is loaded (G-21). */
+interface Unread {
+  name: string;
+  /** Edited here since, so its first version is not one everybody has. */
+  edited?: boolean;
+  /** What arrived for it meanwhile, oldest first. */
+  held: Array<{ conn: string | null; options: ApplyOptions; incoming: Incoming[] }>;
 }
 
 const subcollections = (collection: any): any[] =>
@@ -123,6 +132,9 @@ export class Replica {
   private missed = false;
   /** Erased objects that could not be recorded. Nothing else tells of them. */
   private unrecorded = new Set<string>();
+  /** Left out of syncing until they can be read again. Also in the store. */
+  private unread = new Map<string, Unread>();
+  private unreadShown = "";
 
   constructor(private stateManager: StateManager) {}
 
@@ -152,6 +164,7 @@ export class Replica {
   async settled(): Promise<void> {
     await this.exclusive(async () => {
       if (this.missed || this.unrecorded.size) await this.captureMissed();
+      if (this.unread.size) await this.retryUnread();
     });
   }
 
@@ -169,6 +182,8 @@ export class Replica {
 
   private async open(): Promise<void> {
     this.store = await SyncStore.open();
+    this.unread = new Map(await this.store.getMeta<Array<[string, Unread]>>("unread") || []);
+    this.showUnread();
     await this.countConflicts();
     const newest = await ChangeLog.newestTimestamp();
     const seeded = await this.store.getMeta<number>("seeded");
@@ -242,6 +257,7 @@ export class Replica {
   private async upgrade(): Promise<void> {
     log("Setting up versions for the existing library");
     this.upgraded = true;
+    this.unread.clear(); // of an attempt that did not get to the end
     const rows = await ChangeLog.all();
     this.stateManager.raiseSeq(rows.reduce((max, row) => Math.max(max, row.timestamp), 0));
     const byEntity = new Map<string, ChangeEvent[]>();
@@ -280,6 +296,12 @@ export class Replica {
       this.store.enqueue(id, waitingFor);
     };
     await this.forEachObject((id, _obj, current) => seed(id, current));
+    for (const [id, mark] of this.unread) {
+      const last = byEntity.get(id)?.pop();
+      byEntity.delete(id); // it is not gone
+      if (last && [...this.targets].some(conn => last.timestamp > (sent.get(conn) ?? 0))) mark.edited = true;
+    }
+    await this.saveUnread();
     for (const id of [...byEntity.keys()]) seed(id, null);
     await this.store.setMeta("upgrade", {
       clock: this.stateManager.getClock(),
@@ -338,18 +360,118 @@ export class Replica {
     }
   }
 
+  // --- Objects that cannot be read ---
+
+  /**
+   * One damaged object must not stop the others (G-21). It is neither deleted
+   * nor unchanged: it is left out, and what arrives for it is kept, until it
+   * can be read. To call only with its library loaded.
+   */
+  private async readable(ref: EntityRef, obj: any, edited = false): Promise<boolean> {
+    try {
+      readObject(ref.type, obj);
+      return true;
+    } catch { /* load it by itself */ }
+    try {
+      await obj.loadAllData?.(true);
+      readObject(ref.type, obj);
+      return true;
+    } catch (err) {
+      const id = refId(ref);
+      const mark = this.unread.get(id);
+      if (mark) mark.edited ||= edited;
+      else {
+        const known = await this.store.get(id);
+        this.unread.set(id, { name: `${ref.type} ${known?.f["f:title"] || known?.f.name || titleOf(obj)}`, edited, held: [] });
+        logError(`Could not read ${id}, it is left out`, err);
+      }
+      return false;
+    }
+  }
+
+  private async saveUnread(): Promise<void> {
+    await this.store.setMeta("unread", [...this.unread]);
+    this.showUnread();
+  }
+
+  /** Named once, not at every sync. */
+  private showUnread(): void {
+    const text = this.unread.size ? tr("zotcloud-notice-unread", { count: this.unread.size, names: this.unreadNames() }) : "";
+    if (text === this.unreadShown) return;
+    this.unreadShown = text;
+    if (text) transferMonitor.notice("unread", text);
+    else transferMonitor.clearNotice("unread");
+  }
+
+  private unreadNames(): string {
+    const names = [...this.unread.values()].map(mark => mark.name);
+    return names.slice(0, 3).join("; ") + (names.length > 3 ? "; ..." : "");
+  }
+
+  /** For what needs the whole library: replacing the cloud data with it. */
+  unreadBlocker(): string[] {
+    return this.unread.size ? [tr("zotcloud-error-unreadable", { count: this.unread.size, names: this.unreadNames() })] : [];
+  }
+
+  private async hold(id: string, conn: string | null, incoming: Incoming[], options: ApplyOptions): Promise<void> {
+    const { held } = this.unread.get(id)!;
+    const entry = { conn, options, incoming };
+    if (incoming.length && !held.some(other => JSON.stringify(other) === JSON.stringify(entry))) held.push(entry);
+    await this.saveUnread();
+  }
+
+  /** What became readable takes part again: first what is here, then what arrived meanwhile. */
+  private async retryUnread(): Promise<void> {
+    const back: string[] = [];
+    for (const [id, mark] of [...this.unread]) {
+      const ref = parseRef(id);
+      const libraryID = libraryIDOf(ref.lib);
+      if (libraryID === null) continue; // a group that is not here any more, or not editable
+      await loadLibrary(libraryID);
+      const obj = findObject(ref, libraryID);
+      if (obj && !await this.readable(ref, obj)) continue;
+      this.unread.delete(id);
+      try {
+        const known = await this.store.get(id);
+        if (obj && (known || mark.edited)) await this.captureNow([ref], this.changed);
+        else if (obj) {
+          const current = readObject(ref.type, obj);
+          if (isSyncable(ref.type, current)) {
+            this.store.put(id, baselineState(current));
+            if (ref.lib === "u") this.store.enqueue(id, this.targets);
+          }
+        }
+        for (const { conn, options, incoming } of mark.held) {
+          const from = conn && this.targets.has(conn) ? conn : null;
+          await this.store.flush();
+          await this.applyOne(from, id, incoming, options, new Set(from ? await this.store.queuedIds(from) : []));
+        }
+        await this.store.flush();
+      } catch (err) {
+        this.unread.set(id, mark); // everything above can be done twice
+        throw err;
+      }
+      log(`${id} can be read again`);
+      back.push(id);
+    }
+    if (!back.length) return;
+    await this.cutCycles(back);
+    await this.saveUnread();
+    await this.countConflicts();
+  }
+
   // --- Local edits ---
 
   /**
    * Visit every synced object of My Library and of the groups that can be
    * edited here, leaving time for the interface.
-   * Throws if one could not be read: the caller must not go on as if the rest
-   * were the whole library.
+   * Throws if a library cannot be loaded: the caller must not go on as if the
+   * rest were everything. Single objects that cannot be read are left out and
+   * remembered, see readable().
    */
   private async forEachObject(visit: (id: string, obj: any, current: Fields) => void): Promise<void> {
     const Z = Zotero as any;
     const groups: Array<{ libraryID: number; editable: boolean }> = Z.Groups?.getAll?.() || [];
-    const unreadable: string[] = [];
     let count = 0;
     for (const libraryID of [Zotero.Libraries.userLibraryID, ...groups.filter(g => g.editable).map(g => g.libraryID)]) {
       const lib = libOf(libraryID);
@@ -361,27 +483,21 @@ export class Replica {
         ...(await Zotero.Items.getAll(libraryID, false, true)).map((obj: any): [EntityType, any] => ["item", obj]),
       ];
       for (const [type, obj] of objects) {
+        const ref: EntityRef = { lib, type, key: obj.key };
         let current: Fields | undefined;
         try {
           current = readObject(type, obj);
         } catch {
-          try {
-            await obj.loadAllData?.(true);
-            current = readObject(type, obj);
-          } catch (err) {
-            logError(`Could not read ${type} ${obj?.key}`, err);
-            unreadable.push(`${type} ${obj?.key}: ${errorMessage(err)}`);
-          }
+          if (await this.readable(ref, obj)) current = readObject(type, obj);
         }
-        if (current) visit(refId({ lib, type, key: obj.key }), obj, current);
+        // Readable again just now: retryUnread() has more to do than a visit.
+        if (current && !this.unread.has(refId(ref))) visit(refId(ref), obj, current);
         if (++count % BATCH === 0) await this.store.flush();
         await breathe();
       }
     }
     await this.store.flush();
-    if (unreadable.length) {
-      throw new Error(tr("zotcloud-error-unreadable", { count: unreadable.length, names: unreadable.slice(0, 3).join("; ") }));
-    }
+    if (this.unread.size) await this.saveUnread();
   }
 
   /**
@@ -429,8 +545,10 @@ export class Replica {
       if (ref.type !== "collection") continue;
       const libraryID = libraryIDOf(ref.lib);
       const obj = libraryID === null ? null : findObject(ref, libraryID);
-      if (!obj?.deleted) continue;
-      for (const { key } of subcollections(obj)) all.set(refId({ ...ref, key }), { ...ref, key });
+      try {
+        if (!obj?.deleted) continue;
+        for (const { key } of subcollections(obj)) all.set(refId({ ...ref, key }), { ...ref, key });
+      } catch { /* cannot be read: captureNow() finds that out for each */ }
     }
     return [...all.values()];
   }
@@ -495,7 +613,19 @@ export class Replica {
     for (const ref of refs) {
       const id = refId(ref);
       const before = states.get(id);
-      let next = update(ref, before);
+      let next: EntityState | null;
+      try {
+        next = update(ref, before);
+      } catch (err) {
+        const libraryID = libraryIDOf(ref.lib);
+        const obj = libraryID === null ? null : findObject(ref, libraryID);
+        if (!obj) throw err;
+        if (!await this.readable(ref, obj, true)) {
+          await this.saveUnread();
+          continue;
+        }
+        next = update(ref, before);
+      }
       // Changed while the first start was still reading the library: which
       // value was edited is only known by comparing with the cloud.
       if (!next && early && before && !before.f.deleted) {
@@ -563,6 +693,7 @@ export class Replica {
       if (next !== id || !chain.has(id)) continue; // not part of a cycle
       const [cut] = [...chain].sort(([a, x], [b, y]) =>
         parseStamp(stampFor(y, "parentKey")).seq - parseStamp(stampFor(x, "parentKey")).seq || (a < b ? -1 : 1));
+      if ([...chain.keys()].some(member => this.unread.has(member))) continue;
       log(`Collections contain each other, moving ${cut[0]} to the top level`);
       for (const [member, state] of [cut, ...[...chain].filter(entry => entry !== cut)]) {
         const ref = parseRef(member);
@@ -623,6 +754,10 @@ export class Replica {
     const ref = parseRef(id);
     const libraryID = libraryIDOf(ref.lib);
     if (libraryID === null) return null; // a group this device does not have
+    if (this.unread.has(id)) {
+      await this.hold(id, conn, incoming, options);
+      return null;
+    }
     const known = await this.store.get(id);
     const hidden = await this.workBelow(ref, libraryID, incoming);
 
@@ -631,7 +766,14 @@ export class Replica {
     let state = known;
     let edited = false;
     if (obj) {
-      const current = readObject(ref.type, obj);
+      let current: Fields;
+      try {
+        current = readObject(ref.type, obj);
+      } catch {
+        // Either loaded now, or marked and then held.
+        await this.readable(ref, obj);
+        return this.applyOne(conn, id, incoming, options, queued, kept);
+      }
       if (!state) state = baselineState(current);
       else {
         const changes = localChanges(state, current);
@@ -717,6 +859,14 @@ export class Replica {
       // Zotero may have kept unsaved values in memory: go back to the database.
       try { await obj?.reload?.(null, true); } catch { /* new object */ }
       const stored = findObject(ref, libraryID);
+      if (stored && !await this.readable(ref, stored)) {
+        if (edited) {
+          this.store.put(id, before!);
+          this.store.enqueue(id, this.targets);
+        }
+        await this.hold(id, conn, incoming, options);
+        return null;
+      }
       if (stored) next = withLibrary(next, readObject(ref.type, stored));
     }
 
@@ -763,7 +913,9 @@ export class Replica {
   /** Zotero moved the subcollections to the Trash together with `obj`. */
   private async captureTrashedAlong(ref: EntityRef, obj: any): Promise<void> {
     if (ref.type !== "collection" || !obj?.deleted) return;
-    await this.captureNow(subcollections(obj).map(sub => ({ ...ref, key: sub.key })), this.changed);
+    let subs: any[];
+    try { subs = subcollections(obj); } catch { return; } // one below cannot be read; looked at again at the next start
+    await this.captureNow(subs.map(sub => ({ ...ref, key: sub.key })), this.changed);
   }
 
   private isWhatTheCloudHas(ref: EntityRef, state: EntityState, incoming: Incoming[]): boolean {
@@ -810,10 +962,15 @@ export class Replica {
         collect(child);
       }
     };
-    if (ref.type === "item") collect(item);
-    else if (ref.type === "collection") {
-      for (const sub of subcollections(item)) if (!sub.deleted) below.push({ ...ref, key: sub.key });
+    try {
+      if (ref.type === "item") collect(item);
+      else if (ref.type === "collection") {
+        for (const sub of subcollections(item)) if (!sub.deleted) below.push({ ...ref, key: sub.key });
+      }
+    } catch {
+      return true; // nobody can tell what is there
     }
+    if (below.some(child => this.unread.get(refId(child))?.edited)) return true;
     const seen = Number(clock[this.me]) || 0;
     const states = await this.store.getMany(below.map(refId));
     for (const childRef of below) {
@@ -1060,6 +1217,7 @@ export class Replica {
       if (choice === "both" && !conflict.canKeepBoth) throw new Error("Both versions cannot be kept for this conflict.");
       const parts = [conflict, ...(await this.store.conflicts("open")).filter(c => c.parent === conflict.id)];
       await loadLibraries(parts.map(part => libraryIDOf(parseRef(part.entity).lib)));
+      await this.requireReadable(parts);
       for (const part of parts) {
         const ref = parseRef(part.entity);
         const state = await this.store.get(part.entity);
@@ -1092,6 +1250,7 @@ export class Replica {
       // What was decided together with it comes back together with it.
       const parts = [conflict, ...(await this.store.conflicts("resolved")).filter(c => c.parent === conflict.id)];
       await loadLibraries(parts.map(part => libraryIDOf(parseRef(part.entity).lib)));
+      await this.requireReadable(parts);
       let first: ConflictRecord | undefined;
       for (const part of parts) {
         const ref = parseRef(part.entity);
@@ -1118,6 +1277,20 @@ export class Replica {
     });
     await this.retryWaiting();
     return archived;
+  }
+
+  /** Before the first of them is changed. */
+  private async requireReadable(parts: ConflictRecord[]): Promise<void> {
+    for (const { entity } of parts) {
+      const ref = parseRef(entity);
+      const libraryID = libraryIDOf(ref.lib);
+      const obj = libraryID === null ? null : findObject(ref, libraryID);
+      if (this.unread.has(entity) || obj && !await this.readable(ref, obj)) {
+        const { name } = this.unread.get(entity)!;
+        await this.saveUnread();
+        throw new Error(tr("zotcloud-error-unreadable", { count: 1, names: name }));
+      }
+    }
   }
 
   /** Give values of an entity by decision, in the library and for all devices. */

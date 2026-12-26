@@ -5,7 +5,7 @@ import { MANIFEST_PATH } from "./attachment-manifest";
 import { CloudChanges, CloudLog, DamagedFile, manifestRepair, PreparedSnapshot, Remote } from "./cloud-log";
 import { libOf, libraryIDOf, parseRef, refId } from "./entity";
 import { ApplyOptions, Replica } from "./replica";
-import { loadLibraries, loadLibrary } from "./library-data";
+import { loadLibraries, loadLibrary, titleOf } from "./library-data";
 import { transferSlots } from "./queue-manager";
 import { AttachmentSync } from "./attachment-sync";
 import { PendingDownloads } from "./pending-downloads";
@@ -418,7 +418,7 @@ export class SyncEngine {
     for (const [key, entry] of failed) {
       await loadLibrary(entry.libraryID);
       const item = Zotero.Items.getByLibraryAndKey(entry.libraryID, entry.itemKey) as any;
-      const name = item?.getDisplayTitle?.() || entry.itemKey;
+      const name = item ? titleOf(item) : entry.itemKey;
       transferMonitor.setFailure(key, `${name}: ${entry.lastError}`);
     }
     await showFileConflicts();
@@ -588,6 +588,7 @@ export class SyncEngine {
     if (!conn) throw new Error(`Connection ${connKey} not found`);
 
     await this.initialSync(conn);
+    transferMonitor.clearNotice(`sync:${connKey}`); // about an earlier attempt, or the folder used before
 
     // Update connection sync state
     conn.lastSyncedTimestamp = Date.now();
@@ -899,6 +900,9 @@ export class SyncEngine {
     return this.runExclusive(async () => {
       await this.prepare();
       for (const conn of this.connections) if (conn.enabled) await this.cloudLog.readManifest(this.remoteOf(conn)); // repairs a cut-off one
+      await this.replica.scanLibrary();
+      plan.blockers.push(...this.replica.unreadBlocker());
+      if (plan.blockers.length) return plan;
       const here = await localHashes(await Zotero.Items.getAll(Zotero.Libraries.userLibraryID));
       for (const target of this.targets()) {
         const part = await planPushTarget(target, here);
@@ -946,6 +950,9 @@ export class SyncEngine {
   /** This library, as a push sends it. `done` is for after the push: other devices can see it now. */
   private async pushContent(conn: ProviderConnection): Promise<{ content: PushContent; done: () => Promise<void> }> {
     await this.replica.scanLibrary();
+    // What is left out would be missing in the cloud afterwards.
+    const [blocker] = this.replica.unreadBlocker();
+    if (blocker) throw new Error(blocker);
     const remote = this.remoteOf(conn);
     let snapshot: PreparedSnapshot | undefined;
     return {

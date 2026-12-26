@@ -59,9 +59,10 @@ zotcloud-outcome-failed-files = { $count ->
         [few] { $count } fișiere au eșuat, vedeți Progresul transferurilor
        *[other] { $count } de fișiere au eșuat, vedeți Progresul transferurilor
     }
-zotcloud-error-unreadable = { $count } obiect(e) din biblioteca Zotero nu au putut fi citite. Nu s-a trimis nimic; ZotCloud încearcă din nou la următoarea sincronizare. { $names }
+zotcloud-error-unreadable = { $count } obiect(e) din biblioteca Zotero nu pot fi citite, deci operația nu s-a făcut și nu s-a schimbat nimic: { $names }
 zotcloud-notice-rebuilt = Baza de date proprie a ZotCloud (zotcloud.sqlite) lipsea și este refăcută prin compararea bibliotecii cu cloudul. Diferențele apar drept conflicte. Elementele șterse definitiv aici cu puțin timp înainte pot reveni.
 zotcloud-notice-manifest-repaired = { $connection }: fișierul manifest.json din cloud era trunchiat și niciun calculator nu putea sincroniza. A fost completat din restul datelor din cloud; o copie a fișierului deteriorat este în { $file }
+zotcloud-notice-unread = { $count } obiect(e) din biblioteca Zotero nu pot fi citite și sunt lăsate în afara sincronizării; restul se sincronizează. ZotCloud le încearcă din nou la fiecare sincronizare: { $names }
 zotcloud-notice-library = ZotCloud nu a putut citi complet biblioteca Zotero, deci nu sincronizează. Încearcă din nou la fiecare sincronizare. { $error }
 zotcloud-error-busy = O sincronizare este deja în curs. Așteptați să se termine.
 zotcloud-notice-defaults = Activate acum în mod implicit: { $options }. Puteți schimba în Setări ZotCloud.

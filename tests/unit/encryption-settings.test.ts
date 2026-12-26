@@ -180,6 +180,23 @@ describe("connection card", () => {
     await gate.upload(`${F}/x`, "ok");
     expect(cloud.requests.some(r => r.op === "DELETE")).toBe(false);
   });
+  it("G-20: any decision clears the notice that uploads are stopped, and only that connection's", async () => {
+    const texts = () => transferMonitor.getState().notices.map(n => n.text).filter(text => text.includes("decide"));
+    const stopped = () => { for (const key of ["webdav", "dropbox"]) transferMonitor.notice(`sync:${key}`, `${key}: zotcloud-enc-decide`); };
+    profile.prefs.set("extensions.zotcloud.encryptData", true);
+    stopped();
+    card(gated(cloud.provider(), "webdav", F));
+    press("zotcloud-enc-choice-new-folder");
+    expect(texts()).toHaveLength(2); // nothing is decided yet
+    const made = form({ ticked: true });
+    type("zotcloud-passphrase", PASS); type("zotcloud-passphrase-again", PASS);
+    await made.prepare(cloud.provider(), "webdav", "/New");
+    expect(texts()).toEqual(["dropbox: zotcloud-enc-decide"]);
+    stopped();
+    press("zotcloud-enc-choice-continue");
+    expect(texts()).toEqual(["dropbox: zotcloud-enc-decide"]);
+    transferMonitor.clearNotice("sync:dropbox");
+  });
   it("asks for a passphrase that is missing", async () => {
     const made = form({ ticked: true });
     type("zotcloud-passphrase", PASS); type("zotcloud-passphrase-again", PASS);

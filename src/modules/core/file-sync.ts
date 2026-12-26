@@ -1,6 +1,7 @@
 import { AttachmentSync, DownloadJob, TransferFailure, UploadJob, UploadSummary } from "./attachment-sync";
 import { AttachmentManifest, currentVersions, isMarked, olderVersions, ownersOf } from "./attachment-manifest";
 import { FileState, statFile } from "./file-state";
+import { titleOf } from "./library-data";
 import { PendingDownload, PendingDownloads } from "./pending-downloads";
 import { PendingUploads } from "./pending-uploads";
 import { activeLibraryItems } from "./snapshot";
@@ -228,7 +229,7 @@ export async function drainUploads(
 
   const summary = await conn.attachmentSync.uploadAll(jobs, async ({ item, entry }, outcome) => {
     if (outcome.status === "failed") {
-      failures.push(`${item.getDisplayTitle?.() || item.key}: ${errorMessage(outcome.failure.error)}`);
+      failures.push(`${titleOf(item)}: ${errorMessage(outcome.failure.error)}`);
     } else if (outcome.status === "done") {
       hashes.set(`${item.libraryID}:${item.key}`, outcome.hash);
       if (entry.announce) await options.announce?.(item);
@@ -255,7 +256,7 @@ export async function drainDownloads(conn: FileConnection, force = false): Promi
       await PendingDownloads.remove(entry);
       transferMonitor.clearFailure(AttachmentSync.downloadKey(conn.key, entry.libraryID, entry.itemKey));
       transferMonitor.record("info",
-        `${item.getDisplayTitle?.() || item.key}: its file was removed from this computer, not downloading it again`);
+        `${titleOf(item)}: its file was removed from this computer, not downloading it again`);
     } else jobs.push({ item, hash: entry.hash, entry });
   }
   totals.total = jobs.length;
@@ -354,7 +355,7 @@ export async function listMissingFiles(connections: FileConnection[]): Promise<M
       connection: cloud?.conn.key || "",
       libraryID,
       itemKey: item.key,
-      title: item.getDisplayTitle?.() || item.key,
+      title: titleOf(item),
       fileName: item.attachmentFilename || entry?.originalName || "",
       size: entry?.size ?? null,
       reason,

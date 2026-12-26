@@ -232,7 +232,7 @@ function machine(client: Client): any {
 
   class Collection extends Base {
     d: any = { name: "", parentKey: false, deleted: false };
-    get name() { return this.d.name; }
+    get name() { return this.data().name; }
     set name(value: string) { this.need(); this.d.name = value; }
     get parentKey() { return this.d.parentKey; }
     set parentKey(value: any) { this.need(); this.d.parentKey = value || false; }
