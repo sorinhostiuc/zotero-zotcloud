@@ -1,5 +1,5 @@
 import {
-  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadDeadline,
+  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadRequest,
   VersionedData,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
@@ -313,12 +313,12 @@ export class PCloudProvider implements CloudProvider {
     init: { method?: string; headers?: Record<string, string>; body?: Uint8Array } = {},
   ): Promise<any> {
     const query = new URLSearchParams(params).toString();
-    const request = fetch(`${base}/${method}?${query}`, {
-      method: init.method || "GET",
-      headers: { Authorization: `Bearer ${this.token!.accessToken}`, ...init.headers },
-      body: init.body as BodyInit | undefined,
-    });
-    const response = await (init.body ? uploadDeadline(request, init.body.byteLength) : guard(request));
+    const url = `${base}/${method}?${query}`;
+    const headers = { Authorization: `Bearer ${this.token!.accessToken}`, ...init.headers };
+    const verb = init.method || "GET";
+    const response = await (init.body
+      ? uploadRequest(url, { method: verb, headers, body: init.body })
+      : guard(fetch(url, { method: verb, headers })));
     if (!response.ok) {
       throw httpError("pCloud", method, response.status, "", response.headers.get("Retry-After"));
     }

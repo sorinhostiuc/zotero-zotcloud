@@ -1,5 +1,5 @@
 import {
-  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadDeadline,
+  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadRequest,
   VersionedData,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
@@ -260,14 +260,14 @@ export class DropboxProvider implements CloudProvider {
   private async request(
     url: string,
     init: { headers?: Record<string, string>; body?: BodyInit },
-    limit: (request: Promise<Response>) => Promise<Response> = r => guard(r),
+    transport: (url: string, init: any) => Promise<Response> = (u, i) => guard(fetch(u, i)),
   ): Promise<Response> {
     await this.ensureAuth();
-    const send = () => limit(fetch(url, {
+    const send = () => transport(url, {
       method: "POST",
       headers: { Authorization: `Bearer ${this.token!.accessToken}`, ...init.headers },
       body: init.body,
-    }));
+    });
     let response = await send();
     if (response.status === 401) {
       await this.refreshToken();
@@ -290,7 +290,7 @@ export class DropboxProvider implements CloudProvider {
     const response = await this.request(
       `${CONTENT_BASE}/files/download`,
       { headers: { "Dropbox-API-Arg": apiArg({ path }) } },
-      r => guard(r, options.token),
+      (u, i) => guard(fetch(u, i), options.token),
     );
     if (!response.ok) throw await dropboxError("download", response, path);
     return response;
@@ -304,7 +304,7 @@ export class DropboxProvider implements CloudProvider {
         headers: { "Content-Type": "application/octet-stream", "Dropbox-API-Arg": apiArg(args) },
         body: chunk as BodyInit,
       },
-      r => uploadDeadline(r, chunk.byteLength),
+      uploadRequest,
     );
     if (!response.ok) throw await dropboxError(endpoint, response, path);
     const text = await response.text(); // append_v2 has no result

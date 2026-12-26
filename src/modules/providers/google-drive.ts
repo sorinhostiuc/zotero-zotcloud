@@ -1,5 +1,5 @@
 import {
-  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadDeadline,
+  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadRequest,
   VersionedData,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
@@ -162,8 +162,6 @@ export class GoogleDriveProvider implements CloudProvider {
     if (body.byteLength > this.simpleLimit) {
       return done(await this.uploadResumable(existingId, metadata, body));
     }
-    const deadline = (r: Promise<Response>) => uploadDeadline(r, body.byteLength);
-
     if (existingId) {
       // Update existing file
       const response = await this.apiRequest(
@@ -171,7 +169,7 @@ export class GoogleDriveProvider implements CloudProvider {
         "PATCH",
         body,
         { "Content-Type": "application/octet-stream" },
-        deadline,
+        uploadRequest,
       );
       return done(await response.json());
     }
@@ -183,7 +181,7 @@ export class GoogleDriveProvider implements CloudProvider {
       "POST",
       this.buildMultipartBody(boundary, metadata, body),
       { "Content-Type": `multipart/related; boundary=${boundary}` },
-      deadline,
+      uploadRequest,
     );
     return done(await response.json());
   }
@@ -218,7 +216,7 @@ export class GoogleDriveProvider implements CloudProvider {
         "PUT",
         chunk,
         { "Content-Range": `bytes ${offset}-${offset + chunk.byteLength - 1}/${total}` },
-        r => uploadDeadline(r, chunk.byteLength),
+        uploadRequest,
       );
       if (response.status !== 308) return response.json();
       // 308: continue after the last byte Drive says it has.
@@ -240,7 +238,7 @@ export class GoogleDriveProvider implements CloudProvider {
       "GET",
       undefined,
       undefined,
-      r => guard(r, options?.token),
+      (u, i) => guard(fetch(u, i), options?.token),
     );
 
     return readBody(response, options);
@@ -428,14 +426,14 @@ export class GoogleDriveProvider implements CloudProvider {
     method: string,
     body?: any,
     extraHeaders?: Record<string, string>,
-    limit: (request: Promise<Response>) => Promise<Response> = r => guard(r),
+    transport: (url: string, init: any) => Promise<Response> = (u, i) => guard(fetch(u, i)),
   ): Promise<Response> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.token!.accessToken}`,
       ...extraHeaders,
     };
 
-    const send = () => limit(fetch(url, { method, headers, body }));
+    const send = () => transport(url, { method, headers, body });
     let response = await send();
 
     if (response.status === 401) {
