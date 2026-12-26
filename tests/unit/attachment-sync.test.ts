@@ -1,89 +1,84 @@
 import { describe, it, expect } from "vitest";
-import { AttachmentSync } from "../../src/modules/core/attachment-sync";
+import { Cloud, createClient, FOLDER, LIST } from "./file-world";
 
-/** Minimal in-memory CloudProvider stub for the delete/manifest paths. */
-function makeProvider(manifestObj: any) {
-  const provider: any = {
-    deleted: [] as string[],
-    savedManifest: null as any,
-    async download(path: string) {
-      if (path.endsWith("_manifest.json")) {
-        return new TextEncoder().encode(JSON.stringify(manifestObj)).buffer;
-      }
-      throw new Error("not found: " + path);
-    },
-    async upload(path: string, data: any) {
-      if (path.endsWith("_manifest.json")) {
-        provider.savedManifest = JSON.parse(
-          typeof data === "string" ? data : new TextDecoder().decode(data),
-        );
-      }
-      return {};
-    },
-    async delete(path: string) { provider.deleted.push(path); },
-    async exists() { return true; },
-    async list() { return []; },
-    getName() { return "fake"; },
-  };
-  return provider;
+const hash = "a".repeat(64);
+const entry = (overrides: any) => ({
+  originalName: "f.pdf", size: 4, uploadedBy: "d", uploadedAt: "",
+  extension: ".pdf", cloudPath: "attachments/f.pdf", ...overrides,
+});
+
+async function world(files: any) {
+  const cloud = new Cloud();
+  cloud.put(LIST, JSON.stringify({ files }));
+  cloud.put(`${FOLDER}/attachments/f.pdf`, "data");
+  const client = await createClient(cloud, "d");
+  return { cloud, sync: client.engine.getAttachmentSync() };
 }
 
-function entry(overrides: any) {
-  return {
-    originalName: "f.pdf", size: 1, uploadedBy: "d", uploadedAt: "",
-    extension: ".pdf", cloudPath: "attachments/f.pdf", ...overrides,
-  };
-}
-
-describe("attachment delete is owner-aware", () => {
-  it("keeps the cloud file while another item still owns the same content", async () => {
-    const provider = makeProvider({ files: { h1: entry({ itemKey: "A", itemKeys: ["A", "B"] }) } });
-    const as = new AttachmentSync(provider, { deviceId: "d" } as any, "/ZotCloud");
-
-    const deleted = await as.deleteAttachmentByItemKey("A");
-
-    expect(deleted).toBe(0);
-    expect(provider.deleted).toHaveLength(0);
-    expect(provider.savedManifest.files.h1.itemKeys).toEqual(["B"]);
+describe("erasing an item is owner-aware and keeps the cloud file", () => {
+  it("leaves the entry in use while another item owns the same content", async () => {
+    const { cloud, sync } = await world({ [hash]: entry({ itemKey: "A", itemKeys: ["A", "B"] }) });
+    expect(await sync.markRemoved(["A"])).toBe(0);
+    expect(cloud.manifest().files[hash]).toMatchObject({ itemKey: "B", itemKeys: ["B"] });
+    expect(cloud.manifest().files[hash].removedAt).toBeUndefined();
   });
 
-  it("deletes the cloud file only when the last owner is removed", async () => {
-    const provider = makeProvider({ files: { h1: entry({ itemKey: "B", itemKeys: ["B"] }) } });
-    const as = new AttachmentSync(provider, { deviceId: "d" } as any, "/ZotCloud");
-
-    const deleted = await as.deleteAttachmentByItemKey("B");
-
-    expect(deleted).toBe(1);
-    expect(provider.deleted).toEqual(["/ZotCloud/attachments/f.pdf"]);
-    expect(provider.savedManifest.files.h1).toBeUndefined();
+  it("marks the entry when the last owner is gone, also a legacy single-owner one", async () => {
+    for (const owners of [{ itemKey: "B", itemKeys: ["B"] }, { itemKey: "B" }]) {
+      const { cloud, sync } = await world({ [hash]: entry(owners) });
+      expect(await sync.markRemoved(["B"])).toBe(1);
+      expect(cloud.manifest().files[hash]).toMatchObject({ removedBy: "d", cloudPath: "attachments/f.pdf" });
+      expect(cloud.paths("f.pdf")).toHaveLength(1);
+      expect(cloud.log.filter(l => l.startsWith("DELETE"))).toEqual([]);
+    }
   });
 
-  it("handles a legacy single-owner entry (itemKey only, no itemKeys)", async () => {
-    const provider = makeProvider({ files: { h1: entry({ itemKey: "A" }) } });
-    const as = new AttachmentSync(provider, { deviceId: "d" } as any, "/ZotCloud");
-
-    const deleted = await as.deleteAttachmentByItemKey("A");
-
-    expect(deleted).toBe(1);
-    expect(provider.deleted).toEqual(["/ZotCloud/attachments/f.pdf"]);
+  it("changes nothing when the manifest cannot be read", async () => {
+    const { cloud, sync } = await world({ [hash]: entry({ itemKeys: ["A"] }) });
+    cloud.fault = ({ op }) => { if (op === "GET") throw new Error("HTTP 503"); };
+    await expect(sync.markRemoved(["A"])).rejects.toThrow("503");
+    expect(cloud.manifest().files[hash].itemKeys).toEqual(["A"]);
   });
 });
 
-describe("attachment manifest is not wiped on transient load errors", () => {
-  it("keeps an existing manifest when reload fails and the file still exists", async () => {
-    const provider = makeProvider({ files: { h1: entry({ itemKey: "A", itemKeys: ["A"] }) } });
-    const as = new AttachmentSync(provider, { deviceId: "d" } as any, "/ZotCloud");
-    await as.loadManifest(); // first load succeeds
+describe("reorganize", () => {
+  it("E-14: reports files it could not move and loses none", async () => {
+    const { cloud, sync } = await world({ [hash]: entry({ itemKeys: ["A"] }) });
+    const client = await createClient(cloud, "d");
+    client.add("A", "data");
+    cloud.fault = ({ op, path }) => {
+      if (op === "MOVE" || (op === "PUT" && path.endsWith(".pdf"))) throw new Error("HTTP 500");
+    };
+    await expect(client.engine.getAttachmentSync().reorganizeAttachments()).rejects.toThrow();
+    expect(cloud.paths("f.pdf")).toHaveLength(1);
+    expect(cloud.manifest().files[hash]).toMatchObject({ cloudPath: "attachments/f.pdf" });
+    expect(cloud.manifest().files[hash].movingTo).toBeUndefined();
+    void sync;
+  });
 
-    // Now make download fail but the manifest still "exists" on the server.
-    provider.download = async () => { throw new Error("503"); };
-    provider.exists = async () => true;
+  it("moves files, and one interrupted between move and manifest is still found", async () => {
+    const { cloud } = await world({});
+    const { sha } = await import("./file-world");
+    cloud.put(LIST, JSON.stringify({ files: { [sha("data")]: entry({ itemKeys: ["A"] }) } }));
+    let client = await createClient(cloud, "d");
+    client.add("A", "data");
+    cloud.fault = ({ op }) => {
+      if (op === "MOVE") return () => { client.kill(); throw new Error("killed"); };
+    };
+    await client.engine.getAttachmentSync().reorganizeAttachments().catch(() => {});
+    cloud.fault = () => {};
+    expect(cloud.paths("f.pdf")).toHaveLength(0);
 
-    await as.loadManifest(); // must NOT reset to empty
-    // Deleting a non-existent owner leaves the retained entry untouched.
-    await as.deleteAttachmentByItemKey("does-not-exist");
-    // The retained manifest still has h1 (would be gone if reset to {files:{}}).
-    const deleted = await as.deleteAttachmentByItemKey("A");
-    expect(deleted).toBe(1);
+    cloud.put(`${FOLDER}/manifest.json`, JSON.stringify({ devices: {}, vectorClock: {} }));
+    const other = await createClient(cloud, "other");
+    other.add("A");
+    await other.engine.forceFullSync();
+    expect(other.file("A")).toBe("data");
+
+    client = await client.restart();
+    await client.engine.getAttachmentSync().reorganizeAttachments();
+    const { cloudPath, movingTo } = cloud.manifest().files[sha("data")];
+    expect(movingTo).toBeUndefined();
+    expect(cloud.files.has(`${FOLDER}/${cloudPath}`)).toBe(true);
   });
 });

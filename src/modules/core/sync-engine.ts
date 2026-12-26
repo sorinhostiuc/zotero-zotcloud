@@ -1,18 +1,31 @@
 import { CloudManifest, ConflictChoice, ConflictRecord } from "./types";
 import { StateManager } from "./state-manager";
-import { CloudChanges, CloudLog, Remote } from "./cloud-log";
+import { CloudChanges, CloudLog, PreparedSnapshot, Remote } from "./cloud-log";
 import { libOf, libraryIDOf, parseRef, refId } from "./entity";
 import { ApplyOptions, Replica } from "./replica";
-import { QueueManager } from "./queue-manager";
-import { AttachmentSync, DownloadJob } from "./attachment-sync";
-import { PendingDownload, PendingDownloads } from "./pending-downloads";
+import { transferSlots } from "./queue-manager";
+import { AttachmentSync } from "./attachment-sync";
+import { PendingDownloads } from "./pending-downloads";
+import { PendingUploads } from "./pending-uploads";
+import { FileConflict, FileState } from "./file-state";
+import {
+  acceptChange, drainDownloads, drainUploads, findChangedFiles, listMissingFiles, MissingFile, queueMissingFiles,
+  queueUnsyncedFiles, recoverMissingFiles, resolveFileConflict, showFileConflicts, TransferTotals,
+} from "./file-sync";
+import {
+  abandonOperation, CloudTarget, executePush, executeRemoval, localHashes, planCleanupTarget, planDeleteTarget,
+  planPushTarget, PushPlan, RemovalPlan, RemovalResult, resumeOperation,
+} from "./cloud-plan";
+import { Operation, OperationJournal } from "./operation-journal";
+import { closeStore } from "./store";
+import { normalizeCloudFolder } from "../utils/remote-path";
 import { TransferCancelledError, transferMonitor } from "./transfer-monitor";
 import { activeLibraryItems } from "./snapshot";
 import { CloudProvider } from "../providers/provider";
 import { Encryption } from "../crypto/encryption";
 import { debounce } from "../utils/debounce";
 import { log, logError } from "../utils/logger";
-import { errorMessage, isNotFoundError } from "../utils/transfer";
+import { errorMessage } from "../utils/transfer";
 import { getPref } from "../utils/prefs";
 import { sealProvider } from "../utils/lifecycle";
 import { tr } from "../utils/l10n";
@@ -57,11 +70,12 @@ export class SyncEngine {
   private stateManager: StateManager;
   readonly replica: Replica;
   private cloudLog: CloudLog;
-  private queueManager: QueueManager;
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private debouncedSync: () => void;
   private _isSyncing = false;
   private _stopped = false;
+  /** Why the last upload run left files in the queue. */
+  private uploadsStoppedBy?: Error;
 
   // Multi-provider: array of active connections
   private connections: ProviderConnection[] = [];
@@ -80,7 +94,6 @@ export class SyncEngine {
     for (const config of SyncEngine.loadConnectionConfigs()) {
       if (config.enabled) replica.targets.add(config.key);
     }
-    this.queueManager = new QueueManager();
 
     const debounceMs = getPref("syncDebounceMs") || 30000;
     this.debouncedSync = debounce(() => this.syncNow(), debounceMs);
@@ -101,7 +114,7 @@ export class SyncEngine {
       key,
       provider,
       cloudFolder: folder,
-      attachmentSync: new AttachmentSync(provider, this.stateManager, folder),
+      attachmentSync: new AttachmentSync(provider, this.stateManager, folder, key),
       lastSyncedTimestamp: 0,
       enabled: true,
     };
@@ -246,10 +259,18 @@ export class SyncEngine {
   stop() {
     this._stopped = true;
     this.stopPeriodicSync();
-    this.queueManager.stop();
     transferMonitor.token.cancel();
+    transferSlots.stop();
     for (const conn of this.connections) sealProvider(conn.provider);
     sealProvider(this.provider);
+    this.closeStoreWhenIdle().catch(err => logError("Could not close the database", err));
+  }
+
+  /** A run that is winding down still records how far it got. */
+  private async closeStoreWhenIdle(): Promise<void> {
+    for (let i = 0; i < 50 && this._isSyncing; i++) await new Promise(resolve => setTimeout(resolve, 100));
+    await this.replica.close();
+    await closeStore(true);
   }
 
   /**
@@ -296,129 +317,178 @@ export class SyncEngine {
     return this.connections.find(c => c.attachmentSync === this.attachmentSync)?.key || "default";
   }
 
+  private activeConnection(): { key: string; attachmentSync: AttachmentSync } {
+    return { key: this.activeKey(), attachmentSync: this.attachmentSync! };
+  }
+
   /** Show stored failures of the connected providers in the indicator. */
   async showPendingFailures(): Promise<void> {
-    const failed = (await PendingDownloads.withErrors())
-      .filter(entry => this.connections.some(c => c.key === entry.provider));
-    const keys = new Set(failed.map(entry => AttachmentSync.downloadKey(entry.itemKey)));
-    for (const { key } of transferMonitor.getState().failures) {
-      if (key.startsWith(AttachmentSync.downloadKey("")) && !keys.has(key)) {
-        transferMonitor.clearFailure(key);
-      }
+    const failed = new Map<string, { libraryID: number; itemKey: string; lastError: string | null }>();
+    const connected = (key: string) => this.connections.some(c => c.key === key);
+    for (const e of await PendingDownloads.withErrors()) {
+      if (connected(e.provider)) failed.set(AttachmentSync.downloadKey(e.provider, e.libraryID, e.itemKey), e);
     }
-    for (const entry of failed) {
+    for (const e of await PendingUploads.withErrors()) {
+      if (connected(e.connection)) failed.set(AttachmentSync.uploadKey(e.connection, e.libraryID, e.itemKey), e);
+    }
+    for (const { key } of transferMonitor.getState().failures) {
+      if (/^(up|down)load:/.test(key) && !failed.has(key)) transferMonitor.clearFailure(key);
+    }
+    for (const [key, entry] of failed) {
       const item = Zotero.Items.getByLibraryAndKey(entry.libraryID, entry.itemKey) as any;
       const name = item?.getDisplayTitle?.() || entry.itemKey;
-      transferMonitor.setFailure(AttachmentSync.downloadKey(entry.itemKey), `${name}: ${entry.lastError}`);
+      transferMonitor.setFailure(key, `${name}: ${entry.lastError}`);
     }
+    await showFileConflicts();
+    await this.showInterruptedOperations();
   }
 
   /**
-   * Download the active provider's queued files. Files that fail stay queued
-   * and are retried later with growing delays; `force` retries them now.
+   * Queue and download now. Files the user removed from this computer are left
+   * out unless `includeRemoved`. A cancelled download stays queued.
    */
-  private async drainDownloads(force = false): Promise<{ failed: number; total: number; stoppedBy?: Error }> {
-    if (!this.attachmentSync || !getPref("syncAttachments")) {
-      return { failed: 0, total: 0 };
+  private async downloadMissingFiles(includeRemoved: boolean): Promise<void> {
+    if (!this.attachmentSync || !getPref("syncAttachments")) return;
+    const conn = this.activeConnection();
+    const { files } = await conn.attachmentSync.manifests.read();
+    const { skippedRemoved } = await queueMissingFiles(conn, files, includeRemoved);
+    if (skippedRemoved > 0) {
+      transferMonitor.record("info",
+        `${skippedRemoved} file(s) that were removed from this computer were not downloaded again`);
     }
-
-    const jobs: Array<DownloadJob & { entry: PendingDownload }> = [];
-    for (const entry of await PendingDownloads.due(this.activeKey(), force)) {
-      const item = Zotero.Items.getByLibraryAndKey(entry.libraryID, entry.itemKey) as any;
-      if (item && item.isAttachment()) jobs.push({ item, hash: entry.hash, entry });
-      else {
-        await PendingDownloads.remove(entry); // deleted meanwhile
-        transferMonitor.clearFailure(AttachmentSync.downloadKey(entry.itemKey));
-      }
+    const run = await drainDownloads(conn, true);
+    if (run.cancelled) {
+      throw new TransferCancelledError(`Cancelled: ${run.total - run.done} of ${run.total} files not downloaded`);
     }
-    if (jobs.length === 0) return { failed: 0, total: 0 };
+    if (run.stoppedBy) {
+      transferMonitor.notice(`sync:${conn.key}`, `${conn.key}: ${errorMessage(run.stoppedBy)}`);
+    }
+    if (run.done < run.total) throw new Error(`${run.total - run.done}/${run.total} attachments could not be downloaded`);
+  }
 
-    const summary = await this.attachmentSync.downloadAll(jobs, async (job, outcome) => {
-      const { entry } = job as DownloadJob & { entry: PendingDownload };
-      if (outcome instanceof Error) await PendingDownloads.postpone(entry, errorMessage(outcome));
-      else if (outcome === "unavailable") await PendingDownloads.postpone(entry, null);
-      else await PendingDownloads.remove(entry);
+  /**
+   * Upload the files of these items together with whatever is still queued.
+   * A file that does not get there stays queued; it never keeps the item's
+   * metadata back, and its hash follows once the cloud has it.
+   */
+  private async uploadFilesOf(
+    items: any[], options: { force?: boolean; only?: boolean; unsynced?: boolean } = {},
+  ): Promise<{ failed: string[]; stoppedBy?: Error }> {
+    if (!this.attachmentSync || !getPref("syncAttachments")) return { failed: [] };
+    const conn = this.activeConnection();
+    await this.nameFilesUploadedEarlier(conn.key);
+    for (const item of items) await PendingUploads.add(conn.key, item.libraryID, item.key);
+    if (options.unsynced) await queueUnsyncedFiles(conn);
+    const interrupted = `uploading:${conn.key}`;
+    await this.replica.store.setMeta(interrupted, true);
+    const run = await drainUploads(conn, {
+      force: options.force,
+      only: options.only ? new Set(items.map(item => `${item.libraryID}:${item.key}`)) : undefined,
     });
-    return { failed: summary.failed, total: jobs.length, stoppedBy: summary.stoppedBy };
+    for (const [key, hash] of run.hashes) {
+      const colon = key.indexOf(":");
+      await this.nameFile(Number(key.slice(0, colon)), key.slice(colon + 1), hash);
+    }
+    await this.replica.store.setMeta(interrupted, false);
+    const finished = run.done + run.noFile + run.tooLarge;
+    if (run.cancelled) {
+      throw new TransferCancelledError(`Cancelled: ${run.total - finished} of ${run.total} files not uploaded`);
+    }
+    const failed = run.failures;
+    if (run.stoppedBy && run.total > finished + failed.length) {
+      failed.push(`${run.total - finished - failed.length} more not tried: ${errorMessage(run.stoppedBy)}`);
+    }
+    return { failed, stoppedBy: run.stoppedBy };
   }
 
-  /** Queue every file the cloud manifest lists that is missing locally. */
-  private async queueMissingFiles(files: Record<string, any>): Promise<void> {
+  /** The content of an item's file is part of the item: other devices fetch it by this hash. */
+  private async nameFile(libraryID: number, itemKey: string, hash: string): Promise<void> {
+    const lib = libOf(libraryID);
+    if (!lib) return;
+    const id = refId({ lib, type: "item", key: itemKey });
+    const current = (await this.replica.store.get(id))?.f.hash;
+    if (current && current !== hash) {
+      // A newer version is on its way here; the file still lying here is the old one.
+      for (const conn of this.connections) {
+        if (await PendingDownloads.queuedHash(conn.key, libraryID, itemKey) === current) return;
+      }
+    }
+    await this.replica.setFileHash(id, hash);
+  }
+
+  /** The last run ended between an upload and its entry in the item, e.g. in a power cut. */
+  private async nameFilesUploadedEarlier(key: string): Promise<void> {
+    if (!await this.replica.store.getMeta(`uploading:${key}`)) return;
     const libraryID = Zotero.Libraries.userLibraryID;
-    // An edited file leaves its older versions in the manifest; keep the newest.
-    const newest = new Map<string, string>();
-    for (const [hash, file] of Object.entries(files)) {
-      const owners = new Set<string>([...(file.itemKeys || []), ...(file.itemKey ? [file.itemKey] : [])]);
-      for (const key of owners) {
-        const other = newest.get(key);
-        if (!other || (file.uploadedAt || "") >= (files[other].uploadedAt || "")) newest.set(key, hash);
-      }
-    }
-    for (const [itemKey, hash] of newest) {
-      const item = Zotero.Items.getByLibraryAndKey(libraryID, itemKey) as any;
-      if (!item || !item.isAttachment()) continue;
-      if (item.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_FILE) continue;
-      try {
-        const filePath = await item.getFilePathAsync();
-        if (filePath && await IOUtils.exists(filePath)) continue;
-      } catch { /* no local file */ }
-      // A queued version the cloud still has comes from the item itself: trust it.
-      const queued = await PendingDownloads.queuedHash(this.activeKey(), libraryID, itemKey);
-      if (queued && files[queued]) continue;
-      await PendingDownloads.add(this.activeKey(), libraryID, itemKey, hash);
+    const local = await FileState.allLocal(libraryID);
+    for (const [itemKey, { hash, origin }] of await FileState.allSynced(key, libraryID)) {
+      if (origin === "local" && local.get(itemKey)?.hash === hash) await this.nameFile(libraryID, itemKey, hash);
     }
   }
 
-  /** Queue and download now. A cancelled download stays queued and is not an error. */
-  private async downloadMissingFiles(files: Record<string, any>): Promise<void> {
-    await this.queueMissingFiles(files);
-    const { failed, total, stoppedBy } = await this.drainDownloads(true);
-    if (stoppedBy) {
-      transferMonitor.notice(`sync:${this.activeKey()}`, `${this.activeKey()}: ${errorMessage(stoppedBy)}`);
-    }
-    if (failed > 0) throw new Error(`${failed}/${total} attachments could not be downloaded`);
-  }
-
-  /** The cloud may hold the only copy of a file that is still waiting here. */
-  private async refuseToEraseUndownloadedFiles(): Promise<void> {
-    let waiting = 0;
-    for (const conn of this.connections) {
-      if (!conn.enabled) continue;
-      this.provider = conn.provider;
-      this._activeCloudFolder = conn.cloudFolder;
-      this.attachmentSync = conn.attachmentSync;
-      await this.queueFilesMissedEarlier();
-      for (const entry of await PendingDownloads.due(conn.key, true)) {
-        const notInCloud = entry.lastError === null ? entry.attempts > 0 : isNotFoundError(new Error(entry.lastError));
-        if (!notInCloud && Zotero.Items.getByLibraryAndKey(entry.libraryID, entry.itemKey)) waiting++;
+  /** Queue files that were changed outside Zotero, for every connection. */
+  private async queueChangedFiles(force?: boolean): Promise<void> {
+    try {
+      for (const item of await findChangedFiles(force)) {
+        for (const conn of this.connections) if (conn.enabled) await PendingUploads.add(conn.key, item.libraryID, item.key);
+        await acceptChange(item);
       }
-    }
-    if (waiting > 0) {
-      throw new Error(
-        `Refusing to push: ${waiting} file(s) have not been downloaded from the cloud yet and would be deleted there. ` +
-        "Open Tools > ZotCloud - Transfer Progress and use Sync now or Retry failed first.",
-      );
+    } catch (err) {
+      // Library data does not have to wait for it; the next sync looks again.
+      logError("Could not look for changed files", err);
     }
   }
 
   /**
-   * Once per provider: find files that earlier versions failed to download.
-   * They never retried them, and a normal sync does not look for them.
+   * Once per provider: tell the user about files that earlier versions failed
+   * to download. Nothing is downloaded, some may be missing on purpose.
    */
-  private async queueFilesMissedEarlier(): Promise<void> {
-    if (!this.provider || !getPref("syncAttachments")) return;
+  private async reportFilesMissedEarlier(): Promise<void> {
+    if (!this.attachmentSync || !getPref("syncAttachments")) return;
+    const conn = this.activeConnection();
     const checked = String(Zotero.Prefs.get(MISSING_CHECKED_PREF) || "").split(",").filter(Boolean);
-    if (checked.includes(this.activeKey())) return;
+    if (checked.includes(conn.key)) return;
     try {
-      const data = await this.provider.download(`${this.getCloudFolder()}/attachments/_manifest.json`);
-      await this.queueMissingFiles(JSON.parse(this.decodeBuffer(data)).files || {});
-    } catch (err) {
-      if (!isNotFoundError(err)) {
-        logError("Could not check for missing files, will try at the next sync", err);
-        return;
+      const missing = (await listMissingFiles([conn])).filter(f => f.inCloud && f.reason !== "waiting" && f.reason !== "error");
+      if (missing.length) {
+        transferMonitor.notice(`missing:${conn.key}`, tr("zotcloud-missing-files", { count: missing.length }), true);
       }
+    } catch (err) {
+      logError("Could not check for missing files, will try at the next sync", err);
+      return;
     }
-    Zotero.Prefs.set(MISSING_CHECKED_PREF, [...checked, this.activeKey()].join(","));
+    Zotero.Prefs.set(MISSING_CHECKED_PREF, [...checked, conn.key].join(","));
+  }
+
+  /** Attachments whose file is not on this computer, with the reason. Downloads nothing. */
+  async listMissingFiles(): Promise<MissingFile[]> {
+    return listMissingFiles(this.connections.filter(c => c.enabled));
+  }
+
+  /** Download files chosen from listMissingFiles(), by their id. */
+  async recoverMissingFiles(ids: string[]): Promise<TransferTotals> {
+    transferMonitor.resume(); // explicit user action
+    const result = await this.runExclusive(() =>
+      recoverMissingFiles(this.connections.filter(c => c.enabled), ids));
+    if (result.cancelled) {
+      throw new TransferCancelledError(`Cancelled: ${result.total - result.done} of ${result.total} files not downloaded`);
+    }
+    return result;
+  }
+
+  /** Files changed both here and on another device. */
+  async listFileConflicts(): Promise<FileConflict[]> {
+    return FileState.conflicts();
+  }
+
+  async resolveFileConflict(id: string, choice: "local" | "remote" | "both"): Promise<void> {
+    transferMonitor.resume(); // explicit user action
+    await this.runExclusive(async () => {
+      const { announce } = await resolveFileConflict(this.connections, id, choice);
+      if (!announce) return;
+      const file = await FileState.local(announce.libraryID, announce.key);
+      if (file) await this.nameFile(announce.libraryID, announce.key, file.hash);
+    });
   }
 
   // --- Initial sync ---
@@ -511,6 +581,7 @@ export class SyncEngine {
     try {
       await this.replica.init();
       await this.replica.settled();
+      await this.queueChangedFiles(options.manual);
 
       const failures: string[] = [];
       for (const conn of this.connections) {
@@ -520,13 +591,15 @@ export class SyncEngine {
           log(`Syncing with ${conn.key}...`);
           let stoppedBy: Error | undefined;
           try {
-            await this.syncMetadata(this.remoteOf(conn));
-            await this.queueFilesMissedEarlier();
+            this.uploadsStoppedBy = undefined;
+            await this.syncMetadata(this.remoteOf(conn), options.retryFailed);
+            await this.reportFilesMissedEarlier();
           } finally {
             // Files whose metadata has landed do not wait for the rest.
-            ({ stoppedBy } = await this.drainDownloads(options.retryFailed));
+            ({ stoppedBy } = await drainDownloads(this.activeConnection(), options.retryFailed));
           }
           conn.lastSyncedTimestamp = Date.now();
+          stoppedBy ||= this.uploadsStoppedBy;
           if (stoppedBy) throw stoppedBy;
           transferMonitor.clearNotice(`sync:${conn.key}`);
         } catch (err) {
@@ -552,6 +625,8 @@ export class SyncEngine {
       this.saveConnectionState();
 
       if (failures.length) throw new Error(`Sync incomplete for: ${failures.join(", ")}`);
+
+      await showFileConflicts().catch(err => logError("Could not count file conflicts", err));
 
       // Update state
       this.stateManager.status = this.stateManager.conflictCount > 0 ? "conflict" : "idle";
@@ -608,10 +683,12 @@ export class SyncEngine {
         this.activate(conn);
         try {
           log(`Force syncing with ${conn.key}...`);
-          await this.reconcileWithCloud(this.remoteOf(conn));
+          const problems = await this.reconcileWithCloud(this.remoteOf(conn));
           reconciled++;
           conn.lastSyncedTimestamp = Date.now();
+          errors.push(...problems.map(p => `${conn.key}: ${p}`));
         } catch (err) {
+          if (err instanceof TransferCancelledError) throw err;
           errors.push(`${conn.key}: ${em(err)}`);
           logError(`Force sync failed for ${conn.key}`, err);
         }
@@ -627,152 +704,314 @@ export class SyncEngine {
         throw new Error(errors.length ? errors.join(" | ") : "force sync did not reach any provider");
       }
 
-      this.stateManager.status = "idle";
+      this.stateManager.status = errors.length ? "error" : "idle";
       this.stateManager.lastSuccessfulSync = Date.now();
       const summary = `Force-synced ${reconciled} provider(s)`;
       log("Force full sync completed — " + summary);
       if (errors.length) log("Force sync completed with errors: " + errors.join(" | "));
       return errors.length ? `${summary} (errors: ${errors.join("; ")})` : summary;
     } catch (err) {
-      this.stateManager.status = "error";
-      logError("Force full sync failed", err);
+      this.actionFailed("Force full sync", err);
       throw err;
     } finally {
+      transferMonitor.endRun();
       this._isSyncing = false;
     }
   }
 
   /** Full comparison with one connection, see forceFullSync(). */
-  private async reconcileWithCloud(remote: Remote): Promise<void> {
+  private async reconcileWithCloud(remote: Remote): Promise<string[]> {
     const manifest = await this.requireManifest(remote);
     const changes = await this.cloudLog.read(remote, manifest, true);
     await this.applyChanges(remote, changes, { legacyPeers: this.cloudLog.hasOldPeers(manifest), restore: true });
 
-    // Download missing files, also for items that were already here
+    const problems = [...changes.problems];
+    // Files, also for items that were already here
     try {
-      const data = await remote.provider.download(`${remote.folder}/attachments/_manifest.json`);
-      await this.downloadMissingFiles(JSON.parse(this.decodeBuffer(data)).files || {});
+      await this.downloadMissingFiles(false);
     } catch (err) {
-      if (!isNotFoundError(err)) logError("Attachment download during reconciliation failed (non-fatal)", err);
+      if (err instanceof TransferCancelledError) throw err;
+      problems.push(errorMessage(err));
+      logError("Attachment download during reconciliation failed", err);
     }
 
-    await this.uploadLibraryFiles();
+    const { failed } = await this.uploadLibraryFiles();
+    if (failed.length) problems.push(`${failed.length} file(s) could not be uploaded: ${failed.slice(0, 3).join("; ")}`);
     const missing = await this.replica.queueMissing(remote.key, changes.incoming);
     log(`${missing} entries are missing or different in the cloud`);
     await this.cloudLog.publish(remote);
+    // 0.1.12-rc.1 skips every change older than a snapshot it has seen, also
+    // those it has not read yet, so while it is around there are only changes.
     // A file that could not be read may hold changes the snapshot lacks, but it
     // belongs to another device, and those are never removed.
-    const itemCount = await this.cloudLog.createSnapshot(remote);
+    const itemCount = await this.cloudLog.oldPeersPresent(remote, manifest)
+      ? undefined : await this.cloudLog.createSnapshot(remote);
     await this.cloudLog.updateManifest(remote, { itemCount });
-    if (changes.problems.length) throw new Error(changes.problems.join(" | "));
     log("Reconciliation complete");
+    return problems;
+  }
+
+  // --- Operations that can remove cloud files (rules in cloud-plan.ts) ---
+
+  private targets(): CloudTarget[] {
+    return this.connections.filter(c => c.enabled);
+  }
+
+  /** Reasons why such an operation cannot run now. */
+  private blockers(): string[] {
+    if (this.connections.length === 0) {
+      return ["No cloud provider connected. Connect a provider in Settings first."];
+    }
+    if (this._isSyncing || transferMonitor.getState().active.length > 0) {
+      return ["A sync is already in progress — wait for it to finish."];
+    }
+    return [];
+  }
+
+  /** Pushing an empty library would leave nothing in the cloud but the files. */
+  private async emptyLibraryBlocker(): Promise<string[]> {
+    const libraryID = Zotero.Libraries.userLibraryID;
+    const items = (await Zotero.Items.getAll(libraryID)).filter((i: any) => !i.isFeedItem);
+    if (items.length > 0 || Zotero.Collections.getByLibrary(libraryID).length > 0) return [];
+    return [
+      "Refusing to push: your local library is EMPTY. 'Push local → Cloud' " +
+      "would replace everything on the cloud with nothing. " +
+      "Use 'Pull Cloud → Local' to restore from cloud, or 'Force full sync' to merge.",
+    ];
+  }
+
+  private actionFailed(action: string, err: unknown): void {
+    if (err instanceof TransferCancelledError) {
+      this.stateManager.status = "idle";
+      log(`${action} cancelled by the user: ${err.message}`);
+    } else {
+      this.stateManager.status = "error";
+      logError(`${action} failed`, err);
+    }
+  }
+
+  /** What Push would replace, and which files exist only in the cloud. Changes nothing. */
+  async planPush(): Promise<PushPlan> {
+    const plan: PushPlan = {
+      connections: [],
+      replaces: { changelogs: 0, snapshots: 0, itemsOnlyInCloud: [] },
+      attachmentsOnlyInCloud: [],
+      blockers: [...this.blockers(), ...await this.emptyLibraryBlocker()],
+    };
+    if (plan.blockers.length) return plan;
+    return this.runExclusive(async () => {
+      const here = await localHashes(await Zotero.Items.getAll(Zotero.Libraries.userLibraryID));
+      for (const target of this.targets()) {
+        const part = await planPushTarget(target, here);
+        plan.connections.push(part);
+        plan.replaces.changelogs += part.replaces.changelogs;
+        plan.replaces.snapshots += part.replaces.snapshots;
+        plan.replaces.itemsOnlyInCloud.push(...part.replaces.itemsOnlyInCloud);
+        plan.attachmentsOnlyInCloud.push(...part.attachmentsOnlyInCloud);
+      }
+      return plan;
+    });
   }
 
   /**
-   * Push local Zotero library to cloud, overwriting cloud data.
-   * Wipes cloud changelogs/snapshots and re-uploads everything from local.
+   * Make the cloud state equal to the local library. The new state is uploaded
+   * and verified before the old one is removed; any failure leaves the old one
+   * in place. Files that exist only in the cloud are kept, unless the user
+   * approved the list in `plan` (deleteAttachments).
    */
-  async pushToCloud(): Promise<string> {
+  async pushToCloud(options: { plan?: PushPlan; deleteAttachments?: boolean } = {}): Promise<string> {
+    const { plan, deleteAttachments = false } = options;
+    if (deleteAttachments && !plan) throw new Error("Files can only be removed from a list the user has seen");
+    const blockers = [...this.blockers(), ...await this.emptyLibraryBlocker()];
+    if (blockers.length) throw new Error(blockers[0]);
     transferMonitor.resume(); // explicit user action
-    if (this.connections.length === 0 && !this.provider) {
-      throw new Error("No cloud provider connected. Connect a provider in Settings first.");
-    }
-    if (this._isSyncing) {
-      throw new Error("A sync is already in progress — wait for it to finish.");
-    }
 
-    // SAFETY GUARD: "Push local → Cloud" deletes the entire cloud folder and
-    // replaces it with the local library. Pushing an EMPTY local library would
-    // wipe all cloud data (attachments included). Refuse it and point the user
-    // to the safe alternatives. (To intentionally clear the cloud, use
-    // "Delete cloud data".)
-    const guardLibraryID = Zotero.Libraries.userLibraryID;
-    const guardItems = await Zotero.Items.getAll(guardLibraryID);
-    const guardItemCount = guardItems.filter((i: any) => !i.isFeedItem).length;
-    const guardCollectionCount = Zotero.Collections.getByLibrary(guardLibraryID).length;
-    if (guardItemCount === 0 && guardCollectionCount === 0) {
-      throw new Error(
-        "Refusing to push: your local library is EMPTY. 'Push local → Cloud' " +
-        "would delete everything on the cloud and replace it with nothing. " +
-        "Use 'Pull Cloud → Local' to restore from cloud, or 'Force full sync' to merge.",
-      );
-    }
+    return this.destructiveAction("Push to cloud", async (target) => {
+      const conn = target as ProviderConnection;
+      const approved = plan?.connections.find(c => c.key === conn.key);
+      if (plan && !approved) throw new Error("this connection was not in the confirmed list");
+      await this.replica.init();
+      await this.replica.scanLibrary();
+      const remote = this.remoteOf(conn);
+      const startedAt = Date.now();
+      let snapshot!: PreparedSnapshot;
+      const result = await executePush(target, {
+        deviceId: this.stateManager.deviceId,
+        uploadFiles: async () => (await this.uploadLibraryFiles(true)).failed,
+        events: async () => {
+          snapshot = await this.cloudLog.prepareSnapshot(remote);
+          const manifest = await this.cloudLog.readManifest(remote) || { devices: {}, vectorClock: {} } as CloudManifest;
+          return await this.cloudLog.oldPeersPresent(remote, manifest) ? snapshot.events : [];
+        },
+        snapshot: async () => snapshot,
+        manifest: previous => this.cloudLog.withOwnEntry(
+          previous && structuredClone(previous), snapshot.meta.vectorClock![this.stateManager.deviceId], snapshot.itemCount),
+      }, transferMonitor.token, {
+        fingerprint: approved?.fingerprint,
+        deleteAttachments: deleteAttachments ? approved!.attachmentsOnlyInCloud : [],
+      });
+      await snapshot.published();
+      await this.cloudLog.notePush(remote, await this.cloudLog.readManifest(remote));
+      await this.replica.store.setMeta(`emptied:${conn.key}`, false);
+      await this.replica.store.setMeta(`joined:${conn.key}`, true);
+      conn.lastSyncedTimestamp = startedAt;
+      await this.forgetSupersededOperations(target);
+      return result;
+    }, done => `Pushed local library to ${done} provider(s)`);
+  }
 
+  /** Run a push, cleanup or delete on every connection and report exactly what happened. */
+  private async destructiveAction(
+    action: string, run: (target: CloudTarget) => Promise<RemovalResult>, summarize: (done: number) => string,
+    targets = this.targets(),
+  ): Promise<string> {
     this._isSyncing = true;
     this.stateManager.status = "syncing";
-    log(`Push to cloud: overwriting cloud with local library (${guardItemCount} items, ${guardCollectionCount} collections)...`);
-
-    const em = (e: unknown) => (e instanceof Error ? e.message : String(e));
+    log(`${action} started`);
     const errors: string[] = [];
-    let pushedTo = 0;
-
+    let done = 0;
     try {
-      await this.refuseToEraseUndownloadedFiles();
       await this.replica.init();
-
-      const runOnProvider = async (conn?: ProviderConnection) => {
-        const label = conn ? conn.key : (this.provider?.getName?.() ?? "provider");
-        if (conn) {
-          this.provider = conn.provider;
-          this._activeCloudFolder = conn.cloudFolder;
-          this.attachmentSync = conn.attachmentSync;
-        }
-        if (!conn || !this.provider) throw new Error(`${label}: no provider instance`);
-
-        const cloudFolder = this.getCloudFolder();
-
-        // Delete existing cloud data
-        await this.deleteCloudFolder(cloudFolder);
-        this.attachmentSync?.startEmptyManifest();
-
-        // Re-create and push
-        await this.firstDeviceSetup(this.remoteOf(conn));
-
-        pushedTo++;
-        if (conn) conn.lastSyncedTimestamp = Date.now();
-      };
-
-      if (this.connections.length > 0) {
-        for (const conn of this.connections) {
-          if (!conn.enabled) continue;
-          try {
-            await runOnProvider(conn);
-          } catch (err) {
-            errors.push(`${conn.key}: ${em(err)}`);
-            logError(`Push to cloud failed for ${conn.key}`, err);
-          }
-        }
-        this.saveConnectionState();
-      } else {
+      for (const target of targets) {
+        this.provider = target.provider;
+        this._activeCloudFolder = target.cloudFolder;
+        this.attachmentSync = target.attachmentSync;
         try {
-          await runOnProvider();
+          const { failed } = await run(target);
+          done++;
+          if (failed.length) {
+            errors.push(`${target.key}: ${failed.length} old file(s) could not be removed: ` +
+              failed.slice(0, 3).map(f => `${f.path}: ${f.error}`).join("; "));
+          }
         } catch (err) {
-          errors.push(em(err));
-          logError("Push to cloud failed", err);
+          if (err instanceof TransferCancelledError) throw err;
+          errors.push(`${target.key}: ${errorMessage(err)}`);
+          logError(`${action} failed for ${target.key}`, err);
         }
       }
-
+      if (done === 0) throw new Error(errors.join(" | ") || "no enabled connection");
+      this.stateManager.status = errors.length ? "error" : "idle";
+      if (!errors.length) this.stateManager.lastSuccessfulSync = Date.now();
       this.stateManager.lastSyncTimestamp = Date.now();
       this.stateManager.pendingChanges = await this.replica.store.pendingCount();
-
-      // No provider accepted the push → surface why.
-      if (pushedTo === 0) {
-        this.stateManager.status = "error";
-        throw new Error(errors.length ? errors.join(" | ") : "push did not reach any provider");
-      }
-
-      this.stateManager.status = "idle";
-      this.stateManager.lastSuccessfulSync = Date.now();
-      const summary = `Pushed local library to ${pushedTo} provider(s)`;
-      log("Push to cloud completed — " + summary);
-      if (errors.length) log("Push completed with errors: " + errors.join(" | "));
+      const summary = summarize(done);
+      log(`${action} completed — ${summary}`);
       return errors.length ? `${summary} (errors: ${errors.join("; ")})` : summary;
     } catch (err) {
-      this.stateManager.status = "error";
-      logError("Push to cloud failed", err);
+      this.actionFailed(action, err);
       throw err;
     } finally {
+      this.saveConnectionState();
+      transferMonitor.endRun();
       this._isSyncing = false;
+      await this.showInterruptedOperations();
+    }
+  }
+
+  // --- Cleanup of files that no item uses ---
+
+  private async planRemoval(plan: (target: CloudTarget) => ReturnType<typeof planCleanupTarget>, targets: CloudTarget[]): Promise<RemovalPlan> {
+    const blockers = this.blockers();
+    if (blockers.length) return { connections: [], blockers };
+    return this.runExclusive(async () => {
+      const connections = [];
+      for (const target of targets) connections.push(await plan(target));
+      return { connections, blockers: [] };
+    });
+  }
+
+  /** Files of erased items and replaced versions that are still in the cloud. Changes nothing. */
+  async planCloudCleanup(): Promise<RemovalPlan> {
+    return this.planRemoval(planCleanupTarget, this.targets());
+  }
+
+  /** Remove exactly the files in `plan`, if the cloud is still as it was when the plan was made. */
+  async executeCloudCleanup(plan: RemovalPlan): Promise<string> {
+    return this.executeRemovalPlan("cleanup", plan, this.targets());
+  }
+
+  /** What "Delete cloud data" would remove. Changes nothing. */
+  async planDeleteCloudData(): Promise<RemovalPlan> {
+    return this.planRemoval(planDeleteTarget, this.connections);
+  }
+
+  private async executeRemovalPlan(kind: "cleanup" | "delete", plan: RemovalPlan, targets: CloudTarget[]): Promise<string> {
+    const blocker = this.blockers()[0] || plan.blockers[0];
+    if (blocker) throw new Error(blocker);
+    transferMonitor.resume(); // explicit user action
+    let removed = 0;
+    return this.destructiveAction(kind === "delete" ? "Delete cloud data" : "Cloud cleanup", async (target) => {
+      const part = plan.connections.find(c => c.key === target.key);
+      if (!part) throw new Error("this connection was not in the confirmed list");
+      const result = await executeRemoval(kind, target, part, transferMonitor.token);
+      removed += result.removed.length;
+      if (kind === "delete" && result.failed.length === 0) {
+        // Later syncs send new changes only; Push or connecting again send everything.
+        await this.replica.init();
+        await this.replica.store.forgetConnection(target.key);
+        await this.replica.store.setMeta(`emptied:${target.key}`, true);
+        await this.replica.store.setMeta(`joined:${target.key}`, true);
+        (target as ProviderConnection).lastSyncedTimestamp = Date.now();
+        await PendingUploads.forgetConnection(target.key);
+        await PendingDownloads.forgetProvider(target.key);
+        await target.attachmentSync.manifests.forget();
+        await this.forgetSupersededOperations(target);
+      }
+      return result;
+    }, () => `Removed ${removed} file(s) from the cloud`, targets);
+  }
+
+  // --- Interrupted operations ---
+
+  /** Push, cleanup or delete operations that did not reach their end. */
+  async listInterruptedOperations(): Promise<Operation[]> {
+    return OperationJournal.interrupted();
+  }
+
+  private targetOf(op: Operation): CloudTarget {
+    const target = this.connections.find(c => c.key === op.connection);
+    if (!target) throw new Error(`Not connected: ${op.connection}`);
+    return target;
+  }
+
+  /** Finish what the user had approved. */
+  async resumeOperation(op: Operation): Promise<string> {
+    const target = this.targetOf(op);
+    const blocker = this.blockers()[0];
+    if (blocker) throw new Error(blocker);
+    transferMonitor.resume(); // explicit user action
+    let undone = false;
+    const summary = await this.destructiveAction("Resume", async () => {
+      const result = await resumeOperation(target, op, transferMonitor.token);
+      undone = result === null;
+      return result || { removed: [], failed: [] };
+    }, () => "Finished the interrupted operation", [target]);
+    return undone ? "The interrupted push was undone; the cloud is as it was. Push again to replace it." : summary;
+  }
+
+  /** Leave the cloud complete and forget the operation. */
+  async abandonOperation(op: Operation): Promise<void> {
+    await this.runExclusive(() => abandonOperation(this.targetOf(op), op));
+    await this.showInterruptedOperations();
+  }
+
+  /** A later push or delete has covered everything an older operation left. */
+  private async forgetSupersededOperations(target: CloudTarget): Promise<void> {
+    for (const op of await OperationJournal.interrupted()) {
+      if (op.connection === target.key && op.data.folder === normalizeCloudFolder(target.cloudFolder)) await OperationJournal.finish(op);
+    }
+  }
+
+  private async showInterruptedOperations(): Promise<void> {
+    try {
+      const open = await OperationJournal.interrupted();
+      if (open.length) {
+        transferMonitor.notice("interrupted", tr("zotcloud-interrupted-operation", {
+          connections: Array.from(new Set(open.map(op => op.connection))).join(", "),
+        }));
+      } else transferMonitor.clearNotice("interrupted");
+    } catch (err) {
+      logError("Could not read the operation journal", err);
     }
   }
 
@@ -847,6 +1086,7 @@ export class SyncEngine {
           summaries.push(`${conn.key}: ${await this.pullEverything(this.remoteOf(conn))}`);
           conn.lastSyncedTimestamp = Date.now();
         } catch (err) {
+          if (err instanceof TransferCancelledError) throw err;
           errors.push(`${conn.key}: ${errorMessage(err)}`);
           logError(`Pull from cloud failed for ${conn.key}`, err);
         }
@@ -866,10 +1106,10 @@ export class SyncEngine {
       log("Pull from cloud completed — " + summary);
       return summary;
     } catch (err) {
-      this.stateManager.status = "error";
-      logError("Pull from cloud failed", err);
+      this.actionFailed("Pull from cloud", err);
       throw err;
     } finally {
+      transferMonitor.endRun();
       this.flushApplyErrors();
       this._isSyncing = false;
     }
@@ -883,11 +1123,12 @@ export class SyncEngine {
     const { applied, failed } = await this.applyChanges(remote, changes, {
       legacyPeers: this.cloudLog.hasOldPeers(manifest), cloudWins: true,
     });
+    // Pull restores everything the cloud has, also files removed here before.
     try {
-      const data = await remote.provider.download(`${remote.folder}/attachments/_manifest.json`);
-      await this.downloadMissingFiles(JSON.parse(this.decodeBuffer(data)).files || {});
+      await this.downloadMissingFiles(true);
     } catch (err) {
-      if (!isNotFoundError(err)) changes.problems.push(`attachments: ${errorMessage(err)}`);
+      if (err instanceof TransferCancelledError) throw err;
+      changes.problems.push(errorMessage(err));
     }
     if (failed.length) changes.problems.push(`${failed.length} entries could not be applied`);
     if (changes.problems.length) throw new Error(changes.problems.join(" | "));
@@ -924,94 +1165,22 @@ export class SyncEngine {
   }
 
   /**
-   * Delete all cloud data for all connected providers.
-   * Recursively deletes the ZotCloud folder and resets local state.
+   * Remove ZotCloud's own files from all connections; other files in the folder
+   * stay. Throws if anything is left. The local library is not changed.
    */
-  async deleteAllCloudData(): Promise<void> {
-    if (this._isSyncing) {
-      log("Sync in progress, cannot delete");
-      return;
-    }
-
-    this._isSyncing = true;
-    log("Deleting all cloud data...");
-
+  async deleteAllCloudData(plan?: RemovalPlan): Promise<string> {
+    const blocker = this.blockers()[0];
+    if (blocker) throw new Error(blocker);
+    this.stopPeriodicSync();
     try {
-      this.stopPeriodicSync();
-
-      const runOnProvider = async (conn?: ProviderConnection) => {
-        if (conn) {
-          this.provider = conn.provider;
-          this._activeCloudFolder = conn.cloudFolder;
-          this.attachmentSync = conn.attachmentSync;
-        }
-        if (!this.provider) return;
-
-        const cloudFolder = this.getCloudFolder();
-        await this.deleteCloudFolder(cloudFolder);
-        // Some deletions may have failed, so trust only what is still there.
-        this.attachmentSync?.forgetManifest();
-        log(`Deleted cloud data from ${cloudFolder}`);
-      };
-
-      if (this.connections.length > 0) {
-        for (const conn of this.connections) {
-          try {
-            await runOnProvider(conn);
-          } catch (err) {
-            logError(`Delete failed for ${conn.key}`, err);
-          }
-        }
-      } else {
-        await runOnProvider();
-      }
-
-      // Reset local state
-      await this.replica.init();
-      for (const conn of this.connections) await this.replica.store.forgetConnection(conn.key);
-      this.stateManager.status = "idle";
+      const summary = await this.executeRemovalPlan(
+        "delete", plan || await this.planDeleteCloudData(), this.connections);
+      if (/\(errors: /.test(summary)) throw new Error(summary);
       this.stateManager.lastSyncTimestamp = 0;
       this.stateManager.lastSuccessfulSync = 0;
-      this.stateManager.pendingChanges = 0;
-
-      log("All cloud data deleted and local state reset");
-    } catch (err) {
-      logError("Delete cloud data failed", err);
+      return summary;
     } finally {
-      this._isSyncing = false;
-      if (this.connections.length > 0) this.startPeriodicSync();
-    }
-  }
-
-  /**
-   * Recursively delete a cloud folder.
-   * Lists contents depth-first, deletes files then directories.
-   */
-  private async deleteCloudFolder(folderPath: string): Promise<void> {
-    if (!this.provider) return;
-
-    try {
-      const items = await this.provider.list(folderPath);
-      for (const item of items) {
-        if (item.isDirectory) {
-          await this.deleteCloudFolder(item.path);
-        } else {
-          try {
-            await this.provider.delete(item.path);
-          } catch (err) {
-            logError(`Failed to delete file ${item.path}`, err);
-          }
-        }
-      }
-    } catch {
-      // Folder may not exist or is empty
-    }
-
-    // Delete the folder itself
-    try {
-      await this.provider.delete(folderPath);
-    } catch {
-      // May already be gone
+      if (this.connections.length > 0 && !this._stopped) this.startPeriodicSync();
     }
   }
 
@@ -1027,6 +1196,8 @@ export class SyncEngine {
     } else {
       await this.firstDeviceSetup(remote);
     }
+    await this.cloudLog.notePush(remote, manifest);
+    await this.replica.store.setMeta(`emptied:${remote.key}`, false);
   }
 
   /** First device: create cloud structure and export full library */
@@ -1057,25 +1228,17 @@ export class SyncEngine {
     });
     if (changes.incomplete) throw new Error(changes.problems.join(" | "));
 
-    // Without any attachment there is no attachment manifest.
-    let files: Record<string, any> = {};
-    try {
-      const data = await remote.provider.download(`${remote.folder}/attachments/_manifest.json`);
-      files = JSON.parse(this.decodeBuffer(data)).files || {};
-    } catch (err) {
-      if (!isNotFoundError(err)) throw err;
-    }
     // A failed download stays queued and is reported, but must not keep this
     // device from registering.
     let problem: unknown = changes.problems.length ? new Error(changes.problems.join(" | ")) : null;
     try {
-      await this.downloadMissingFiles(files);
+      await this.downloadMissingFiles(false);
     } catch (err) {
       problem ||= err;
     }
 
     await this.replica.queueMissing(remote.key, changes.incoming);
-    await this.uploadChangedFiles(remote);
+    await this.uploadChangedFiles(remote, true);
     await this.cloudLog.publish(remote, { create: true });
     await this.cloudLog.updateManifest(remote, { create: true });
     await this.replica.store.setMeta(`joined:${remote.key}`, true);
@@ -1093,13 +1256,28 @@ export class SyncEngine {
       "If the cloud data was deleted on purpose, connect again or use Push local → Cloud");
   }
 
-  private async syncMetadata(remote: Remote): Promise<void> {
+  private async syncMetadata(remote: Remote, retryFailed = false): Promise<void> {
     if (!await this.replica.store.getMeta(`joined:${remote.key}`)) return this.connect(remote);
+    const { store } = this.replica;
+    if (await store.getMeta(`emptied:${remote.key}`)) {
+      // The user deleted the cloud data here: only what is new goes there again.
+      if (!await this.cloudLog.readManifest(remote)) {
+        if ((await store.queuedIds(remote.key)).length) await this.publishChanges(remote, retryFailed, { create: true });
+        return;
+      }
+      await store.setMeta(`emptied:${remote.key}`, false);
+    }
     const manifest = await this.requireManifest(remote);
-    const changes = await this.cloudLog.read(remote, manifest, false);
+    const replaced = await this.cloudLog.wasReplaced(remote, manifest);
+    const changes = await this.cloudLog.read(remote, manifest, replaced);
     await this.applyChanges(remote, changes, { legacyPeers: this.cloudLog.hasOldPeers(manifest) });
+    if (replaced && !changes.incomplete) {
+      const missing = await this.replica.queueMissing(remote.key, changes.incoming);
+      await this.cloudLog.notePush(remote, manifest);
+      log(`${remote.key} was replaced by another device; ${missing} entries it did not have are sent again`);
+    }
     // Unreadable files of another device are no reason to keep local changes back.
-    const sent = await this.publishChanges(remote);
+    const sent = await this.publishChanges(remote, retryFailed);
     if (!sent && await this.cloudLog.needsOwnEntry(remote, manifest)) await this.cloudLog.updateManifest(remote);
     await this.cloudLog.compactIfNeeded(remote, manifest);
     if (changes.problems.length) throw new Error(changes.problems.join(" | "));
@@ -1123,50 +1301,50 @@ export class SyncEngine {
     return { applied: report.applied, failed };
   }
 
-  /** Files first, so that the published change can name their hash. */
-  private async publishChanges(remote: Remote): Promise<number> {
-    await this.uploadChangedFiles(remote);
-    return this.cloudLog.publish(remote);
+  /**
+   * Files first, so that the published change can name their hash. The change
+   * goes out also when a file does not: failed or cancelled, it stays queued.
+   */
+  private async publishChanges(remote: Remote, retryFailed = false, options: { create?: boolean } = {}): Promise<number> {
+    let problem: unknown = null;
+    try {
+      await this.uploadChangedFiles(remote, retryFailed);
+    } catch (err) {
+      problem = err;
+    }
+    this.throwIfStopped();
+    const sent = await this.cloudLog.publish(remote, options);
+    if (problem) throw problem;
+    return sent;
   }
 
   /** Upload the files of attachments this connection is about to be told about. */
-  private async uploadChangedFiles(remote: Remote): Promise<void> {
-    const items: any[] = [];
+  private async uploadChangedFiles(remote: Remote, retryFailed: boolean): Promise<void> {
+    const items: any[] = [], erased: string[] = [];
     for (const { id, state } of await this.replica.store.pending(remote.key)) {
-      const { lib, key } = parseRef(id);
-      if (state.f.itemType !== "attachment" || state.f.deleted || state.f.linkMode === "linked_url") continue;
+      const { lib, type, key } = parseRef(id);
+      if (type !== "item") continue;
       const libraryID = libraryIDOf(lib);
       const item = libraryID !== null && Zotero.Items.getByLibraryAndKey(libraryID, key);
-      if (item) items.push(item);
+      // Erased or in the Trash: their files stay in the cloud, marked.
+      if (state.f.deleted && (!item || item.deleted)) erased.push(key);
+      if (item && this.hasOwnFile(item) && !state.f.deleted) items.push(item);
     }
-    await this.uploadFiles(items, true);
+    try {
+      if (erased.length) await this.attachmentSync?.markRemoved(erased);
+    } catch (err) {
+      logError("Could not mark the files of erased items in the cloud; they stay there", err);
+    }
+    this.uploadsStoppedBy = (await this.uploadFilesOf(items, { force: retryFailed, unsynced: true })).stoppedBy;
   }
 
-  private async uploadLibraryFiles(): Promise<void> {
-    const items = activeLibraryItems(await Zotero.Items.getAll(Zotero.Libraries.userLibraryID))
-      .filter(item => item.isAttachment() && item.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_URL);
-    await this.uploadFiles(items, false);
+  private hasOwnFile(item: any): boolean {
+    return item.isAttachment() && item.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_URL;
   }
 
-  /** A file that fails does not keep the item's metadata back. */
-  private async uploadFiles(items: any[], cancellable: boolean): Promise<void> {
-    if (!items.length || !this.attachmentSync || !getPref("syncAttachments")) return;
-    log(`Uploading ${items.length} attachments...`);
-    const token = transferMonitor.token;
-    transferMonitor.beginRun("Uploading attachments", items.length, cancellable);
-    for (const item of items) {
-      this.throwIfStopped();
-      if (cancellable) token.throwIfCancelled();
-      try {
-        const hash = await this.attachmentSync.uploadAttachment(item, cancellable ? token : undefined);
-        const lib = libOf(item.libraryID);
-        if (hash && lib) await this.replica.setFileHash(refId({ lib, type: "item", key: item.key }), hash);
-      } catch (err) {
-        if (err instanceof TransferCancelledError) throw err;
-        logError(`Attachment upload failed for ${item.key}`, err);
-      }
-    }
-    transferMonitor.endRun();
+  private async uploadLibraryFiles(only = false): Promise<{ failed: string[] }> {
+    const items = activeLibraryItems(await Zotero.Items.getAll(Zotero.Libraries.userLibraryID));
+    return this.uploadFilesOf(items.filter(item => this.hasOwnFile(item)), { force: true, only });
   }
 
   // --- Multi-provider state management ---

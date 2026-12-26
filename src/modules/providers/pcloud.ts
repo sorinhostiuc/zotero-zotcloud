@@ -1,5 +1,5 @@
 import {
-  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadDeadline,
+  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadRequest,
   VersionedData,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
@@ -32,6 +32,9 @@ const PCLOUD_HOSTS: Record<string, string> = {
 
 /** The token may name the API host of its region. */
 type PCloudToken = AuthToken & { apiHost?: string };
+
+/** "Log in required", "Log in failed", "Invalid access_token". */
+const TOKEN_REFUSED = [1000, 2000, 2094];
 
 function pcloudError(method: string, path: string, data: any): Error {
   const message = `pCloud ${method} failed: ${data.error || "unknown error"} (result ${data.result})`;
@@ -110,7 +113,7 @@ export class PCloudProvider implements CloudProvider {
     return this.token !== null;
   }
 
-  async upload(remotePath: string, data: ArrayBuffer | string): Promise<FileMetadata> {
+  async upload(remotePath: string, data: ArrayBuffer | string, options?: TransferOptions): Promise<FileMetadata> {
     const path = cleanRemotePath(remotePath);
     const parentPath = path.substring(0, path.lastIndexOf("/")) || "/";
     const fileName = path.split("/").pop() || "";
@@ -141,6 +144,7 @@ export class PCloudProvider implements CloudProvider {
         method: "POST",
         headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
         body: multipart,
+        options,
       },
     );
 
@@ -288,32 +292,18 @@ export class PCloudProvider implements CloudProvider {
     this.apiBase = null;
   }
 
-  /**
-   * The API host of this account: named by the token, or, for a token stored
-   * by an older version, found by asking both regions.
-   */
+  /** The host named by the token, else the one that worked last, else US. */
   private async host(): Promise<string> {
     await this.ensureAuth();
     if (this.apiBase) return this.apiBase;
 
     const named = this.token!.apiHost;
-    if (named) {
-      const host = named.replace(/^https:\/\//, "").replace(/\/+$/, "");
-      if (!Object.prototype.hasOwnProperty.call(PCLOUD_HOSTS, host)) {
-        throw new PermanentError(`Refusing to send the pCloud token to "${named}"`);
-      }
-      return (this.apiBase = PCLOUD_HOSTS[host]);
+    if (!named) return PCLOUD_HOSTS["api.pcloud.com"];
+    const host = named.replace(/^https:\/\//, "").replace(/\/+$/, "");
+    if (!Object.prototype.hasOwnProperty.call(PCLOUD_HOSTS, host)) {
+      throw new PermanentError(`Refusing to send the pCloud token to "${named}"`);
     }
-
-    for (const [host, base] of Object.entries(PCLOUD_HOSTS)) {
-      const data = await this.request(base, "userinfo", {});
-      if (data.result === 0) {
-        log(`pCloud: the account is on ${host}`);
-        return (this.apiBase = base);
-      }
-      if (data.result !== 2000 && data.result !== 1000) throw pcloudError("userinfo", "/", data);
-    }
-    throw new AuthRequiredError("pCloud");
+    return PCLOUD_HOSTS[host];
   }
 
   /** The token goes in a header only, never in the URL. */
@@ -321,15 +311,15 @@ export class PCloudProvider implements CloudProvider {
     base: string,
     method: string,
     params: Record<string, string>,
-    init: { method?: string; headers?: Record<string, string>; body?: Uint8Array } = {},
+    init: { method?: string; headers?: Record<string, string>; body?: Uint8Array; options?: TransferOptions } = {},
   ): Promise<any> {
     const query = new URLSearchParams(params).toString();
-    const request = fetch(`${base}/${method}?${query}`, {
-      method: init.method || "GET",
-      headers: { Authorization: `Bearer ${this.token!.accessToken}`, ...init.headers },
-      body: init.body as BodyInit | undefined,
-    });
-    const response = await (init.body ? uploadDeadline(request, init.body.byteLength) : guard(request));
+    const url = `${base}/${method}?${query}`;
+    const headers = { Authorization: `Bearer ${this.token!.accessToken}`, ...init.headers };
+    const verb = init.method || "GET";
+    const response = await (init.body
+      ? uploadRequest(url, { method: verb, headers, body: init.body }, init.options)
+      : guard(fetch(url, { method: verb, headers })));
     if (!response.ok) {
       throw httpError("pCloud", method, response.status, "", response.headers.get("Retry-After"));
     }
@@ -340,9 +330,20 @@ export class PCloudProvider implements CloudProvider {
     method: string,
     params: Record<string, string>,
     path: string,
-    init?: { method?: string; headers?: Record<string, string>; body?: Uint8Array },
+    init?: { method?: string; headers?: Record<string, string>; body?: Uint8Array; options?: TransferOptions },
   ): Promise<any> {
-    const data = await this.request(await this.host(), method, params, init);
+    const base = await this.host();
+    let used = base;
+    let data = await this.request(used, method, params, init);
+    // A token of the other region is refused here. Nothing was done, so ask there.
+    if (TOKEN_REFUSED.includes(data.result)) {
+      used = Object.values(PCLOUD_HOSTS).find(h => h !== base)!;
+      data = await this.request(used, method, params, init);
+    }
+    if (!TOKEN_REFUSED.includes(data.result) && this.apiBase !== used) {
+      this.apiBase = used;
+      log(`pCloud: using ${used}`);
+    }
     if (data.result !== 0) throw pcloudError(method, path, data);
     return data;
   }

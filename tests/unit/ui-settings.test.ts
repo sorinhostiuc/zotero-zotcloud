@@ -125,6 +125,11 @@ describe("settings window", () => {
       pushToCloud: vi.fn(async () => "Pushed"),
       pullFromCloud: vi.fn(async () => "Pulled"),
       deleteAllCloudData: vi.fn(async () => {}),
+      planPush: vi.fn(async () => ({ connections: [], blockers: [],
+        replaces: { changelogs: 1, snapshots: 1, itemsOnlyInCloud: ["Cloud item"] },
+        attachmentsOnlyInCloud: [{ name: "cloud-only.pdf" }] })),
+      planDeleteCloudData: vi.fn(async () => ({ blockers: [],
+        connections: [{ remove: ["/Z/manifest.json"], foreign: ["/Z/mine.txt"] }] })),
       removeProvider: vi.fn(),
     };
     disconnect = vi.fn(async () => {});
@@ -173,6 +178,33 @@ describe("settings window", () => {
     (document.getElementById("zotcloud-confirm-accept") as HTMLButtonElement).click();
     await tick();
     expect(action()).toHaveBeenCalledTimes(1);
+  });
+
+  it("Push and Delete show their exact lists and run exactly that plan", async () => {
+    render();
+    button("Push local → Cloud").click();
+    await tick();
+    expect(document.getElementById("zotcloud-confirm")!.textContent).toMatch(/Cloud item[^]*cloud-only\.pdf/);
+    (document.getElementById("zotcloud-confirm-accept") as HTMLButtonElement).click();
+    await tick();
+    expect(actions.pushToCloud).toHaveBeenCalledWith({ plan: await actions.planPush.mock.results[0].value });
+    button("Delete cloud data").click();
+    await tick();
+    expect(document.getElementById("zotcloud-confirm")!.textContent).toMatch(/manifest\.json[^]*mine\.txt/);
+    (document.getElementById("zotcloud-confirm-accept") as HTMLButtonElement).click();
+    await tick();
+    expect(actions.deleteAllCloudData)
+      .toHaveBeenCalledWith(await actions.planDeleteCloudData.mock.results[0].value);
+  });
+
+  it("a push that is refused shows why and asks nothing", async () => {
+    render();
+    actions.planPush.mockResolvedValue({ blockers: ["busy now"] });
+    button("Push local → Cloud").click();
+    await tick();
+    expect(document.getElementById("zotcloud-confirm")).toBeNull();
+    expect(document.getElementById("zotcloud-action-status")!.textContent).toContain("busy now");
+    expect(actions.pushToCloud).not.toHaveBeenCalled();
   });
 
   it("the encryption box refuses with an explanation", () => {

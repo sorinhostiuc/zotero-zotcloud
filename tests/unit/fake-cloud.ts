@@ -115,6 +115,7 @@ export function fakeDrive() {
   const path = (f: DriveFile): string =>
     (f.parent === "root" ? "" : path(files.find(p => p.id === f.parent)!)) + "/" + f.name;
   const live = () => files.filter(f => !trashed(f)).map(path).sort();
+  stubXHR(handle);
   return { fetch: handle, files, calls, state, add, live };
 }
 
@@ -206,11 +207,12 @@ export function fakeDropbox() {
       default: return json({});
     }
   });
+  stubXHR(handle);
   return { fetch: handle, files, folders, calls, state, put };
 }
 
 /** pCloud answers HTTP 200 with a "result" code. */
-export function fakePCloud(region: "api" | "eapi" = "api") {
+export function fakePCloud(region: "api" | "eapi" = "api", wrongHostResult = 2000) {
   const files = new Map<string, Uint8Array>();
   const folders = new Set<string>(["/"]);
   const calls: Call[] = [];
@@ -231,7 +233,7 @@ export function fakePCloud(region: "api" | "eapi" = "api") {
     const url = new URL(input);
     if (url.hostname === "content.pcloud.com") return new Response(files.get(decodeURIComponent(url.pathname)) as BodyInit);
     if (url.hostname !== `${region}.pcloud.com` || call.headers.Authorization !== "Bearer t") {
-      return error(2000, "Log in failed.");
+      return error(wrongHostResult, "Log in failed.");
     }
     const method = url.pathname.slice(1);
     const path = url.searchParams.get("path") ?? "";
@@ -283,5 +285,32 @@ export function fakePCloud(region: "api" | "eapi" = "api") {
       default: return error(1, "unknown method");
     }
   });
+  stubXHR(handle);
   return { fetch: handle, files, folders, calls, state };
+}
+
+/** Uploads use XMLHttpRequest; answer it with the same handler as fetch. */
+export function stubXHR(handle: (url: string, init: any) => Promise<Response>): void {
+  vi.stubGlobal("XMLHttpRequest", class {
+    status = 0;
+    responseText = "";
+    upload: Record<string, any> = {};
+    onload?: () => void;
+    onerror?: () => void;
+    private init: any = { headers: {} };
+    private url = "";
+    private reply?: Response;
+    open(method: string, url: string) { this.init.method = method; this.url = url; }
+    setRequestHeader(name: string, value: string) { this.init.headers[name] = value; }
+    getResponseHeader(name: string) { return this.reply?.headers.get(name) ?? null; }
+    abort() {}
+    send(body: unknown) {
+      handle(this.url, { ...this.init, body }).then(async (reply) => {
+        this.reply = reply;
+        this.status = reply.status;
+        this.responseText = await reply.text();
+        this.onload?.();
+      }, () => this.onerror?.());
+    }
+  });
 }

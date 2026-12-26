@@ -59,6 +59,9 @@ export function libOf(libraryID: number): string | null {
   }
 }
 
+/** Anything else in the cloud is not an object of Zotero. */
+export const OBJECT_KEY = { pattern: /^[A-Z0-9]{8}$/ };
+
 /** Local library, or null when this device lacks the group or may not edit it. */
 export function libraryIDOf(lib: string): number | null {
   if (lib === "u") return Zotero.Libraries.userLibraryID;

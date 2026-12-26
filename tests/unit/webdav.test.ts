@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebDAVProvider } from "../../src/modules/providers/webdav";
-import { NotFoundError } from "../../src/modules/utils/errors";
+import { ConflictError, NotFoundError } from "../../src/modules/utils/errors";
 import { STALL_TIMEOUT_MS } from "../../src/modules/utils/transfer";
 
 let provider: WebDAVProvider;
@@ -135,5 +135,18 @@ describe("WebDAV listings and deletes", () => {
     answer = () => reply(404);
     expect(await provider.exists("/Z")).toBe(false);
     await expect(provider.list("/Z")).rejects.toBeInstanceOf(NotFoundError);
+  });
+});
+
+describe("WebDAV guards (G-06)", () => {
+  it("creating a file asks the server not to overwrite", async () => {
+    const sent: Array<Record<string, string>> = [];
+    answer = (method, _url, opts) => {
+      if (method === "GET") return reply(404);
+      if (method === "PUT") { sent.push(opts.headers); return reply(412); }
+      return multistatus("/root/Z/");
+    };
+    await expect(provider.writeVersioned("/Z/m.json", "x", null)).rejects.toBeInstanceOf(ConflictError);
+    expect(sent[0]["If-None-Match"]).toBe("*");
   });
 });

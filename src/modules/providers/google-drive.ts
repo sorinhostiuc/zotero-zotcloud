@@ -1,5 +1,5 @@
 import {
-  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadDeadline,
+  AuthOptions, checkUnchanged, CloudProvider, contentVersion, pieceOptions, readIfPresent, toBytes, uploadRequest,
   VersionedData,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
@@ -14,7 +14,7 @@ import {
 import { log, logError } from "../utils/logger";
 import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
 import {
-  ConflictError, httpError, NotFoundError, parseRetryAfter, QuotaError, RateLimitError,
+  ConflictError, httpError, NotFoundError, parseRetryAfter, PermanentError, QuotaError, RateLimitError,
 } from "../utils/errors";
 import { cleanRemotePath, deletablePath } from "../utils/remote-path";
 
@@ -23,6 +23,8 @@ import { cleanRemotePath, deletablePath } from "../utils/remote-path";
  * Uses Google Drive API v3 (REST) with OAuth 2.0.
  *
  * File layout: Uses a dedicated "ZotCloud" folder in user's Drive root.
+ * Drive allows several folders with one name (two devices creating it at once):
+ * all of them are read, writes go to the oldest, nothing is merged or removed.
  * Upload: one request up to 5 MB, resumable (in chunks) above that.
  * Delete: moves to the Drive trash, where the user can still restore it.
  * Rate limits: 12,000 requests/day, 1,000 requests/100s/user.
@@ -39,8 +41,9 @@ function escapeQuery(value: string): string {
 
 export class GoogleDriveProvider implements CloudProvider {
   private token: AuthToken | null = null;
-  private folderCache = new Map<string, string>(); // folder path → id; files are never cached
-  private creatingFolders = new Map<string, Promise<string | null>>();
+  // folder path → ids of every folder with that path, oldest first; files are never cached
+  private folderCache = new Map<string, string[]>();
+  private creatingFolders = new Map<string, Promise<string[]>>();
   private simpleLimit = 5 * 1024 * 1024;
   private chunkSize = 8 * 1024 * 1024; // resumable chunks: multiples of 256 KB
   readonly atomicVersions = false; // v3 has no conditional writes
@@ -140,14 +143,15 @@ export class GoogleDriveProvider implements CloudProvider {
   async upload(
     remotePath: string,
     data: ArrayBuffer | string,
+    options?: TransferOptions,
   ): Promise<FileMetadata> {
     const path = cleanRemotePath(remotePath);
-    return this.toFileMetadata((await this.store(path, toBytes(data))).file, path);
+    return this.toFileMetadata((await this.store(path, toBytes(data), options)).file, path);
   }
 
-  private async store(path: string, body: Uint8Array): Promise<{
-    file: any; parentId: string; name: string; created: boolean;
-  }> {
+  private async store(
+    path: string, body: Uint8Array, options: TransferOptions = {},
+  ): Promise<{ file: any; created: boolean }> {
     await this.ensureAuth();
 
     const name = path.split("/").pop() || "";
@@ -155,14 +159,12 @@ export class GoogleDriveProvider implements CloudProvider {
 
     // Check if file already exists
     const existingId: string | undefined = (await this.findChild(name, parentId))?.id;
-    const done = (file: any) => ({ file, parentId, name, created: !existingId });
+    const done = (file: any) => ({ file, created: !existingId });
     const metadata = JSON.stringify(existingId ? {} : { name, parents: [parentId] });
 
     if (body.byteLength > this.simpleLimit) {
-      return done(await this.uploadResumable(existingId, metadata, body));
+      return done(await this.uploadResumable(existingId, metadata, body, options));
     }
-    const deadline = (r: Promise<Response>) => uploadDeadline(r, body.byteLength);
-
     if (existingId) {
       // Update existing file
       const response = await this.apiRequest(
@@ -170,7 +172,7 @@ export class GoogleDriveProvider implements CloudProvider {
         "PATCH",
         body,
         { "Content-Type": "application/octet-stream" },
-        deadline,
+        (url, init) => uploadRequest(url, init, options),
       );
       return done(await response.json());
     }
@@ -182,7 +184,7 @@ export class GoogleDriveProvider implements CloudProvider {
       "POST",
       this.buildMultipartBody(boundary, metadata, body),
       { "Content-Type": `multipart/related; boundary=${boundary}` },
-      deadline,
+      (url, init) => uploadRequest(url, init, options),
     );
     return done(await response.json());
   }
@@ -192,6 +194,7 @@ export class GoogleDriveProvider implements CloudProvider {
     existingId: string | undefined,
     metadata: string,
     body: Uint8Array,
+    options: TransferOptions,
   ): Promise<any> {
     const total = body.byteLength;
     const start = await this.apiRequest(
@@ -212,12 +215,13 @@ export class GoogleDriveProvider implements CloudProvider {
     let offset = 0;
     for (;;) {
       const chunk = body.subarray(offset, offset + this.chunkSize);
+      const piece = pieceOptions(options, offset, total);
       const response = await this.apiRequest(
         session,
         "PUT",
         chunk,
         { "Content-Range": `bytes ${offset}-${offset + chunk.byteLength - 1}/${total}` },
-        r => uploadDeadline(r, chunk.byteLength),
+        (url, init) => uploadRequest(url, init, piece),
       );
       if (response.status !== 308) return response.json();
       // 308: continue after the last byte Drive says it has.
@@ -239,7 +243,7 @@ export class GoogleDriveProvider implements CloudProvider {
       "GET",
       undefined,
       undefined,
-      r => guard(r, options?.token),
+      (u, i) => guard(fetch(u, i), options?.token),
     );
 
     return readBody(response, options);
@@ -257,10 +261,10 @@ export class GoogleDriveProvider implements CloudProvider {
   ): Promise<string | null> {
     const path = cleanRemotePath(remotePath);
     await checkUnchanged(remotePath, expected, await readIfPresent(() => this.readVersioned(path)));
-    const { file, parentId, name, created } = await this.store(path, toBytes(data));
+    const { file, created } = await this.store(path, toBytes(data));
     if (expected === null && created) {
       // Drive allows two files with one name. The oldest is the real one.
-      const winner = await this.findChild(name, parentId);
+      const winner = await this.find(path);
       if (winner && winner.id !== file.id) {
         await this.trash(file.id);
         throw new ConflictError(remotePath);
@@ -273,16 +277,25 @@ export class GoogleDriveProvider implements CloudProvider {
     await this.ensureAuth();
     const parts = deletablePath(remotePath).split("/").filter(Boolean);
     const name = parts.pop()!;
-    const parentId = await this.folderId(parts, false);
-    if (!parentId) return; // Already gone
+    this.folderCache.clear(); // a folder created meanwhile must not be missed
 
-    const matches = await this.search(
-      `name = '${escapeQuery(name)}' and '${parentId}' in parents and trashed = false`,
-      "id,mimeType",
-    );
+    const matches: any[] = [];
+    for (const parentId of await this.folderIds(parts, false)) {
+      matches.push(...await this.search(
+        `name = '${escapeQuery(name)}' and '${parentId}' in parents and trashed = false`,
+        "id,mimeType",
+      ));
+    }
     // Every file of that name, or the next one would take its place.
     const files = matches.filter(f => f.mimeType !== FOLDER_TYPE);
-    for (const match of files.length ? files : matches.slice(0, 1)) await this.trash(match.id);
+    if (files.length === 0 && matches.length > 1) {
+      // Which one is meant cannot be known, and removing all is not our call.
+      throw new PermanentError(
+        `Google Drive has ${matches.length} folders named "${remotePath}"; nothing was removed. ` +
+        "Move their content into one of them in Google Drive.",
+      );
+    }
+    for (const match of files.length ? files : matches) await this.trash(match.id);
     this.folderCache.clear();
   }
 
@@ -303,16 +316,19 @@ export class GoogleDriveProvider implements CloudProvider {
     await this.ensureAuth();
     const path = cleanRemotePath(remotePath);
 
-    const folderId = await this.folderId(path.split("/").filter(Boolean), false);
-    if (!folderId) throw new NotFoundError(path);
+    this.folderCache.clear(); // a folder created meanwhile must not be missed
+    const folderIds = await this.folderIds(path.split("/").filter(Boolean), false);
+    if (folderIds.length === 0) throw new NotFoundError(path);
 
-    const files = await this.search(
-      `'${folderId}' in parents and trashed = false`,
-      "id,name,size,modifiedTime,mimeType",
-    );
-    // One entry per name, the oldest: the one a lookup by path returns.
+    // One entry per name, from the oldest folder first: the one a lookup returns.
     const byName = new Map<string, any>();
-    for (const f of files) if (!byName.has(f.name)) byName.set(f.name, f);
+    for (const folderId of folderIds) {
+      const files = await this.search(
+        `'${folderId}' in parents and trashed = false`,
+        "id,name,size,modifiedTime,mimeType",
+      );
+      for (const f of files) if (!byName.has(f.name)) byName.set(f.name, f);
+    }
     return [...byName.values()].map((f) =>
       this.toFileMetadata(f, `${path === "/" ? "" : path}/${f.name}`),
     );
@@ -326,14 +342,13 @@ export class GoogleDriveProvider implements CloudProvider {
   async move(fromPath: string, toPath: string): Promise<boolean> {
     await this.ensureAuth();
 
-    const fileId = await this.resolveFileId(fromPath);
-    if (!fileId) return false;
+    const source = await this.find(fromPath);
+    if (!source) return false;
+    const { id: fileId, parentId: oldParentId } = source;
 
-    const oldParentPath = fromPath.substring(0, fromPath.lastIndexOf("/"));
     const newParentPath = toPath.substring(0, toPath.lastIndexOf("/"));
     const newName = toPath.split("/").pop() || "";
 
-    const oldParentId = await this.resolveFileId(oldParentPath);
     const newParentId = await this.ensureFolderPath(newParentPath);
 
     const params: string[] = [];
@@ -360,7 +375,7 @@ export class GoogleDriveProvider implements CloudProvider {
     if (!fileId) throw new NotFoundError(remotePath);
 
     const response = await this.apiRequest(
-      `${API_BASE}/files/${fileId}?fields=id,name,size,modifiedTime,mimeType`,
+      `${API_BASE}/files/${fileId}?fields=id,name,size,modifiedTime,mimeType,sha256Checksum`,
       "GET",
     );
 
@@ -416,14 +431,14 @@ export class GoogleDriveProvider implements CloudProvider {
     method: string,
     body?: any,
     extraHeaders?: Record<string, string>,
-    limit: (request: Promise<Response>) => Promise<Response> = r => guard(r),
+    transport: (url: string, init: any) => Promise<Response> = (u, i) => guard(fetch(u, i)),
   ): Promise<Response> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.token!.accessToken}`,
       ...extraHeaders,
     };
 
-    const send = () => limit(fetch(url, { method, headers, body }));
+    const send = () => transport(url, { method, headers, body });
     let response = await send();
 
     if (response.status === 401) {
@@ -457,12 +472,25 @@ export class GoogleDriveProvider implements CloudProvider {
 
   /** Resolve a path like /ZotCloud/changelog/xxx to a Google Drive file ID */
   private async resolveFileId(remotePath: string): Promise<string | null> {
-    const parts = cleanRemotePath(remotePath).split("/").filter(Boolean);
-    if (parts.length === 0) return "root";
+    return (await this.find(remotePath))?.id ?? null;
+  }
 
-    const parentId = await this.folderId(parts.slice(0, -1), false);
-    if (!parentId) return null;
-    return (await this.findChild(parts[parts.length - 1], parentId))?.id ?? null;
+  /** Look in every folder with the parent's path, oldest first. */
+  private async find(remotePath: string): Promise<{ id: string; parentId: string } | null> {
+    const parts = cleanRemotePath(remotePath).split("/").filter(Boolean);
+    if (parts.length === 0) return { id: "root", parentId: "" };
+    const name = parts.pop()!;
+
+    for (;;) {
+      const cached = this.folderCache.size > 0;
+      for (const parentId of await this.folderIds(parts, false)) {
+        const child = await this.findChild(name, parentId);
+        if (child) return { id: child.id, parentId };
+      }
+      // "Not found" has to be true now, not according to remembered folders.
+      if (!cached) return null;
+      this.folderCache.clear();
+    }
   }
 
   /** All results of a query, oldest first. Stops early only when asked and something was found. */
@@ -507,34 +535,37 @@ export class GoogleDriveProvider implements CloudProvider {
     }
   }
 
-  private async folderId(parts: string[], create: boolean): Promise<string | null> {
-    if (parts.length === 0) return "root";
+  /** The ids of every folder with this path, oldest first; empty if there is none. */
+  private async folderIds(parts: string[], create: boolean): Promise<string[]> {
+    if (parts.length === 0) return ["root"];
     const key = "/" + parts.join("/");
     const name = parts[parts.length - 1];
 
     const cached = this.folderCache.get(key);
     if (cached) {
-      if (await this.isStillThere(cached, name)) return cached;
+      let intact = true;
+      for (const id of cached) intact = intact && await this.isStillThere(id, name);
+      if (intact) return cached;
       this.folderCache.clear();
     }
 
-    const find = async (): Promise<string | null> => {
-      const parentId = await this.folderId(parts.slice(0, -1), create);
-      if (!parentId) return null;
-      let id: string | null = (await this.findChild(name, parentId))?.id ?? null;
-      if (!id && create) {
+    const find = async (): Promise<string[]> => {
+      const parents = await this.folderIds(parts.slice(0, -1), create);
+      let ids = await this.childFolders(name, parents);
+      if (ids.length === 0 && create) {
         const response = await this.apiRequest(
           `${API_BASE}/files`,
           "POST",
-          JSON.stringify({ name, mimeType: FOLDER_TYPE, parents: [parentId] }),
+          JSON.stringify({ name, mimeType: FOLDER_TYPE, parents: [parents[0]] }),
           { "Content-Type": "application/json" },
         );
         const created = (await response.json()).id;
-        // Another device may have created it too: everyone uses the oldest.
-        id = (await this.findChild(name, parentId))?.id ?? created;
+        // Another device may have created it too: everyone writes to the oldest.
+        ids = await this.childFolders(name, parents);
+        if (ids.length === 0) ids = [created];
       }
-      if (id) this.folderCache.set(key, id);
-      return id;
+      if (ids.length > 0) this.folderCache.set(key, ids);
+      return ids;
     };
     if (!create) return find();
 
@@ -547,9 +578,21 @@ export class GoogleDriveProvider implements CloudProvider {
     return pending;
   }
 
-  /** Ensure a folder path exists, creating missing folders */
+  private async childFolders(name: string, parents: string[]): Promise<string[]> {
+    const ids: string[] = [];
+    for (const parentId of parents) {
+      const found = await this.search(
+        `name = '${escapeQuery(name)}' and '${parentId}' in parents and trashed = false`,
+        "id,mimeType",
+      );
+      ids.push(...found.filter(f => f.mimeType === FOLDER_TYPE).map(f => f.id));
+    }
+    return ids;
+  }
+
+  /** The folder that receives writes: the oldest, created if there is none. */
   private async ensureFolderPath(remotePath: string): Promise<string> {
-    return (await this.folderId(cleanRemotePath(remotePath).split("/").filter(Boolean), true))!;
+    return (await this.folderIds(cleanRemotePath(remotePath).split("/").filter(Boolean), true))[0];
   }
 
   private toFileMetadata(gdriveFile: any, path: string): FileMetadata {
@@ -560,6 +603,7 @@ export class GoogleDriveProvider implements CloudProvider {
       lastModified: gdriveFile.modifiedTime || new Date().toISOString(),
       isDirectory:
         gdriveFile.mimeType === "application/vnd.google-apps.folder",
+      sha256: gdriveFile.sha256Checksum,
     };
   }
 

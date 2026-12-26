@@ -1,9 +1,9 @@
 import { logError } from "../utils/logger";
 
 /**
- * ZotCloud's own database, zotcloud.sqlite in the Zotero data directory. The
- * user's zotero.sqlite is not touched. One connection for the whole add-on:
- * lot FILES adds its tables to this list.
+ * ZotCloud's own database, zotcloud.sqlite in the Zotero data directory: queues,
+ * the last synced versions of the library, the state of synced files, conflicts
+ * and the operation journal. The user's zotero.sqlite is not touched.
  */
 export const STORE_SCHEMA = [
   // Last known version of every item, collection and saved search.
@@ -18,6 +18,36 @@ export const STORE_SCHEMA = [
      id TEXT PRIMARY KEY, entity TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL, data TEXT NOT NULL)`,
   "CREATE INDEX IF NOT EXISTS conflict_entity ON conflict (entity, status)",
   "CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL)",
+  // Files that still have to be uploaded. state: queued | sending | sent.
+  `CREATE TABLE IF NOT EXISTS pendingUploads (
+     connection TEXT NOT NULL, libraryID INTEGER NOT NULL, itemKey TEXT NOT NULL,
+     hash TEXT, state TEXT NOT NULL DEFAULT 'queued', cloudPath TEXT,
+     attempts INTEGER NOT NULL DEFAULT 0, nextAttempt INTEGER NOT NULL DEFAULT 0,
+     lastError TEXT, permanent INTEGER NOT NULL DEFAULT 0, announce INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (connection, libraryID, itemKey))`,
+  // Last content seen on this computer, to notice files changed outside Zotero.
+  `CREATE TABLE IF NOT EXISTS localFiles (
+     libraryID INTEGER NOT NULL, itemKey TEXT NOT NULL,
+     hash TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+     PRIMARY KEY (libraryID, itemKey))`,
+  // Content of each file at its last sync with one connection.
+  `CREATE TABLE IF NOT EXISTS syncedFiles (
+     connection TEXT NOT NULL, libraryID INTEGER NOT NULL, itemKey TEXT NOT NULL,
+     hash TEXT NOT NULL, origin TEXT NOT NULL,
+     PRIMARY KEY (connection, libraryID, itemKey))`,
+  // Entries seen in the cloud's attachment manifest; 0.1.11 can erase them there.
+  `CREATE TABLE IF NOT EXISTS seenEntries (
+     connection TEXT NOT NULL, hash TEXT NOT NULL, entry TEXT NOT NULL,
+     PRIMARY KEY (connection, hash))`,
+  `CREATE TABLE IF NOT EXISTS fileConflicts (
+     id TEXT PRIMARY KEY, connection TEXT NOT NULL, libraryID INTEGER NOT NULL,
+     itemKey TEXT NOT NULL, localHash TEXT NOT NULL, remoteHash TEXT NOT NULL,
+     createdAt INTEGER NOT NULL)`,
+  // Push, cleanup and delete: what was planned and how far it got.
+  `CREATE TABLE IF NOT EXISTS operations (
+     id TEXT PRIMARY KEY, kind TEXT NOT NULL, connection TEXT NOT NULL,
+     phase TEXT NOT NULL, data TEXT NOT NULL,
+     startedAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL)`,
 ];
 
 let opening: Promise<any> | null = null;
@@ -34,7 +64,7 @@ async function open(): Promise<any> {
 }
 
 export function store(): Promise<any> {
-  if (closed) return Promise.reject(new Error("ZotCloud has been stopped"));
+  if (closed) return Promise.reject(new Error("zotcloud.sqlite is closed"));
   if (!opening) {
     const attempt = open();
     opening = attempt;
@@ -43,7 +73,7 @@ export function store(): Promise<any> {
   return opening;
 }
 
-/** Run one statement. */
+/** Run one statement. Rows come back as Zotero returns them. */
 export async function query(sql: string, params: any[] = []): Promise<any[]> {
   return (await (await store()).queryAsync(sql, params)) || [];
 }
@@ -54,8 +84,8 @@ export async function transaction<T>(body: () => Promise<T>): Promise<T> {
 }
 
 /** The add-on is being disabled or replaced; the next copy opens the file itself. */
-export async function closeStore(): Promise<void> {
-  closed = true; // a sync that is still winding down must not open it again
+export async function closeStore(final = false): Promise<void> {
+  closed = final;
   const current = opening;
   opening = null;
   try {

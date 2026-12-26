@@ -164,7 +164,7 @@ zotcloud-confirm-pull-summary = Starea din cloud se aplică bibliotecii locale. 
 zotcloud-confirm-pull-irreversible = Acțiunea nu poate fi anulată: modificările locale ale elementelor existente și în cloud sunt suprascrise.
 zotcloud-confirm-delete-title = Ștergeți datele din cloud?
 zotcloud-confirm-delete-action = Șterge datele din cloud
-zotcloud-confirm-delete-summary = Tot ce se află în dosarul de mai sus este șters: datele bibliotecii, atașamentele și orice alt fișier aflat acolo. Biblioteca locală nu este atinsă.
+zotcloud-confirm-delete-summary = Fișierele din lista de mai jos sunt șterse din dosarul de mai sus. Fișierele care nu sunt create de ZotCloud rămân, iar biblioteca locală nu este atinsă.
 zotcloud-confirm-delete-irreversible = Acțiunea nu poate fi anulată. Fișierele care nu au fost descărcate pe acest calculator se pierd.
 zotcloud-confirm-disconnect-title = Deconectați acest serviciu?
 zotcloud-confirm-disconnect-action = Deconectează
@@ -241,3 +241,15 @@ zotcloud-conflict-apply-all = Aplică tuturor conflictelor similare
 zotcloud-conflict-resolve = Rezolvă
 zotcloud-conflict-skip = Sari peste
 zotcloud-conflict-resolve-all = Rezolvă tot
+zotcloud-plan-checking = Se verifică datele din cloud...
+zotcloud-plan-items-replaced = Elemente care există doar în cloud și vor fi înlocuite
+zotcloud-plan-files-kept = Fișiere care există doar în cloud și se păstrează
+zotcloud-plan-removed = Fișiere care vor fi șterse
+zotcloud-plan-foreign = Fișiere care nu sunt create de ZotCloud și rămân
+zotcloud-missing-files = { $count ->
+        [one] { $count } fișier este în cloud, dar nu pe acest calculator. Adu Cloud → Local îl descarcă.
+        [few] { $count } fișiere sunt în cloud, dar nu pe acest calculator. Adu Cloud → Local le descarcă.
+       *[other] { $count } de fișiere sunt în cloud, dar nu pe acest calculator. Adu Cloud → Local le descarcă.
+    }
+zotcloud-interrupted-operation = O operație asupra datelor din cloud a fost întreruptă ({ $connections }). Nu s-a pierdut nimic; rulați-o din nou pentru a o încheia.
+zotcloud-reorganize-failed = { $failed } fișiere nu au putut fi mutate și au rămas la locul lor; { $moved } mutate

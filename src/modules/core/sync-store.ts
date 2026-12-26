@@ -1,5 +1,5 @@
 import { EntityState } from "./conflict-resolver";
-import { closeStore, query, transaction } from "./store";
+import { query, transaction } from "./store";
 import { ConflictRecord } from "./types";
 
 /**
@@ -36,14 +36,6 @@ export class SyncStore {
     const store = new SyncStore();
     store.rev = Number((await query("SELECT MAX(rev) AS rev FROM entity"))[0]?.rev) || 0;
     return store;
-  }
-
-  async close(): Promise<void> {
-    try {
-      await this.flush();
-    } finally {
-      await closeStore();
-    }
   }
 
   // --- Entities ---

@@ -1,5 +1,5 @@
 import { ChangeEvent, CloudManifest, FileMetadata } from "./types";
-import { EntityRef, EntityType, Fields, fromData, isSyncable, libraryIDOf, parseRef, refId, toData } from "./entity";
+import { EntityRef, EntityType, Fields, fromData, isSyncable, libraryIDOf, OBJECT_KEY, parseRef, refId, toData } from "./entity";
 import { EntityState, parseStamp } from "./conflict-resolver";
 import { Incoming, Replica, UpgradeInfo } from "./replica";
 import { StateManager } from "./state-manager";
@@ -17,6 +17,18 @@ export interface Remote {
   key: string;
   provider: CloudProvider;
   folder: string;
+}
+
+/** Everything this device knows, ready to be uploaded. */
+export interface PreparedSnapshot {
+  data: string;
+  deleted: string | null;
+  meta: SnapshotMeta;
+  /** The same as change log entries, for devices that do not read snapshots. */
+  events: ChangeEvent[];
+  itemCount: number;
+  /** To call when others can see it. */
+  published(): Promise<void>;
 }
 
 export interface CloudChanges {
@@ -155,42 +167,70 @@ export class CloudLog {
       } catch (err) {
         if (!isNotFoundError(err)) throw err;
       }
-      if (!manifest) {
-        if (!options.create) throw new Error(`${path} is missing`);
-        manifest = {
-          version: "1.0",
-          schemaVersion: 1,
-          libraryName: "My Zotero Library",
-          libraryID: Zotero.Libraries.userLibraryID || 1,
-          createdAt: new Date().toISOString(),
-          lastModified: "",
-          devices: {},
-          vectorClock: {},
-          totalItems: 0,
-          totalAttachments: 0,
-          snapshotInterval: this.snapshotInterval(),
-        };
-      }
-      const now = new Date().toISOString();
-      manifest.devices[this.me] = {
-        name: this.stateManager.getDeviceName(),
-        lastSeen: now,
-        zoteroVersion: Zotero.version || "unknown",
-        pluginVersion: PLUGIN_VERSION,
-        protocol: PROTOCOL,
-      };
-      // Only this device's number: a number for a device whose files are not
-      // in this folder makes 0.1.11 look for them and fail.
-      manifest.vectorClock[this.me] = Math.max(manifest.vectorClock[this.me] || 0, published || 0);
-      if (options.itemCount !== undefined) manifest.totalItems = options.itemCount;
-      manifest.lastModified = now;
+      if (!manifest && !options.create) throw new Error(`${path} is missing`);
+      const next = this.withOwnEntry(manifest, published || 0, options.itemCount);
       try {
-        await remote.provider.writeVersioned(path, JSON.stringify(manifest, null, 2), version);
+        await remote.provider.writeVersioned(path, JSON.stringify(next, null, 2), version);
         return;
       } catch (err) {
         if (!(err instanceof ConflictError) || attempt >= 4) throw err; // else: another device was faster
       }
     }
+  }
+
+  /** The manifest with this device's present state in it; other entries stay as they are. */
+  withOwnEntry(previous: CloudManifest | null, published: number, itemCount?: number): CloudManifest {
+    const now = new Date().toISOString();
+    const manifest: CloudManifest = previous || {
+      version: "1.0",
+      schemaVersion: 1,
+      libraryName: "My Zotero Library",
+      libraryID: Zotero.Libraries.userLibraryID || 1,
+      createdAt: now,
+      lastModified: "",
+      devices: {},
+      vectorClock: {},
+      totalItems: 0,
+      totalAttachments: 0,
+      snapshotInterval: this.snapshotInterval(),
+    };
+    manifest.devices = {
+      ...manifest.devices,
+      [this.me]: {
+        name: this.stateManager.getDeviceName(),
+        lastSeen: now,
+        zoteroVersion: Zotero.version || "unknown",
+        pluginVersion: PLUGIN_VERSION,
+        protocol: PROTOCOL,
+      },
+    };
+    // Only this device's number: a number for a device whose files are not
+    // in this folder makes 0.1.11 look for them and fail.
+    manifest.vectorClock = { ...manifest.vectorClock };
+    manifest.vectorClock[this.me] = Math.max(manifest.vectorClock[this.me] || 0, published);
+    if (itemCount !== undefined) manifest.totalItems = itemCount;
+    manifest.lastModified = now;
+    return manifest;
+  }
+
+  /**
+   * Another device has replaced the whole folder with its own library ("Push").
+   * What it did not know about is no longer there and has to be sent again.
+   */
+  async wasReplaced(remote: Remote, manifest: CloudManifest): Promise<boolean> {
+    const known = await this.store.getMeta<string | null>(`push:${remote.key}`) ?? null;
+    if ((manifest.pushId ?? null) !== known) return true;
+    // 0.1.11 deletes the folder first and leaves no mark.
+    if (manifest.devices[this.me] || !await this.store.getMeta(`published:${remote.key}`)) return false;
+    if ((await this.list(remote, `${remote.folder}/changelog/${this.me}`)).length) return false;
+    for (const file of await this.list(remote, `${remote.folder}/snapshots`)) {
+      if (/^\d+\.json$/.test(file.name) && await this.isOwnSnapshot(remote, file.name)) return false;
+    }
+    return true;
+  }
+
+  async notePush(remote: Remote, manifest: CloudManifest | null): Promise<void> {
+    await this.store.setMeta(`push:${remote.key}`, manifest?.pushId ?? null);
   }
 
   /** Another device may have overwritten the manifest without our entry. */
@@ -357,7 +397,7 @@ export class CloudLog {
 
   /** Sync identity of an event, or null when it is not for this device. */
   private idOf(event: ChangeEvent): string | null {
-    if (!event || !TYPES.has(event.entityType) || !/^[A-Z0-9]{8}$/.test(event.entityKey)) return null;
+    if (!event || !TYPES.has(event.entityType) || !OBJECT_KEY.pattern.test(event.entityKey)) return null;
     let lib = "u";
     if (event.groupID !== undefined) {
       if (!Number.isInteger(event.groupID)) return null;
@@ -514,11 +554,8 @@ export class CloudLog {
     }
   }
 
-  /**
-   * Upload the whole library with its versions, then remove this device's own
-   * older files, which it replaces. Never touches files of other devices.
-   */
-  async createSnapshot(remote: Remote): Promise<number> {
+  /** The whole library with its versions. Uploads nothing. */
+  async prepareSnapshot(remote: Remote): Promise<PreparedSnapshot & { ownLogs: FileMetadata[]; older: FileMetadata[] }> {
     const pending = await this.store.pending(remote.key);
     const counter = this.stateManager.nextSeq();
     const clock = { ...this.stateManager.getClock(), [this.me]: counter };
@@ -539,7 +576,7 @@ export class CloudLog {
       if (parseRef(id).type !== "item") return !!state.f.name;
       return !!state.f.itemType && (!state.f.parentKey || isLive(`u/item/${state.f.parentKey}`, depth + 1));
     };
-    const live: string[] = [], rest: string[] = [];
+    const live: string[] = [], rest: string[] = [], events: ChangeEvent[] = [];
     let itemCount = 0, collectionCount = 0, done = 0;
     for (const [id, state] of states) {
       const { lib, type } = parseRef(id);
@@ -547,30 +584,50 @@ export class CloudLog {
       const visible = isLive(id);
       if (visible && type === "item") itemCount++;
       if (visible && type === "collection") collectionCount++;
-      (visible ? live : rest).push(JSON.stringify(this.toEvent(id, state, clock, visible ? "add" : undefined)));
+      const event = this.toEvent(id, state, clock, visible ? "add" : undefined);
+      events.push(event);
+      (visible ? live : rest).push(JSON.stringify(event));
       if (++done % 200 === 0) await new Promise(resolve => setTimeout(resolve, 0));
     }
 
     const time = await this.nextFileTime(remote);
-    const base = `${remote.folder}/snapshots/${time}`;
     const meta: SnapshotMeta = {
       timestamp: time, deviceId: this.me, itemCount, collectionCount, schemaVersion: 1,
       protocol: PROTOCOL, vectorClock: clock, batches: ownLogs.map(file => file.name),
       previous: older[0]?.name || null, hasDeleted: rest.length > 0,
     };
+    return {
+      data: `[${live.join(",")}]`, deleted: rest.length ? `[${rest.join(",")}]` : null, meta, events, ownLogs, older,
+      itemCount: itemCount + collectionCount,
+      published: async () => {
+        await this.store.markApplied(remote.key, [snapshotMark(`${time}.json`)]);
+        await this.store.setMeta(`published:${remote.key}`, counter);
+        await this.store.setMeta(`snapshot:${remote.key}`, time);
+        await this.store.setMeta(`files:${remote.key}`, 0);
+        const current = await this.readManifest(remote);
+        // 0.1.11 does not read snapshots while syncing: for it, changes stay queued.
+        if (current && await this.oldPeersPresent(remote, current)) return;
+        await this.store.published(remote.key, pending.filter(({ id }) => id.startsWith("u/")));
+      },
+    };
+  }
+
+  /**
+   * Upload a snapshot, then remove this device's own older files, which it
+   * replaces. Never touches files of other devices.
+   */
+  async createSnapshot(remote: Remote): Promise<number> {
+    const { data, deleted, meta, ownLogs, older, itemCount, published } = await this.prepareSnapshot(remote);
+    const base = `${remote.folder}/snapshots/${meta.timestamp}`;
     // The file others look for comes last, so they never see half a snapshot.
-    if (rest.length) await remote.provider.upload(`${base}.deleted`, `[${rest.join(",")}]`);
+    if (deleted !== null) await remote.provider.upload(`${base}.deleted`, deleted);
     await remote.provider.upload(`${base}.meta.json`, JSON.stringify(meta));
-    await remote.provider.upload(`${base}.json`, `[${live.join(",")}]`);
-    await this.store.markApplied(remote.key, [snapshotMark(`${time}.json`)]);
-    await this.store.setMeta(`published:${remote.key}`, counter);
-    await this.store.setMeta(`snapshot:${remote.key}`, time);
-    await this.store.setMeta(`files:${remote.key}`, 0);
-    log(`Snapshot ${time}: ${itemCount} items, ${collectionCount} collections`);
+    await remote.provider.upload(`${base}.json`, data);
+    await published();
+    log(`Snapshot ${meta.timestamp}: ${meta.itemCount} items, ${meta.collectionCount} collections`);
 
     const current = await this.readManifest(remote);
     const keepLog = !!current && await this.oldPeersPresent(remote, current);
-    if (!keepLog) await this.store.published(remote.key, pending.filter(({ id }) => id.startsWith("u/")));
     const remove = async (path: string) => {
       try {
         await remote.provider.delete(path);
@@ -583,11 +640,11 @@ export class CloudLog {
       await remove(file.path);
       for (const extension of ["meta.json", "deleted"]) await remove(file.path.replace(/json$/, extension));
     }
-    return itemCount + collectionCount;
+    return itemCount;
   }
 
   /** Also finds devices whose manifest entry another old device has erased. */
-  private async oldPeersPresent(remote: Remote, manifest: CloudManifest): Promise<boolean> {
+  async oldPeersPresent(remote: Remote, manifest: CloudManifest): Promise<boolean> {
     if (this.hasOldPeers(manifest)) return true;
     return (await this.list(remote, `${remote.folder}/changelog`))
       .some(dir => dir.isDirectory && dir.name !== this.me && isOldPeer(manifest.devices[dir.name]));

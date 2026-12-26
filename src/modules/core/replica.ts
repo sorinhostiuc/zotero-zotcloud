@@ -1,7 +1,7 @@
 import { ChangeEvent, ConflictChoice, ConflictField, ConflictRecord, ConflictSide } from "./types";
 import {
   createObject, EntityRef, EntityType, Fields, findObject, fromData, isEmpty, isInternal, isSyncable, libOf,
-  libraryIDOf, objectByID, parseRef, readObject, refId, sameValue, writeObject,
+  libraryIDOf, OBJECT_KEY, objectByID, parseRef, readObject, refId, sameValue, writeObject,
 } from "./entity";
 import {
   BASELINE, baselineState, conflictsOf, decide, edit, EntityState, localChanges, merge, mergeLegacy, newState,
@@ -10,7 +10,6 @@ import {
 import { ChangeLog } from "./change-log";
 import { PendingDownloads } from "./pending-downloads";
 import { StateManager } from "./state-manager";
-import { closeStore } from "./store";
 import { SyncStore } from "./sync-store";
 import { transferMonitor } from "./transfer-monitor";
 import { log, logError } from "../utils/logger";
@@ -110,10 +109,11 @@ export class Replica {
     return this.opening;
   }
 
+  /** Save everything; the database itself is closed by the engine. */
   async close(): Promise<void> {
-    if (!this.opening) return closeStore();
+    if (!this.opening) return;
     await this.opening.catch(() => {});
-    await this.exclusive(async () => { await this.store?.close(); });
+    await this.exclusive(async () => { await this.store?.flush(); });
   }
 
   /** Wait until edits already reported by Zotero have been recorded. */
@@ -187,7 +187,7 @@ export class Replica {
     const byEntity = new Map<string, ChangeEvent[]>();
     for (const row of rows) {
       const lib = libOf(row.libraryID);
-      if (!lib || !["item", "collection"].includes(row.entityType) || !/^[A-Z0-9]{8}$/.test(row.entityKey)) continue;
+      if (!lib || !["item", "collection"].includes(row.entityType) || !OBJECT_KEY.pattern.test(row.entityKey)) continue;
       const id = refId({ lib, type: row.entityType as EntityType, key: row.entityKey });
       if (!byEntity.has(id)) byEntity.set(id, []);
       byEntity.get(id)!.push(row);
@@ -569,10 +569,8 @@ export class Replica {
         const written = writeObject(ref.type, obj, target, create);
         waiting = written.waiting;
         next = withLibrary(next, readObject(ref.type, obj));
-        if (written.changed) {
-          await this.queueFile(conn, ref, libraryID, obj, next, before);
-          await obj.saveTx(SAVE);
-        }
+        await this.queueFile(conn, ref, libraryID, obj, next, before);
+        if (written.changed) await obj.saveTx(SAVE);
       }
     } catch (err) {
       error = errorMessage(err);
@@ -692,7 +690,12 @@ export class Replica {
     conn: string | null, ref: EntityRef, libraryID: number, obj: any, state: EntityState, before?: EntityState,
   ): Promise<void> {
     if (ref.type !== "item" || !state.f.hash || !obj.isAttachment() || state.f.linkMode === "linked_file") return;
-    if (before && before.f.hash === state.f.hash && obj.id) return;
+    if (before && obj.id) {
+      if (before.f.hash === state.f.hash) return;
+      // Only the name of a file this item had all along. If it is not on this
+      // computer, that may be on purpose: it is listed as missing instead.
+      if (!before.f.hash && stampFor(before, "linkMode") === BASELINE) return;
+    }
     if (!getPref("syncAttachments")) return;
     const source = conn || [...this.targets][0];
     if (source) await PendingDownloads.add(source, libraryID, ref.key, state.f.hash);
@@ -962,10 +965,8 @@ export class Replica {
       const written = writeObject(ref.type, obj, next.f, create);
       waiting = written.waiting;
       saved = withLibrary(next, readObject(ref.type, obj));
-      if (written.changed) {
-        await this.queueFile(null, ref, libraryID, obj, saved, create ? undefined : state);
-        await obj.saveTx(SAVE);
-      }
+      await this.queueFile(null, ref, libraryID, obj, saved, create ? undefined : state);
+      if (written.changed) await obj.saveTx(SAVE);
     }
     this.store.put(id, saved, waiting);
     this.store.enqueue(id, this.targets);

@@ -57,7 +57,7 @@ class H(BaseHTTPRequestHandler):
         if self.command!="HEAD": self.wfile.write(body)
     def body(self):
         n=int(self.headers.get("Content-Length") or 0)
-        if not (st.put_rate and self.command=="PUT"): return self.rfile.read(n)
+        if not (st.put_rate and self.command in("PUT","POST") and n>65536): return self.rfile.read(n)
         out=bytearray()
         while len(out)<n:
             d=self.rfile.read(min(65536,n-len(out)))

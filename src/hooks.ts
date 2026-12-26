@@ -233,7 +233,6 @@ function onShutdown() {
   transferMonitor.dispose();
   closeProgressWindow();
   changeTracker?.unregister();
-  replica?.close().catch(err => logError("Could not close the sync state", err));
   for (const win of Array.from(windows.keys())) removeUI(win);
   closeAddonWindows();
   if (prefPaneID) {

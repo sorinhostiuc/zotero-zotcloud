@@ -129,6 +129,8 @@ export interface SyncState {
 
 /** Cloud manifest stored at /ZotCloud/manifest.json */
 export interface CloudManifest {
+  /** The push that made the folder what it is; every push has another one. */
+  pushId?: string;
   version: string;
   schemaVersion: number;
   libraryName: string;
@@ -160,6 +162,9 @@ export interface FileMetadata {
   lastModified: string;
   isDirectory: boolean;
   etag?: string;
+  /** Checksums of the content, where the service reports them. */
+  sha256?: string;
+  dropboxHash?: string;
 }
 
 /** Auth token returned by providers */
