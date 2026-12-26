@@ -22,6 +22,8 @@ zotcloud-enc-header-hidden = Acest dosar pare să conțină date criptate, dar s
 zotcloud-enc-being-created = Alt dispozitiv criptează acum acest dosar sau a fost întrerupt în timp ce îl cripta: a lăsat acolo fișierul marcaj { $file }. Încercați din nou peste un minut. Dacă fișierul este tot acolo și niciunul dintre dispozitivele dvs. nu conectează acum acest dosar, puteți șterge fără risc acest fișier din dosarul din cloud (nu conține date) și vă puteți conecta din nou.
 zotcloud-enc-plain-arrived = În acest dosar s-a scris ceva necriptat în timp ce era criptat. Nu s-a șters nimic. Alegeți alt dosar pentru criptare. Pentru a-l folosi în continuare pe acesta fără criptare, ștergeți întâi encryption.json din el.
 zotcloud-enc-damaged-stored = { $path } din dosarul criptat este deteriorat, modificat sau nu a fost scris de un dispozitiv care cunoaște fraza de acces. Nu a fost folosit și nu a fost șters. Numele lui pe server: { $stored }
+zotcloud-enc-damaged-list = { $path } din dosarul criptat este deteriorat, modificat sau nu a fost scris de un dispozitiv care cunoaște fraza de acces. Nu a fost folosit și nu s-a schimbat nimic. Până când este refăcut, sincronizarea cu acest dosar este oprită sau incompletă: deschideți setările ZotCloud și alegeți „Refă lista”. Numele lui pe server: { $stored }
+zotcloud-enc-damaged-file-help = Restul a fost citit. Pe calculatorul care a scris fișierul deteriorat alegeți „Forțează sincronizarea completă”: își trimite datele din nou. Dacă acel calculator nu mai există, alegeți „Continuă fără el” în setările ZotCloud.
 zotcloud-enc-name-too-long = Acest nume este prea lung pentru un dosar criptat.
 zotcloud-enc-file-too-large = Acest fișier este prea mare pentru a fi criptat.
 zotcloud-enc-outside = { $path } este în afara dosarului criptat din cloud.
@@ -49,3 +51,13 @@ zotcloud-enc-choice-new-folder = Conectează un dosar nou, criptat...
 zotcloud-enc-save = Salvează fraza de acces
 zotcloud-enc-accept = Acceptă această versiune mai veche
 zotcloud-enc-disconnect-note = Și fraza de acces pentru criptare este ștearsă de pe acest calculator. Veți avea nevoie de ea pentru a conecta din nou acest dosar.
+zotcloud-enc-rebuild = Refă lista
+zotcloud-enc-rebuild-what = Deteriorat în cloud: { $path }. Se poate face o listă nouă din fișierele aflate în dosar și din ce știe acest calculator. Cea deteriorată se păstrează ca o copie și nu se șterge niciun fișier. Celelalte calculatoare adaugă ce știu numai ele la următoarea lor sincronizare.
+zotcloud-enc-rebuilt = { $connection }: lista deteriorată a fost refăcută. O copie a ceea ce era acolo se păstrează în dosarul criptat: { $files }.
+zotcloud-enc-rebuilt-unlisted = { $count ->
+    [one] Un fișier din cloud nu este în lista nouă, fiindcă acest calculator nu știe cărei înregistrări îi aparține. Nu a fost șters; calculatorul care l-a încărcat îl adaugă la următoarea sincronizare.
+    [few] { $count } fișiere din cloud nu sunt în lista nouă, fiindcă acest calculator nu știe căror înregistrări le aparțin. Nu au fost șterse; calculatoarele care le-au încărcat le adaugă la următoarea sincronizare.
+   *[other] { $count } de fișiere din cloud nu sunt în lista nouă, fiindcă acest calculator nu știe căror înregistrări le aparțin. Nu au fost șterse; calculatoarele care le-au încărcat le adaugă la următoarea sincronizare.
+  }
+zotcloud-enc-damaged-files = Fișiere de modificări deteriorate în cloud: { $files }. Pe calculatorul care le-a scris alegeți „Forțează sincronizarea completă”: își trimite datele din nou. Dacă mergeți mai departe fără ele, modificările aflate numai în ele vor lipsi aici. Fișierele rămân în cloud.
+zotcloud-enc-go-on = Continuă fără el

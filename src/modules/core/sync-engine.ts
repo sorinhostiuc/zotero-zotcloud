@@ -1,7 +1,8 @@
 import { connectionNotice, upgradeSecrets } from "./credentials";
 import { CloudManifest, ConflictChoice, ConflictRecord } from "./types";
 import { StateManager } from "./state-manager";
-import { CloudChanges, CloudLog, PreparedSnapshot, Remote } from "./cloud-log";
+import { MANIFEST_PATH } from "./attachment-manifest";
+import { CloudChanges, CloudLog, DamagedFile, manifestRepair, PreparedSnapshot, Remote } from "./cloud-log";
 import { libOf, libraryIDOf, parseRef, refId } from "./entity";
 import { ApplyOptions, Replica } from "./replica";
 import { loadLibraries, loadLibrary } from "./library-data";
@@ -27,7 +28,7 @@ import { CloudProvider } from "../providers/provider";
 import { CloudGate, gated } from "../providers/cloud-gate";
 import { debounce } from "../utils/debounce";
 import { log, logError } from "../utils/logger";
-import { errorMessage } from "../utils/transfer";
+import { errorMessage, isNotFoundError } from "../utils/transfer";
 import { getPref } from "../utils/prefs";
 import { sealProvider } from "../utils/lifecycle";
 import { tr } from "../utils/l10n";
@@ -294,6 +295,70 @@ export class SyncEngine {
 
   get isSyncing(): boolean {
     return this._isSyncing;
+  }
+
+  // --- Damaged files in the cloud ---
+
+  /** By connection, as found by the last run. */
+  private damaged = new Map<string, DamagedFile[]>();
+
+  damagedFiles(connKey: string): DamagedFile[] {
+    return this.damaged.get(connKey) || [];
+  }
+
+  private async readChanges(remote: Remote, manifest: CloudManifest, all: boolean, repeat = false): Promise<CloudChanges> {
+    const changes = await this.cloudLog.read(remote, manifest, all, repeat);
+    this.damaged.set(remote.key, changes.damaged);
+    return changes;
+  }
+
+  /** The user decided: what is only in these files will be missing here. They stay in the cloud. */
+  async goOnWithout(connKey: string, files: DamagedFile[]): Promise<void> {
+    await this.runExclusive(async () => {
+      await this.replica.init();
+      await this.replica.store.markApplied(connKey, files.map(file => file.mark));
+      this.damaged.delete(connKey);
+      transferMonitor.record("info", `${connKey}: going on without ${files.map(file => file.name).join(", ")}`);
+    });
+  }
+
+  /**
+   * On an explicit click: replace the lists of an encrypted folder that cannot
+   * be opened by new ones, made from the files in the folder and what this
+   * computer knows. The damaged ones are kept as copies; nothing is deleted.
+   */
+  async rebuildLists(connKey: string): Promise<{ copies: string[]; unlisted: number }> {
+    const conn = this.connections.find(c => c.key === connKey);
+    if (!conn) throw new Error(`Connection ${connKey} not found`);
+    return this.runExclusive(async () => {
+      await this.prepare();
+      const remote = this.remoteOf(conn);
+      const copies: string[] = [];
+      let unlisted = 0;
+      const rebuild = async (path: string, make: (version: string | null) => Promise<void>) => {
+        let aside: { version: string | null; copy: string } | null;
+        try {
+          aside = await conn.provider.setAside(`${remote.folder}/${path}`, manifestRepair.wait);
+        } catch (err) {
+          if (isNotFoundError(err)) return; // missing is not damaged
+          throw err;
+        }
+        if (!aside) return;
+        await make(aside.version);
+        copies.push(aside.copy);
+        transferMonitor.record("info", `${connKey}: ${path} was made again; the damaged one is in ${aside.copy}`);
+      };
+      await rebuild("manifest.json", version => this.cloudLog.rebuildManifest(remote, version));
+      await rebuild(MANIFEST_PATH, async (version) => {
+        const { store } = this.replica;
+        const owners = new Map<string, { itemKey: string; name: string }>();
+        for (const [id, { f }] of await store.getMany(await store.allIds())) {
+          if (f.hash) owners.set(f.hash, { itemKey: parseRef(id).key, name: f.filename || "" });
+        }
+        unlisted = await conn.attachmentSync.manifests.rebuild(version, owners);
+      });
+      return { copies, unlisted };
+    });
   }
 
   /** Run something that writes to the cloud while no sync runs beside it. */
@@ -753,7 +818,7 @@ export class SyncEngine {
       }
     }
     const manifest = await this.requireManifest(remote);
-    const changes = await this.cloudLog.read(remote, manifest, true);
+    const changes = await this.readChanges(remote, manifest, true);
     await this.applyChanges(remote, changes, { ...await this.cloudLog.peers(remote, manifest), restore: true });
 
     const problems = [...changes.problems];
@@ -1200,7 +1265,7 @@ export class SyncEngine {
   /** The cloud's version of everything replaces the local one, see pullFromCloud(). */
   private async pullEverything(remote: Remote): Promise<string> {
     const manifest = await this.requireManifest(remote);
-    const changes = await this.cloudLog.read(remote, manifest, true, true);
+    const changes = await this.readChanges(remote, manifest, true, true);
     if (!changes.incoming.size) throw new Error(changes.problems.join(" | ") || "cloud has no recoverable data");
     const { applied, failed } = await this.applyChanges(remote, changes, {
       ...await this.cloudLog.peers(remote, manifest), cloudWins: true,
@@ -1305,7 +1370,7 @@ export class SyncEngine {
     log(`Joining existing sync (${Object.keys(manifest.devices).length} devices)`);
     await this.replica.store.forgetConnection(remote.key);
     await this.replica.scanLibrary();
-    const changes = await this.cloudLog.read(remote, manifest, true);
+    const changes = await this.readChanges(remote, manifest, true);
     const { failed } = await this.applyChanges(remote, changes, {
       ...await this.cloudLog.peers(remote, manifest), joining: true,
       rebuild: await this.replica.store.getMeta(`rebuild:${remote.key}`),
@@ -1354,7 +1419,7 @@ export class SyncEngine {
     }
     const manifest = await this.requireManifest(remote);
     const replaced = await this.cloudLog.wasReplaced(remote, manifest);
-    const changes = await this.cloudLog.read(remote, manifest, replaced);
+    const changes = await this.readChanges(remote, manifest, replaced);
     await this.applyChanges(remote, changes, { ...await this.cloudLog.peers(remote, manifest) });
     if (replaced && !changes.incomplete) {
       const missing = await this.replica.queueMissing(remote.key, changes.incoming);

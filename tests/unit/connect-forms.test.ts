@@ -14,6 +14,7 @@ beforeEach(() => {
   engine = {
     connections: [] as any[],
     getConnections() { return this.connections; },
+    damagedFiles: () => [],
     getProvider: () => null,
     addProvider: vi.fn(),
     removeProvider: vi.fn(),
@@ -111,7 +112,7 @@ it("tells the user when Disconnect has to wait for the unlock", async () => {
   await oauth.storeTokens("Dropbox", { accessToken: "a", expiresAt: 0, tokenType: "b" });
   engine.connections = [{
     key: "dropbox", enabled: true, lastSyncedTimestamp: 0, cloudFolder: "/ZotCloud",
-    provider: { getName: () => "Dropbox", disconnect: () => oauth.removeTokens("Dropbox") },
+    provider: { getName: () => "Dropbox", damagedLists: [], disconnect: () => oauth.removeTokens("Dropbox") },
   }];
   engine.removeProvider = () => { engine.connections = []; };
   document.body.innerHTML = '<div id="zotcloud-settings-root"></div>';
@@ -305,7 +306,7 @@ describe("encryption in the connection form", () => {
 
   it("Disconnect says that the passphrase goes too", async () => {
     engine.connections = [{ key: "dropbox", enabled: true, cloudFolder: "/ZotCloud", lastSyncedTimestamp: 0,
-      provider: { getName: () => "Dropbox", encrypted: true, disconnect: async () => {} } }];
+      provider: { getName: () => "Dropbox", damagedLists: [], encrypted: true, disconnect: async () => {} } }];
     document.body.innerHTML = '<div id="zotcloud-settings-root"></div>';
     const { initPreferences } = await import("../../src/modules/ui/preferences");
     initPreferences(document);

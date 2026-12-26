@@ -48,6 +48,8 @@ export interface OlderVersion { path: string; sequence: number }
 /** Lists that every device rewrites in place: an old copy of these must be noticed. */
 const isRewritten = (path: string) => /(^|\/)_?manifest\.json$/.test(path);
 
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((byte, i) => byte === b[i]);
+
 export class CloudGate implements CloudProvider {
   readonly #inner: WireProvider;
   /** Only an encrypted folder: this object never changes between encrypting and not. */
@@ -64,6 +66,8 @@ export class CloudGate implements CloudProvider {
   #sealed = false;
   /** Lists that are older in the cloud than they were, by path. */
   #older = new Map<string, number>();
+  /** Lists that could not be opened when last read, by path. */
+  #damaged = new Set<string>();
 
   /** Streaming from and to the disk, when that is possible. */
   uploadFile?: FileTransfer;
@@ -134,6 +138,11 @@ export class CloudGate implements CloudProvider {
   /** What is older in the cloud now than this computer has seen it, for the settings. */
   get olderVersions(): OlderVersion[] {
     return Array.from(this.#older, ([path, sequence]) => ({ path, sequence }));
+  }
+
+  /** Lists that are damaged in the cloud, as far as this computer has seen, for the settings. */
+  get damagedLists(): string[] {
+    return [...this.#damaged];
   }
 
   get rollbackSeen(): string {
@@ -247,7 +256,7 @@ export class CloudGate implements CloudProvider {
     try {
       return await opening;
     } catch (err) {
-      if (err instanceof EncryptedDataError) throw new EncryptedDataError(err.path, stored);
+      if (err instanceof EncryptedDataError) throw new EncryptedDataError(err.path, stored, isRewritten(err.path));
       throw err;
     }
   }
@@ -293,7 +302,12 @@ export class CloudGate implements CloudProvider {
     for (let attempt = 1; ; attempt++) {
       const expected = seen.get(relative); // before asking: this computer may write meanwhile
       const { data, version } = await this.#as(path, get(stored));
-      const { content, sequence } = await this.#named(stored, openBytes(keys, relative, new Uint8Array(data), options?.token));
+      const { content, sequence } = await this.#named(stored, openBytes(keys, relative, new Uint8Array(data), options?.token))
+        .catch((err) => {
+          if (err instanceof EncryptedDataError && isRewritten(relative)) this.#damaged.add(relative);
+          throw err;
+        });
+      this.#damaged.delete(relative);
       if (sequence >= expected) {
         this.#older.delete(relative);
         if (sequence > 0) seen.raise(relative, sequence);
@@ -447,6 +461,7 @@ export class CloudGate implements CloudProvider {
     const version = await this.#as(path, this.#inner.writeVersioned(stored, sealed.buffer as ArrayBuffer, expected));
     if (numbered) seen.raise(relative, sequence);
     this.#older.delete(relative);
+    this.#damaged.delete(relative);
     return version;
   }
 
@@ -467,6 +482,37 @@ export class CloudGate implements CloudProvider {
     const { keys } = await this.#open();
     // The folder itself holds the header, without which nothing in it can be read.
     return this.#inner.delete(await this.#stored(keys, this.#file(remotePath)));
+  }
+
+  /**
+   * Before a damaged list is replaced, because the user asked for it: keep what
+   * is there under another name, and check the copy. Returns the version to
+   * replace and the name of the copy; null if the list can be read after all.
+   * `wait`: a file that is still being written looks like a damaged one.
+   */
+  async setAside(path: string, wait: number): Promise<{ version: string | null; copy: string } | null> {
+    if (!this.encrypted) throw new EncryptionError(say("zotcloud-enc-closed"));
+    const { keys } = await this.#open();
+    const relative = this.#file(path);
+    const stored = await this.#stored(keys, relative);
+    const first = new Uint8Array((await this.#as(path, this.#inner.readVersioned(stored))).data);
+    await new Promise(resolve => setTimeout(resolve, wait));
+    const { data, version } = await this.#as(path, this.#inner.readVersioned(stored));
+    const found = new Uint8Array(data);
+    try {
+      await openBytes(keys, relative, found);
+      return null;
+    } catch (err) {
+      if (!(err instanceof EncryptedDataError)) throw err;
+    }
+    if (!sameBytes(first, found)) throw new ConflictError(path);
+    // Encrypted once more, so whatever it is, it does not arrive there as it is.
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", found as BufferSource));
+    const name = Array.from(digest.subarray(0, 4), b => b.toString(16).padStart(2, "0")).join("");
+    const copy = path.replace(/\.json$/, `.damaged-${name}.json`);
+    await this.upload(copy, found.slice().buffer as ArrayBuffer);
+    if (!sameBytes(new Uint8Array(await this.download(copy)), found)) throw new EncryptedDataError(this.#file(copy));
+    return { version, copy: this.#file(copy) };
   }
 
   /** Does not replace a file that is there. */
