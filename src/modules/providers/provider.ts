@@ -1,7 +1,24 @@
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
-import { TransferOptions } from "../utils/transfer";
+import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
 import { ConflictError, NotFoundError } from "../utils/errors";
 import { computeHash } from "../crypto/hashing";
+
+/**
+ * fetch() reports no upload progress and uploads had no limit at all: give up
+ * only when the speed would be below 16 KB/s.
+ */
+export function uploadDeadline<T>(request: Promise<T>, bytes: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error("Upload timed out: no answer from the server")),
+      STALL_TIMEOUT_MS + bytes / 16,
+    );
+    request.then(
+      value => { clearTimeout(timer); resolve(value); },
+      err => { clearTimeout(timer); reject(err); },
+    );
+  });
+}
 
 export interface VersionedData {
   data: ArrayBuffer;

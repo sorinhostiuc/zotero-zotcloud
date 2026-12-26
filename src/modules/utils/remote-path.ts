@@ -15,6 +15,13 @@ export function cleanRemotePath(path: string): string {
   return "/" + segments(path).join("/");
 }
 
+/** For delete(): never the root, which would remove everything. */
+export function deletablePath(path: string): string {
+  const clean = cleanRemotePath(path);
+  if (clean === "/") throw new Error("Refusing to delete the root of the cloud storage");
+  return clean;
+}
+
 /** The cloud folder chosen by the user. It must never be the root of the storage. */
 export function normalizeCloudFolder(folder: string): string {
   const trimmed = (folder || "").trim();

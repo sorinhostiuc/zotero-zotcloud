@@ -1,5 +1,6 @@
 import {
-  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, VersionedData,
+  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadDeadline,
+  VersionedData,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
@@ -12,23 +13,59 @@ import {
 } from "./oauth-helper";
 import { log } from "../utils/logger";
 import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
-import { ConflictError, NotFoundError } from "../utils/errors";
-import { cleanRemotePath } from "../utils/remote-path";
+import {
+  ConflictError, httpError, NotFoundError, parseRetryAfter, PermanentError, QuotaError, RateLimitError,
+} from "../utils/errors";
+import { cleanRemotePath, deletablePath } from "../utils/remote-path";
 
 /**
  * Dropbox provider.
  * Uses Dropbox API v2 with OAuth 2.0 (PKCE — no client secret needed).
  *
- * Upload: Simple <150MB, session upload for larger.
+ * Upload: one request up to 8 MB, an upload session above that.
  * Special: Supports content hashing natively (dropbox_content_hash).
  */
 
 const API_BASE = "https://api.dropboxapi.com/2";
 const CONTENT_BASE = "https://content.dropboxapi.com/2";
 
+/** Header values must be ASCII: Dropbox asks for \uXXXX escapes from 0x7F up. */
+function apiArg(value: unknown): string {
+  return JSON.stringify(value).replace(
+    /[\u007f-\uffff]/g,
+    c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+}
+
+/** Dropbox answers 409 for every domain error: the tag says which one. */
+async function dropboxError(what: string, response: Response, path: string): Promise<Error> {
+  const text = await response.text();
+  let summary = "";
+  let retryAfter = response.headers.get("Retry-After");
+  try {
+    const body = JSON.parse(text);
+    summary = body.error_summary || "";
+    retryAfter = retryAfter || body.error?.retry_after;
+  } catch { /* not JSON */ }
+
+  if (response.status === 409) {
+    // Not "lookup_failed/not_found": that is a lost upload session, not a file.
+    if (/^(path|path_lookup|from_lookup)\/not_found\b/.test(summary)) return new NotFoundError(path);
+    if (/^(path|to)\/conflict\b/.test(summary)) return new ConflictError(path);
+    if (/insufficient_(space|quota)/.test(summary)) return new QuotaError(`Dropbox is full: ${path}`);
+    if (/too_many_(write_operations|requests)/.test(summary)) {
+      return new RateLimitError(`Dropbox ${what}: ${summary}`, parseRetryAfter(retryAfter));
+    }
+    return new PermanentError(`Dropbox ${what} failed: ${summary || text} (${path})`);
+  }
+  return httpError("Dropbox", what, response.status, text, retryAfter);
+}
+
 export class DropboxProvider implements CloudProvider {
   private token: AuthToken | null = null;
   readonly atomicVersions = true; // by rev
+  /** Also the largest single-request upload. Sessions want multiples of 4 MB. */
+  private chunkSize = 8 * 1024 * 1024;
 
   private readonly oauthConfig: OAuthConfig = {
     providerName: "Dropbox",
@@ -88,7 +125,7 @@ export class DropboxProvider implements CloudProvider {
   async disconnect(): Promise<void> {
     if (this.token) {
       try {
-        await this.api(`${API_BASE}/auth/token/revoke`, "POST");
+        await this.rpc("auth/token/revoke", null, "");
       } catch { /* best effort */ }
     }
     removeTokens("Dropbox");
@@ -100,16 +137,16 @@ export class DropboxProvider implements CloudProvider {
   }
 
   async upload(remotePath: string, data: ArrayBuffer | string): Promise<FileMetadata> {
-    const result = await this.put(remotePath, toBytes(data), { ".tag": "overwrite" });
+    const result = await this.put(cleanRemotePath(remotePath), toBytes(data), { ".tag": "overwrite" });
     return this.toFileMetadata(result);
   }
 
   async download(remotePath: string, options: TransferOptions = {}): Promise<ArrayBuffer> {
-    return readBody(await this.get(remotePath, options), options);
+    return readBody(await this.get(cleanRemotePath(remotePath), options), options);
   }
 
   async readVersioned(remotePath: string): Promise<VersionedData> {
-    const response = await this.get(remotePath);
+    const response = await this.get(cleanRemotePath(remotePath));
     let rev: string | null = null;
     try { rev = JSON.parse(response.headers.get("Dropbox-API-Result") || "{}").rev || null; } catch { /* by content */ }
     const data = await readBody(response);
@@ -128,152 +165,82 @@ export class DropboxProvider implements CloudProvider {
       // No rev was reported when reading: compare, then update the rev seen now.
       const current = await readIfPresent(() => this.readVersioned(remotePath));
       await checkUnchanged(remotePath, expected, current);
-      if (current!.version !== expected) mode = { ".tag": "update", update: current!.version! };
-      else mode = { ".tag": "overwrite" };
+      mode = current!.version === expected
+        ? { ".tag": "overwrite" }
+        : { ".tag": "update", update: current!.version! };
     }
-    const result = await this.put(remotePath, toBytes(data), mode, true);
+    const result = await this.put(cleanRemotePath(remotePath), toBytes(data), mode, true);
     return result.rev || null;
   }
 
-  private async get(remotePath: string, options: TransferOptions = {}): Promise<Response> {
-    await this.ensureAuth();
-
-    const dropboxArg = JSON.stringify({ path: remotePath });
-
-    const response = await guard(fetch(`${CONTENT_BASE}/files/download`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.token!.accessToken}`,
-        "Dropbox-API-Arg": dropboxArg,
-      },
-    }), options.token);
-
-    if (response.status === 409) {
-      throw new NotFoundError(remotePath);
-    }
-    if (!response.ok) {
-      throw new Error(`Dropbox download failed: ${response.status}`);
-    }
-
-    return response;
-  }
-
-  private async put(
-    remotePath: string,
-    body: Uint8Array,
-    mode: Record<string, string>,
-    strict = false,
-  ): Promise<any> {
-    await this.ensureAuth();
-
-    const dropboxArg = JSON.stringify({
-      path: remotePath,
-      mode,
-      autorename: false,
-      mute: true,
-      strict_conflict: strict,
-    });
-
-    const response = await fetch(`${CONTENT_BASE}/files/upload`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${this.token!.accessToken}`,
-        "Content-Type": "application/octet-stream",
-        "Dropbox-API-Arg": dropboxArg,
-      },
-      body: body as BodyInit,
-    });
-
-    if (!response.ok) {
-      const err = await response.text();
-      if (response.status === 409 && err.includes("conflict")) throw new ConflictError(remotePath);
-      throw new Error(`Dropbox upload failed: ${response.status} ${err}`);
-    }
-
-    return response.json();
-  }
-
   async delete(remotePath: string): Promise<void> {
-    await this.ensureAuth();
+    const path = deletablePath(remotePath);
     try {
-      await this.api(`${API_BASE}/files/delete_v2`, "POST", { path: remotePath });
-    } catch {
-      // May already be deleted
+      await this.rpc("files/delete_v2", { path }, path);
+    } catch (err) {
+      if (!(err instanceof NotFoundError)) throw err;
     }
   }
 
   async list(remotePath: string): Promise<FileMetadata[]> {
-    await this.ensureAuth();
     const path = cleanRemotePath(remotePath);
-
-    let response = await this.api(`${API_BASE}/files/list_folder`, "POST", {
-      path: path === "/" ? "" : path,
-      limit: 2000,
-    });
-    let data = await response.json();
+    let data = await this.rpc("files/list_folder", { path: path === "/" ? "" : path, limit: 2000 }, path);
     const entries: any[] = [...data.entries];
     // The limit is approximate: only has_more says whether this was everything.
     while (data.has_more) {
-      response = await this.api(`${API_BASE}/files/list_folder/continue`, "POST", {
-        cursor: data.cursor,
-      });
-      data = await response.json();
+      data = await this.rpc("files/list_folder/continue", { cursor: data.cursor }, path);
       entries.push(...data.entries);
     }
     return entries.map((entry: any) => this.toFileMetadata(entry));
   }
 
   async move(fromPath: string, toPath: string): Promise<boolean> {
-    await this.ensureAuth();
+    const from = cleanRemotePath(fromPath);
+    const to = cleanRemotePath(toPath);
 
     // Ensure destination folder exists
-    const parentPath = toPath.substring(0, toPath.lastIndexOf("/"));
-    await this.mkdir(parentPath);
+    await this.mkdir(to.substring(0, to.lastIndexOf("/")) || "/");
 
-    await this.api(`${API_BASE}/files/move_v2`, "POST", {
-      from_path: fromPath,
-      to_path: toPath,
+    await this.rpc("files/move_v2", {
+      from_path: from,
+      to_path: to,
       autorename: false,
       allow_ownership_transfer: false,
-    });
+    }, from);
 
     return true;
   }
 
   async mkdir(remotePath: string): Promise<void> {
-    await this.ensureAuth();
-    try {
-      await this.api(`${API_BASE}/files/create_folder_v2`, "POST", {
-        path: remotePath,
-        autorename: false,
-      });
-    } catch {
-      // Folder may already exist (conflict error)
-    }
+    const path = cleanRemotePath(remotePath);
+    if (path === "/") return;
+    const response = await this.request(`${API_BASE}/files/create_folder_v2`, {
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, autorename: false }),
+    });
+    if (response.ok) return;
+    const text = await response.clone().text();
+    if (text.includes("path/conflict/folder")) return; // already there
+    throw await dropboxError("create folder", response, path);
   }
 
   async getFileInfo(remotePath: string): Promise<FileMetadata> {
-    await this.ensureAuth();
-    const response = await this.api(`${API_BASE}/files/get_metadata`, "POST", {
-      path: remotePath,
-    });
-    const data = await response.json();
-    return this.toFileMetadata(data);
+    const path = cleanRemotePath(remotePath);
+    return this.toFileMetadata(await this.rpc("files/get_metadata", { path }, path));
   }
 
   async exists(remotePath: string): Promise<boolean> {
     try {
       await this.getFileInfo(remotePath);
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if (err instanceof NotFoundError) return false;
+      throw err;
     }
   }
 
   async getQuota(): Promise<QuotaInfo> {
-    await this.ensureAuth();
-    const response = await this.api(`${API_BASE}/users/get_space_usage`, "POST");
-    const data = await response.json();
+    const data = await this.rpc("users/get_space_usage", null, "");
     return {
       used: data.used || 0,
       total: data.allocation?.allocated || 0,
@@ -289,35 +256,85 @@ export class DropboxProvider implements CloudProvider {
     }
   }
 
-  private async api(
-    url: string, method: string, body?: any,
+  /** POST with the token; one retry after refreshing an expired one. */
+  private async request(
+    url: string,
+    init: { headers?: Record<string, string>; body?: BodyInit },
+    limit: (request: Promise<Response>) => Promise<Response> = r => guard(r),
   ): Promise<Response> {
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${this.token!.accessToken}`,
-      "Content-Type": "application/json",
-    };
-
-    let response = await fetch(url, {
-      method,
-      headers,
-      body: body ? JSON.stringify(body) : undefined,
-    });
-
+    await this.ensureAuth();
+    const send = () => limit(fetch(url, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${this.token!.accessToken}`, ...init.headers },
+      body: init.body,
+    }));
+    let response = await send();
     if (response.status === 401) {
       await this.refreshToken();
-      headers.Authorization = `Bearer ${this.token!.accessToken}`;
-      response = await fetch(url, {
-        method,
-        headers,
-        body: body ? JSON.stringify(body) : undefined,
-      });
+      response = await send();
     }
-
-    if (!response.ok) {
-      throw new Error(`Dropbox API ${response.status}: ${await response.text()}`);
-    }
-
     return response;
+  }
+
+  /** An RPC endpoint. Calls without arguments send the JSON value null. */
+  private async rpc(endpoint: string, args: unknown, path: string): Promise<any> {
+    const response = await this.request(`${API_BASE}/${endpoint}`, {
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(args ?? null),
+    });
+    if (!response.ok) throw await dropboxError(endpoint, response, path);
+    return response.json();
+  }
+
+  private async get(path: string, options: TransferOptions = {}): Promise<Response> {
+    const response = await this.request(
+      `${CONTENT_BASE}/files/download`,
+      { headers: { "Dropbox-API-Arg": apiArg({ path }) } },
+      r => guard(r, options.token),
+    );
+    if (!response.ok) throw await dropboxError("download", response, path);
+    return response;
+  }
+
+  /** A content-upload endpoint: arguments in a header, bytes in the body. */
+  private async send(endpoint: string, args: unknown, chunk: Uint8Array, path: string): Promise<any> {
+    const response = await this.request(
+      `${CONTENT_BASE}/${endpoint}`,
+      {
+        headers: { "Content-Type": "application/octet-stream", "Dropbox-API-Arg": apiArg(args) },
+        body: chunk as BodyInit,
+      },
+      r => uploadDeadline(r, chunk.byteLength),
+    );
+    if (!response.ok) throw await dropboxError(endpoint, response, path);
+    const text = await response.text(); // append_v2 has no result
+    return text ? JSON.parse(text) : null;
+  }
+
+  private async put(
+    path: string,
+    body: Uint8Array,
+    mode: Record<string, string>,
+    strict = false,
+  ): Promise<any> {
+    const commit = { path, mode, autorename: false, mute: true, strict_conflict: strict };
+    const size = this.chunkSize;
+    if (body.byteLength <= size) return this.send("files/upload", commit, body, path);
+
+    // files/upload refuses more than 150 MB. Nothing appears before "finish".
+    const start = await this.send("files/upload_session/start", { close: false }, body.subarray(0, size), path);
+    let offset = size;
+    const cursor = () => ({ session_id: start.session_id, offset });
+    while (body.byteLength - offset > size) {
+      await this.send(
+        "files/upload_session/append_v2",
+        { cursor: cursor(), close: false },
+        body.subarray(offset, offset + size),
+        path,
+      );
+      offset += size;
+    }
+    return this.send("files/upload_session/finish", { cursor: cursor(), commit }, body.subarray(offset), path);
   }
 
   private toFileMetadata(entry: any): FileMetadata {
