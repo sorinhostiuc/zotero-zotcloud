@@ -1,16 +1,17 @@
 import {
-  checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, VersionedData,
+  checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, VersionedData, ServerClock,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { log, logError } from "../utils/logger";
-import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
+import { STALL_TIMEOUT_MS, TransferOptions, writeBlob } from "../utils/transfer";
 import { ConflictError, httpError, NotFoundError, PermanentError } from "../utils/errors";
 import { cleanRemotePath, deletablePath } from "../utils/remote-path";
 
 /** After the last byte is sent the server may still be writing a large file. */
 const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
 import {
-  getSecret, migrateSecrets, readSecret, removeSecret, SECRETS, setSecret, settleSecrets, unsavedOrigin,
+  flushPrefs, getSecret, isUnsaved, readSecret, removeSecret, SECRETS, setProviderUpgrade, setSecret,
+  settleSecrets, unsavedOrigin, upgradeSecrets,
 } from "../core/credentials";
 import { transferMonitor } from "../core/transfer-monitor";
 
@@ -130,15 +131,36 @@ async function separatePCloud(): Promise<boolean> {
   return true;
 }
 
+const urlCredentials = () => splitUserInfo(cleanUrl(pref(`${SHARED.prefs}.url`)));
+
+/** A password inside the saved URL goes to the password manager like the others. */
+async function moveUrlPassword(): Promise<void> {
+  const typed = urlCredentials();
+  if (!typed.username && !typed.password) return;
+  if (typed.password) {
+    // A password already saved is newer than the one in the URL.
+    const saved = (await readSecret(SHARED.secret)).value
+      ? !isUnsaved(SHARED.secret)
+      : await setSecret(SHARED.secret, typed.password, typed.username);
+    if (!saved) return;
+  }
+  if (!pref(`${SHARED.prefs}.username`)) Zotero.Prefs.set(`${SHARED.prefs}.username`, typed.username);
+  Zotero.Prefs.set(`${SHARED.prefs}.url`, typed.url);
+  flushPrefs();
+}
+
+setProviderUpgrade({
+  clearText: () => !!urlCredentials().password,
+  run: async () => {
+    await moveUrlPassword();
+    await separatePCloud();
+  },
+});
+
 /** Run once at startup, before connections are restored. */
 export async function prepareCredentials(): Promise<void> {
-  const typed = splitUserInfo(cleanUrl(pref(`${SHARED.prefs}.url`)));
-  if (typed.username || typed.password) {
-    if (!typed.password || (await readSecret(SHARED.secret)).value || (await setSecret(SHARED.secret, typed.password, typed.username))) {
-      if (!pref(`${SHARED.prefs}.username`)) Zotero.Prefs.set(`${SHARED.prefs}.username`, typed.username);
-      Zotero.Prefs.set(`${SHARED.prefs}.url`, typed.url);
-    }
-  }
+  // While the store is locked this keeps the URL's password in memory, to sync with.
+  await moveUrlPassword();
   // Record which server each saved password is for, before anything can change
   // the URL. Earlier versions write the preference together with the URL.
   for (const own of [SHARED, PCLOUD]) {
@@ -147,8 +169,6 @@ export async function prepareCredentials(): Promise<void> {
     if (url && (fresh || !pref(bindingPref(own)))) Zotero.Prefs.set(bindingPref(own), originOf(url));
   }
   await settleSecrets();
-  await separatePCloud();
-  await migrateSecrets();
 }
 
 /**
@@ -163,6 +183,7 @@ export async function prepareCredentials(): Promise<void> {
  * Falls back to XMLHttpRequest for methods Zotero.HTTP doesn't support (PROPFIND, MKCOL).
  */
 export class WebDAVProvider implements CloudProvider {
+  private clock = new ServerClock();
   private baseUrl: string = "";
   private username: string = "";
   private password: string = "";
@@ -213,13 +234,17 @@ export class WebDAVProvider implements CloudProvider {
     const changed = previous !== this.baseUrl || pref(`${own.prefs}.username`) !== this.username;
     const stored = await setSecret(own.secret, this.password, this.username, binding(own, this.baseUrl));
     // An old clear-text password must not be sent to a different server later.
-    if (!stored && changed && own === SHARED) Zotero.Prefs.clear(`${SHARED.prefs}._password`);
+    if (!stored && changed && own === SHARED) {
+      Zotero.Prefs.clear(`${SHARED.prefs}._password`);
+      flushPrefs();
+    }
     Zotero.Prefs.set(`${own.prefs}.url`, this.baseUrl);
     Zotero.Prefs.set(`${own.prefs}.username`, this.username);
   }
 
   /** Load the password if it is still missing; nothing is sent without one. */
   private async ensurePassword(): Promise<void> {
+    if (!this.typedIn) await upgradeSecrets();
     if (!this.typedIn && !this.password) {
       this.password = await webdavPassword(this.key, true, this.baseUrl);
     }
@@ -229,7 +254,10 @@ export class WebDAVProvider implements CloudProvider {
   }
 
   async authenticate(): Promise<AuthToken> {
-    if (!this.typedIn) this.password = await webdavPassword(this.key, true, this.baseUrl);
+    if (!this.typedIn) {
+      await upgradeSecrets();
+      this.password = await webdavPassword(this.key, true, this.baseUrl);
+    }
     if (!this.baseUrl) {
       throw new Error("WebDAV URL not configured");
     }
@@ -289,9 +317,10 @@ export class WebDAVProvider implements CloudProvider {
   async upload(
     remotePath: string,
     data: ArrayBuffer | string,
+    options?: TransferOptions,
   ): Promise<FileMetadata> {
     const body = toBytes(data);
-    const xhr = await this.put(remotePath, body);
+    const xhr = await this.put(remotePath, body, {}, options);
 
     return {
       name: remotePath.split("/").pop() || "",
@@ -301,6 +330,16 @@ export class WebDAVProvider implements CloudProvider {
       isDirectory: false,
       etag: xhr.getResponseHeader("ETag") || undefined,
     };
+  }
+
+  /** The browser reads the file from the disk while it sends it. */
+  async uploadFile(remotePath: string, localPath: string, options?: TransferOptions): Promise<void> {
+    await this.put(remotePath, await (File as any).createFromFileName(localPath), {}, options);
+  }
+
+  /** A large answer is kept in a temporary file, not in memory, and copied in pieces. */
+  async downloadFile(remotePath: string, localPath: string, options?: TransferOptions): Promise<void> {
+    await writeBlob((await this.get(remotePath, options, "blob")).response as Blob, localPath);
   }
 
   async download(remotePath: string, options?: TransferOptions): Promise<ArrayBuffer> {
@@ -343,10 +382,12 @@ export class WebDAVProvider implements CloudProvider {
     return etag;
   }
 
-  private async get(remotePath: string, options?: TransferOptions): Promise<XMLHttpRequest> {
+  private async get(
+    remotePath: string, options?: TransferOptions, type: XMLHttpRequestResponseType = "arraybuffer",
+  ): Promise<XMLHttpRequest> {
     const url = this.resolvePath(remotePath);
     const xhr = await this.rawRequest(
-      "GET", url, undefined, { "Cache-Control": "no-cache" }, "arraybuffer", options,
+      "GET", url, undefined, { "Cache-Control": "no-cache" }, type, options,
     );
     if (xhr.status === 404) throw new NotFoundError(remotePath);
     if (xhr.status !== 200) throw this.failure(`GET ${remotePath}`, xhr);
@@ -355,8 +396,9 @@ export class WebDAVProvider implements CloudProvider {
 
   private async put(
     remotePath: string,
-    body: Uint8Array,
+    body: Uint8Array | Blob,
     headers: Record<string, string> = {},
+    options: TransferOptions = {},
   ): Promise<XMLHttpRequest> {
     const url = this.resolvePath(remotePath);
 
@@ -370,7 +412,7 @@ export class WebDAVProvider implements CloudProvider {
     const xhr = await this.rawRequest("PUT", url, body, {
       "Content-Type": "application/octet-stream",
       ...headers,
-    }, undefined, {});
+    }, undefined, options);
 
     if (xhr.status === 412) throw new ConflictError(remotePath);
     if (![200, 201, 202, 204].includes(xhr.status)) throw this.failure(`PUT ${remotePath}`, xhr);
@@ -406,7 +448,7 @@ export class WebDAVProvider implements CloudProvider {
     await this.ensureDirectory(remotePath);
   }
 
-  async move(fromPath: string, toPath: string): Promise<boolean> {
+  async copy(fromPath: string, toPath: string): Promise<boolean> {
     const fromUrl = this.resolvePath(fromPath);
     const toUrl = this.resolvePath(toPath);
 
@@ -416,18 +458,22 @@ export class WebDAVProvider implements CloudProvider {
       await this.ensureDirectory(parentPath);
     }
 
-    const xhr = await this.rawRequest("MOVE", fromUrl, undefined, {
+    const xhr = await this.rawRequest("COPY", fromUrl, undefined, {
       Destination: toUrl,
-      Overwrite: "T",
+      Overwrite: "F",
     });
 
     if (xhr.status >= 200 && xhr.status < 300) {
-      log(`WebDAV MOVE ${fromPath} → ${toPath}`);
+      log(`WebDAV COPY ${fromPath} → ${toPath}`);
       return true;
     }
 
-    logError(`WebDAV MOVE failed: ${xhr.status} ${xhr.statusText}`, new Error(`MOVE ${fromPath}`));
+    logError(`WebDAV COPY failed: ${xhr.status} ${xhr.statusText}`, new Error(`COPY ${fromPath}`));
     return false;
+  }
+
+  async serverTime(path: string): Promise<number | null> {
+    return this.clock.ask(() => this.getFileInfo(path));
   }
 
   async getFileInfo(remotePath: string): Promise<FileMetadata> {
@@ -575,7 +621,7 @@ export class WebDAVProvider implements CloudProvider {
   private async rawRequest(
     method: string,
     url: string,
-    body?: Uint8Array | string,
+    body?: Uint8Array | Blob | string,
     extraHeaders?: Record<string, string>,
     responseType?: XMLHttpRequestResponseType,
     transfer?: TransferOptions,
@@ -603,6 +649,7 @@ export class WebDAVProvider implements CloudProvider {
         successCodes: false, // Accept ANY status code — we handle errors ourselves
       });
       log(`${method} ${url} → ${response.status}`);
+      this.clock.note(response.getResponseHeader?.("Date"));
       // Status 0 = network-level failure (connection refused, DNS, timeout)
       if (response.status === 0) {
         throw new Error(
@@ -671,7 +718,10 @@ export class WebDAVProvider implements CloudProvider {
           armTimer();
           transfer.onProgress?.(event.loaded, event.lengthComputable ? event.total : 0);
         });
-        xhr.upload?.addEventListener("progress", () => armTimer());
+        xhr.upload?.addEventListener("progress", (event: ProgressEvent) => {
+          armTimer();
+          transfer.onProgress?.(event.loaded, event.lengthComputable ? event.total : 0);
+        });
         xhr.upload?.addEventListener("load", () => armTimer(SERVER_STORE_TIMEOUT_MS));
         xhr.addEventListener("loadend", () => {
           stopTimer();

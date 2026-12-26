@@ -1,5 +1,6 @@
 import { SyncEngine } from "../core/sync-engine";
 import { transferMonitor } from "../core/transfer-monitor";
+import { tr } from "../utils/l10n";
 
 /**
  * Transfer progress window. It exists only while the user wants to see it:
@@ -40,6 +41,14 @@ export function initProgressWindow(win: Window): void {
   sync.addEventListener("click", () => { engine().syncNow({ manual: true }); });
   retry.addEventListener("click", () => { engine().syncNow({ manual: true, retryFailed: true }); });
 
+  doc.title = tr("zotcloud-progress-title");
+  cancel.textContent = tr("zotcloud-progress-cancel");
+  retry.textContent = tr("zotcloud-progress-retry");
+  byId("bar").setAttribute("aria-labelledby", "summary");
+  for (const id of ["active", "notices", "problems", "journal"]) {
+    byId(`${id}-section`).querySelector("h2")!.textContent = tr(`zotcloud-progress-${id}`);
+  }
+
   const fill = (id: string, lines: string[]) => {
     const list = byId(id);
     list.replaceChildren(...lines.map((line) => {
@@ -49,24 +58,36 @@ export function initProgressWindow(win: Window): void {
     }));
     byId(`${id}-section`).hidden = lines.length === 0;
   };
+  const counted = (notice: { text: string; count: number }) =>
+    notice.count > 1 ? `${notice.text} (${notice.count}x)` : notice.text;
+  const RUNS: Record<string, string> = {
+    "Uploading attachments": "zotcloud-run-upload",
+    "Downloading attachments": "zotcloud-run-download",
+    "Reorganizing attachments": "zotcloud-run-reorganize",
+  };
 
   const render = () => {
     const state = transferMonitor.getState();
     const running = state.label !== "";
+    // Between two phases there is no run, but the sync is not over.
+    const busy = running || !!engine()?.isSyncing;
+    const label = RUNS[state.label] ? tr(RUNS[state.label]) : state.label;
     byId("summary").textContent = running
-      ? `${state.label}: ${state.done}/${state.total}`
-      : state.paused ? "Paused: automatic sync is off until you resume" : "No transfer in progress";
+      ? `${label}: ${state.done}/${state.total}`
+      : state.paused ? tr("zotcloud-progress-paused")
+      : busy ? tr("zotcloud-status-syncing") : tr("zotcloud-progress-idle");
     const bar = byId("bar") as HTMLProgressElement;
     bar.max = Math.max(1, state.total);
     bar.value = running ? state.done : 0;
     cancel.disabled = !running || !state.cancellable || state.paused;
-    cancel.title = running && !state.cancellable ? "This step has to finish to keep the cloud copy complete" : "";
-    sync.textContent = state.paused ? "Resume" : "Sync now";
-    sync.disabled = running;
-    retry.disabled = running || state.failures.length === 0;
+    cancel.title = running && !state.cancellable ? tr("zotcloud-progress-cannot-cancel") : "";
+    sync.textContent = state.paused ? tr("zotcloud-progress-resume") : tr("zotcloud-progress-sync");
+    sync.disabled = busy;
+    retry.disabled = busy || state.failures.length === 0;
     fill("active", state.active.map(file => `${file.name} (${file.percent}%)`));
+    fill("notices", state.notices.filter(n => n.info).map(counted));
     fill("problems", [
-      ...state.notices.map(notice => notice.count > 1 ? `${notice.text} (${notice.count}x)` : notice.text),
+      ...state.notices.filter(n => !n.info).map(counted),
       ...state.failures.map(failure => failure.text),
     ]);
     fill("journal", state.journal.slice(-200).reverse().map(entry =>
@@ -74,6 +95,8 @@ export function initProgressWindow(win: Window): void {
   };
 
   const unsubscribe = transferMonitor.subscribe(render);
-  win.addEventListener("unload", unsubscribe);
+  // The end of a phase without files sends no event.
+  const timer = setInterval(render, 1000);
+  win.addEventListener("unload", () => { unsubscribe(); clearInterval(timer); });
   render();
 }

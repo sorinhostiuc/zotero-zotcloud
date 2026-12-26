@@ -1,6 +1,6 @@
 import {
   AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadRequest,
-  VersionedData,
+  VersionedData, ServerClock,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
@@ -51,6 +51,7 @@ function pcloudError(method: string, path: string, data: any): Error {
 }
 
 export class PCloudProvider implements CloudProvider {
+  private clock = new ServerClock();
   private token: PCloudToken | null = null;
   private apiBase: string | null = null;
   readonly atomicVersions = false; // no conditional uploads
@@ -119,7 +120,7 @@ export class PCloudProvider implements CloudProvider {
     return this.token !== null;
   }
 
-  async upload(remotePath: string, data: ArrayBuffer | string): Promise<FileMetadata> {
+  async upload(remotePath: string, data: ArrayBuffer | string, options?: TransferOptions): Promise<FileMetadata> {
     const path = cleanRemotePath(remotePath);
     const parentPath = path.substring(0, path.lastIndexOf("/")) || "/";
     const fileName = path.split("/").pop() || "";
@@ -150,6 +151,7 @@ export class PCloudProvider implements CloudProvider {
         method: "POST",
         headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
         body: multipart,
+        options,
       },
     );
 
@@ -227,14 +229,14 @@ export class PCloudProvider implements CloudProvider {
     }));
   }
 
-  async move(fromPath: string, toPath: string): Promise<boolean> {
+  async copy(fromPath: string, toPath: string): Promise<boolean> {
     const from = cleanRemotePath(fromPath);
     const to = cleanRemotePath(toPath);
 
     // Ensure destination folder exists
     await this.mkdir(to.substring(0, to.lastIndexOf("/")) || "/");
 
-    await this.call("renamefile", { path: from, topath: to }, from);
+    await this.call("copyfile", { path: from, topath: to, noover: "1" }, from);
     return true;
   }
 
@@ -249,6 +251,10 @@ export class PCloudProvider implements CloudProvider {
       await this.mkdir(path.substring(0, path.lastIndexOf("/")) || "/");
       await this.call("createfolderifnotexists", { path }, path);
     }
+  }
+
+  async serverTime(path: string): Promise<number | null> {
+    return this.clock.ask(() => this.getFileInfo(path));
   }
 
   async getFileInfo(remotePath: string): Promise<FileMetadata> {
@@ -316,15 +322,16 @@ export class PCloudProvider implements CloudProvider {
     base: string,
     method: string,
     params: Record<string, string>,
-    init: { method?: string; headers?: Record<string, string>; body?: Uint8Array } = {},
+    init: { method?: string; headers?: Record<string, string>; body?: Uint8Array; options?: TransferOptions } = {},
   ): Promise<any> {
     const query = new URLSearchParams(params).toString();
     const url = `${base}/${method}?${query}`;
     const headers = { Authorization: `Bearer ${this.token!.accessToken}`, ...init.headers };
     const verb = init.method || "GET";
     const response = await (init.body
-      ? uploadRequest(url, { method: verb, headers, body: init.body })
+      ? uploadRequest(url, { method: verb, headers, body: init.body }, init.options)
       : guard(fetch(url, { method: verb, headers })));
+    this.clock.note(response.headers.get("Date"));
     if (!response.ok) {
       throw httpError("pCloud", method, response.status, "", response.headers.get("Retry-After"));
     }
@@ -335,7 +342,7 @@ export class PCloudProvider implements CloudProvider {
     method: string,
     params: Record<string, string>,
     path: string,
-    init?: { method?: string; headers?: Record<string, string>; body?: Uint8Array },
+    init?: { method?: string; headers?: Record<string, string>; body?: Uint8Array; options?: TransferOptions },
   ): Promise<any> {
     const base = await this.host();
     let used = base;

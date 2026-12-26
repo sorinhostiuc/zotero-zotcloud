@@ -1,227 +1,157 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { SyncEngine } from "../../src/modules/core/sync-engine";
-import { StateManager } from "../../src/modules/core/state-manager";
-import { Snapshot } from "../../src/modules/core/snapshot";
-import { ChangeLog } from "../../src/modules/core/change-log";
-import { NotFoundError } from "../../src/modules/utils/errors";
-import { orderDependencies } from "../../src/modules/core/event-order";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { change, Client, Cloud, connect, newItem, restoreClock, sync } from "../world/world";
 
-const event = (key: string, entityType = "item", data: any = {}) => ({
-  id: key, deviceId: "peer", timestamp: 10, vectorClock: { peer: 10 },
-  type: "add", entityType, entityKey: key, libraryID: 1, data,
-} as any);
+afterEach(restoreClock);
 
-function provider(files: Record<string, any>) {
-  const store = new Map(Object.entries(files));
-  return {
-    store,
-    getName: () => "test",
-    download: vi.fn(async (path: string) => {
-      if (path.endsWith("/encryption.json")) throw new NotFoundError(path);
-      if (!store.has(path)) throw new Error(`Read failed: ${path}`);
-      return new TextEncoder().encode(JSON.stringify(store.get(path))).buffer;
-    }),
-    upload: vi.fn(async (path: string, data: any) => {
-      store.set(path, JSON.parse(typeof data === "string" ? data : new TextDecoder().decode(data)));
-    }),
-    list: vi.fn(async (path: string) => Array.from(store.keys())
-      .filter(p => p.startsWith(path + "/") && !p.slice(path.length + 1).includes("/"))
-      .map(p => ({ name: p.split("/").pop(), path: p, isDirectory: false }))),
-    delete: vi.fn(async (path: string) => { store.delete(path); }),
-    mkdir: vi.fn(),
-  } as any;
+const F = "/ZotCloud";
+let counter = 0;
+const event = (key: string, entityType = "item", data: any = {}, more: any = {}) => ({
+  id: `e${++counter}`, deviceId: "peer", timestamp: 10 + counter, vectorClock: { peer: 10 },
+  type: "add", entityType, entityKey: key, libraryID: 1,
+  data: entityType === "collection" ? { fields: { name: key, ...data } } : { fields: { itemType: "book", title: key }, ...data }, ...more,
+});
+const keys = (client: Client) => Object.keys(client.view().items).sort();
+
+let cloud: Cloud;
+let client: Client;
+
+/** A folder written by 0.1.11, whose device is "peer". */
+function folder(files: Record<string, any>) {
+  cloud.put(`${F}/manifest.json`, JSON.stringify({ vectorClock: { peer: 10 }, devices: { peer: { name: "Old" } } }));
+  for (const [path, data] of Object.entries(files)) cloud.put(`${F}/${path}`, JSON.stringify(data));
 }
-
-async function engineFor(p: any) {
-  const state = new StateManager();
-  await state.init();
-  state.lastSuccessfulSync = 123;
-  const engine = new SyncEngine(state, { drainEvents: () => [] } as any) as any;
-  engine.addProvider("test", p, "/ZotCloud");
-  // Outgoing uploads are separate from these recovery/error tests.
-  vi.spyOn(engine, "pushSince").mockResolvedValue(50);
-  return { engine, state };
-}
-
-beforeEach(() => {
-  vi.restoreAllMocks();
-  const prefs = new Map<string, any>([["extensions.zotcloud.deviceId", "local"]]);
-  (Zotero.Prefs.get as any).mockImplementation((k: string) => prefs.get(k));
-  (Zotero.Prefs.set as any).mockImplementation((k: string, v: any) => prefs.set(k, v));
-  (Zotero as any).Libraries = { userLibraryID: 1 };
-  vi.spyOn(ChangeLog, "init").mockResolvedValue();
-  vi.spyOn(ChangeLog, "getUnsynced").mockResolvedValue([]);
-  vi.spyOn(ChangeLog, "unsyncedCount").mockResolvedValue(0);
-  vi.spyOn(ChangeLog, "deletedEntityKeys").mockResolvedValue(new Set());
-  vi.spyOn(ChangeLog, "deleteOlderThan").mockResolvedValue(0);
-  vi.spyOn(ChangeLog, "markSyncedBefore").mockResolvedValue();
-  (Zotero.Items.getByLibraryAndKey as any).mockReturnValue(false);
-  (Zotero.Collections.getByLibraryAndKey as any).mockReturnValue(false);
+const snapshot = (events: any[], owner = "peer", time = 100) => ({
+  [`snapshots/${time}.json`]: events, [`snapshots/${time}.meta.json`]: { deviceId: owner, timestamp: time },
 });
 
-const manifest = { vectorClock: { peer: 10 }, devices: { peer: {} } };
-const remote = (events: any[]) => provider({
-  "/ZotCloud/manifest.json": manifest,
-  "/ZotCloud/snapshots/100.json": events,
-  "/ZotCloud/snapshots/100.meta.json": { deviceId: "peer" },
+beforeEach(async () => {
+  cloud = new Cloud();
+  client = new Client("A", cloud);
+  await client.start();
 });
 
-describe("snapshot recovery", () => {
-  it("recovers snapshot-only data even with an already acknowledged clock", async () => {
-    const p = remote([event("child", "item", { parentKey: "parent" }),
-      event("parent", "item", { collections: ["nested"] }),
-      event("nested", "collection", { fields: { parentKey: "root" } }),
-      event("root", "collection")]);
-    const { engine, state } = await engineFor(p);
-    state.mergeClock({ peer: 10 });
-    const applied: string[] = [];
-    vi.spyOn(engine, "applyRemoteEvent").mockImplementation(async (e: any) => {
-      if (e.entityKey === "parent") expect(applied).toContain("nested");
-      if (e.entityKey === "child") expect(applied).toContain("parent");
-      applied.push(e.entityKey); return true;
-    });
-    await engine.syncNow();
-    expect(applied).toEqual(["root", "nested", "parent", "child"]);
-    expect(state.getAppliedSnapshot("peer")).toBe(100);
-    expect(state.status).toBe("idle");
-    await engine.syncNow();
-    expect(applied).toHaveLength(4);
+describe("recovery from a snapshot of an old version", () => {
+  it("creates parents and collections first, once", async () => {
+    folder(snapshot([
+      event("CHILD000", "item", { fields: { itemType: "note" }, parentKey: "PARENT00", noteContent: "n" }),
+      event("PARENT00", "item", { collections: ["NESTED00"] }),
+      event("NESTED00", "collection", { parentKey: "ROOT0000" }), event("ROOT0000", "collection")]));
+    await connect(client);
+    expect(client.view().items.CHILD000.parent).toBe("PARENT00");
+    expect(client.view().items.PARENT00.collections).toEqual(["NESTED00"]);
+    expect(client.view().collections.NESTED00.parent).toBe("ROOT0000");
+    const before = client.nextID;
+    cloud.log.length = 0;
+    expect(await sync(client)).toBe(true);
+    expect(client.nextID).toBe(before);
+    expect(cloud.log.filter(line => /snapshots\/100/.test(line))).toEqual([]);
   });
 
   it("keeps existing edits and local deletions when filling gaps", async () => {
-    const { engine } = await engineFor(remote([event("edited"), event("deleted"), event("new")]));
-    (Zotero.Items.getByLibraryAndKey as any).mockImplementation((_l: number, key: string) => key === "edited");
-    vi.mocked(ChangeLog.deletedEntityKeys).mockResolvedValue(new Set(["item:deleted"]));
-    const apply = vi.spyOn(engine, "applyRemoteEvent").mockResolvedValue(true);
-    await engine.syncNow();
-    expect(apply).toHaveBeenCalledTimes(1);
-    expect(apply.mock.calls[0][0]).toMatchObject({ entityKey: "new" });
+    folder({});
+    await connect(client);
+    const edited = await newItem(client, "book", i => { i.key = "EDITED00"; i._loaded = true; i.setField("title", "mine"); });
+    const deleted = await newItem(client, "book", i => { i.key = "DELETED0"; i._loaded = true; i.setField("title", "gone"); });
+    client.use();
+    await deleted.eraseTx();
+    folder(snapshot([event(edited.key), event(deleted.key), event("NEWITEM0")]));
+    expect(await sync(client)).toBe(true);
+    expect(keys(client)).toEqual(["EDITED00", "NEWITEM0"]);
+    expect(client.view().items.EDITED00.title).toBe("mine");
   });
 
-  it("does not acknowledge a failed snapshot and retries it next cycle", async () => {
-    const { engine, state } = await engineFor(remote([event("new")]));
-    const apply = vi.spyOn(engine, "applyRemoteEvent").mockResolvedValue(false);
-    await engine.syncNow();
-    expect(state.status).toBe("error");
-    expect(state.lastSuccessfulSync).toBe(123);
-    expect(state.getAppliedSnapshot("peer")).toBe(0);
-    expect(state.getClock().peer).toBeUndefined();
-    expect(engine.getConnection("test").lastSyncedTimestamp).toBe(0);
-    apply.mockResolvedValue(true);
-    await engine.syncNow();
-    expect(state.status).toBe("idle");
-    expect(state.getAppliedSnapshot("peer")).toBe(100);
+  it("cuts a cycle instead of refusing everything", async () => {
+    folder(snapshot([event("AAAAAAAA", "collection", { parentKey: "BBBBBBBB" }),
+      event("BBBBBBBB", "collection", { parentKey: "AAAAAAAA" }), event("ITEM0000")]));
+    await connect(client);
+    expect(keys(client)).toEqual(["ITEM0000"]);
+    expect(Object.keys(client.view().collections)).toHaveLength(2);
+  });
+});
+
+describe("what fails is tried again and never called a success", () => {
+  it("an item Zotero refuses does not hold up the others, and comes later (A-05)", async () => {
+    folder({ "changelog/peer/200-a.json": [event("REFUSED0"), event("FINE0000")] });
+    const save = client.zotero.Item.prototype.saveTx;
+    client.zotero.Item.prototype.saveTx = function (options: any) {
+      if (this.key === "REFUSED0") throw new Error("not now");
+      return save.call(this, options);
+    };
+    await connect(client);
+    expect(keys(client)).toEqual(["FINE0000"]);
+    expect(client.app.transferMonitor.getState().notices.some((n: any) => /could not be saved in Zotero/.test(n.text))).toBe(true);
+    client.zotero.Item.prototype.saveTx = save;
+    await sync(client);
+    expect(keys(client)).toEqual(["FINE0000", "REFUSED0"]);
+    expect(client.app.transferMonitor.getState().notices).toEqual([]);
   });
 
-  it("reports manifest/network failures instead of claiming success", async () => {
-    const { engine, state } = await engineFor(provider({}));
-    await engine.syncNow();
-    expect(state.status).toBe("error");
-    expect(state.lastSuccessfulSync).toBe(123);
-    expect(ChangeLog.markSyncedBefore).not.toHaveBeenCalled();
+  for (const [what, fails] of [
+    ["manifest.json", /GET .*\/manifest\.json/], ["the snapshot list", /LIST .*\/snapshots/],
+    ["a change file", /GET .*\/200-a/], ["the change log list", /LIST .*\/changelog\/peer/],
+  ] as const) {
+    it(`${what} cannot be read`, async () => {
+      folder({});
+      await connect(client);
+      const item = await newItem(client, "book", i => i.setField("title", "mine"));
+      folder({ "changelog/peer/200-a.json": [event("NEWITEM0")] });
+      const manifest = cloud.files.get(`${F}/manifest.json`);
+      const last = client.app.state.lastSuccessfulSync;
+      client.onRequest = (method, path) => { if (fails.test(`${method} ${path}`)) throw new Error("503"); };
+      expect(await sync(client)).toBe(false);
+      expect(client.app.state.lastSuccessfulSync).toBe(last);
+      if (what === "manifest.json") expect(cloud.files.get(`${F}/manifest.json`)).toBe(manifest);
+      client.onRequest = () => {};
+      expect(await sync(client)).toBe(true);
+      expect(keys(client)).toEqual([item.key, "NEWITEM0"].sort());
+    });
+  }
+
+  it("one of two connections fails: the other one is synced, the status says error", async () => {
+    folder({});
+    await connect(client);
+    const other = new Cloud();
+    await connect(client, "gdrive", other);
+    await newItem(client, "book", i => i.setField("title", "mine"));
+    const files = other.files.size;
+    client.onRequest = (_method, path) => {
+      if (client.app.engine.activeKey() === "webdav" && path.endsWith("/manifest.json")) throw new Error("503");
+    };
+    expect(await sync(client)).toBe(false);
+    expect(other.files.size).toBe(files + 1);
   });
 
-  it("does not advance the clock after a changelog apply failure", async () => {
-    const p = provider({ "/ZotCloud/manifest.json": manifest,
-      "/ZotCloud/changelog/peer/200.json": [event("new")] });
-    const { engine, state } = await engineFor(p);
-    vi.spyOn(engine, "applyRemoteEvent").mockResolvedValue(false);
-    await engine.syncNow();
-    expect(state.status).toBe("error");
-    expect(state.getClock().peer).toBeUndefined();
-    expect(state.lastSuccessfulSync).toBe(123);
-  });
-
-  it("keeps the overall status failed when one of two providers fails", async () => {
-    const { engine, state } = await engineFor(remote([]));
-    engine.addProvider("unreachable", provider({}), "/ZotCloud");
-    await engine.syncNow();
-    expect(state.status).toBe("error");
-    expect(state.lastSuccessfulSync).toBe(123);
-    expect(engine.getConnection("test").lastSyncedTimestamp).toBe(50);
-    expect(engine.getConnection("unreachable").lastSyncedTimestamp).toBe(0);
+  it("a damaged change file is reported, the rest arrives", async () => {
+    folder({ "changelog/peer/201-b.json": [event("NEWITEM0")] });
+    cloud.put(`${F}/changelog/peer/200-a.json`, "<html>");
+    await connect(client).catch(() => {});
+    expect(await sync(client)).toBe(false);
+    expect(keys(client)).toEqual(["NEWITEM0"]);
+    await newItem(client, "book", i => i.setField("title", "mine"));
+    await sync(client);
+    expect(cloud.names(`${F}/changelog/dev-A`)).toHaveLength(1);
   });
 });
 
 it("an empty device never deletes another device's baseline or changelog", async () => {
-  const p = provider({
-    "/ZotCloud/snapshots/100.json": [event("preserved")],
-    "/ZotCloud/snapshots/100.meta.json": { deviceId: "peer" },
-    "/ZotCloud/snapshots/101.json": [],
-    "/ZotCloud/snapshots/101.meta.json": { deviceId: "local" },
-    "/ZotCloud/snapshots/102.json": [event("unknown-owner")],
-    "/ZotCloud/changelog/peer/100.json": [event("preserved")],
-    "/ZotCloud/changelog/local/100.json": [],
+  folder({
+    ...snapshot([event("PRESERVE")]), ...snapshot([], "dev-A", 101),
+    "snapshots/102.json": [event("UNKNOWN0")],
+    "changelog/peer/100-a.json": [event("PRESERVE")],
   });
-  const { engine } = await engineFor(p);
-  vi.spyOn(Snapshot, "generate").mockResolvedValue({
-    data: new TextEncoder().encode("[]").buffer,
-    meta: { timestamp: 200, deviceId: "local", itemCount: 0, collectionCount: 0, schemaVersion: 1 },
-  });
-  await engine.createSnapshot();
-  expect(p.store.has("/ZotCloud/snapshots/100.json")).toBe(true);
-  expect(p.store.has("/ZotCloud/snapshots/100.meta.json")).toBe(true);
-  expect(p.store.has("/ZotCloud/snapshots/102.json")).toBe(true);
-  expect(p.store.has("/ZotCloud/changelog/peer/100.json")).toBe(true);
-  expect(p.store.has("/ZotCloud/snapshots/101.json")).toBe(false);
-  expect(p.store.has("/ZotCloud/changelog/local/100.json")).toBe(false);
-  expect(p.store.has("/ZotCloud/snapshots/200.json")).toBe(true);
+  const before = [...cloud.files.keys()].filter(path => !path.includes("/101."));
+  await connect(client);
+  await client.app.engine.forceFullSync();
+  for (const path of before) expect(cloud.files.has(path), path).toBe(true);
 });
 
-it("rejects dependency cycles before applying a snapshot", () => {
-  expect(() => orderDependencies([event("A", "collection", { fields: { parentKey: "B" } }),
-    event("B", "collection", { fields: { parentKey: "A" } })])).toThrow("Cyclic sync dependency");
-});
-
-it("does not report a partial forced recovery as successful", async () => {
-  const p = remote([event("ok"), event("bad")]);
-  p.store.set("/ZotCloud/attachments/_manifest.json", { files: {} });
-  const { engine, state } = await engineFor(p);
-  vi.spyOn(engine, "applyRemoteEventForced").mockImplementation(async (e: any) => e.entityKey === "ok");
-  await expect(engine.pullFromCloud()).rejects.toThrow("entities could not be applied");
-  expect(state.status).toBe("error");
-  expect(state.lastSuccessfulSync).toBe(123);
-  expect(state.getClock().peer).toBeUndefined();
-});
-
-it("does not mark snapshots applied when their directory cannot be read", async () => {
-  const p = remote([event("new")]);
-  p.list.mockRejectedValue(new Error("503"));
-  const { engine, state } = await engineFor(p);
-  await engine.syncNow();
-  expect(state.status).toBe("error");
-  expect(state.getAppliedSnapshot("peer")).toBe(0);
-  expect(state.lastSuccessfulSync).toBe(123);
-});
-
-it("retains the final state when a batch changes the same item twice", () => {
-  const first = event("A", "item", { fields: { title: "before" } });
-  const last = event("A", "item", { fields: { title: "after" } });
-  expect(orderDependencies([first, last])).toEqual([last]);
-});
-
-it("retries a failed changelog download without advancing the remote clock", async () => {
-  const path = "/ZotCloud/changelog/peer/200.json";
-  const p = provider({ "/ZotCloud/manifest.json": manifest, [path]: [event("new")] });
-  const download = p.download.getMockImplementation();
-  p.download.mockImplementation(async (name: string) => {
-    if (name === path) throw new Error("503");
-    return download(name);
-  });
-  const { engine, state } = await engineFor(p);
-  await engine.syncNow();
-  expect(state.status).toBe("error");
-  expect(state.getClock().peer).toBeUndefined();
-  expect(state.lastSuccessfulSync).toBe(123);
-});
-
-it("first-device join uses dependency-ordered snapshot recovery", async () => {
-  const p = remote([event("child", "item", { parentKey: "parent" }), event("parent")]);
-  const { engine } = await engineFor(p);
-  engine.attachmentSync = null;
-  const applied: string[] = [];
-  vi.spyOn(engine, "applyRemoteEvent").mockImplementation(async (e: any) => { applied.push(e.entityKey); return true; });
-  vi.spyOn(engine, "updateManifest").mockResolvedValue();
-  await engine.joinExistingSync(manifest);
-  expect(applied).toEqual(["parent", "child"]);
+it("the last of two changes in one file counts", async () => {
+  folder({ "changelog/peer/200-a.json": [
+    event("CHANGED0"), event("CHANGED0", "item", { fields: { itemType: "book", title: "after" } }, { type: "modify", vectorClock: { peer: 11 } }),
+  ] });
+  await connect(client);
+  expect(client.view().items.CHANGED0.title).toBe("after");
+  expect(await client.app.engine.listConflicts()).toEqual([]);
+  await change(client, client.item("CHANGED0"), i => i.setField("title", "mine"));
+  expect(await sync(client)).toBe(true);
 });

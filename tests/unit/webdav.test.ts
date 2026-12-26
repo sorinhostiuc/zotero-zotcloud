@@ -119,7 +119,7 @@ describe("WebDAV listings and deletes", () => {
     answer = () => reply(204);
     for (const action of [
       () => provider.delete("/Z/../../victim"), () => provider.upload("/Z/./a", "x"),
-      () => provider.download("/Z/.."), () => provider.list("/.."), () => provider.move("/Z/a", "/Z/../b"),
+      () => provider.download("/Z/.."), () => provider.list("/.."), () => provider.copy("/Z/a", "/Z/../b"),
       () => provider.delete("/"), () => provider.delete(""),
     ]) {
       await expect(action()).rejects.toThrow(/not allowed|root/);
@@ -149,4 +149,27 @@ describe("WebDAV guards (G-06)", () => {
     await expect(provider.writeVersioned("/Z/m.json", "x", null)).rejects.toBeInstanceOf(ConflictError);
     expect(sent[0]["If-None-Match"]).toBe("*");
   });
+});
+
+it("copy() keeps the source and never replaces a file", async () => {
+  const headers: any[] = [];
+  let status = 201;
+  answer = (method, _url, opts) => {
+    if (method === "COPY") { headers.push(opts.headers); return reply(status); }
+    return method === "PROPFIND" ? multistatus("/root/Z/") : reply(201);
+  };
+  expect(await provider.copy("/Z/a.pdf", "/Z/b.pdf")).toBe(true);
+  expect(headers[0]).toMatchObject({ Destination: "https://dav.test/root/Z/b.pdf", Overwrite: "F" });
+  status = 412;
+  expect(await provider.copy("/Z/a.pdf", "/Z/b.pdf").catch(() => false)).toBe(false);
+  expect(log.filter(l => /^(DELETE|MOVE)/.test(l))).toEqual([]);
+});
+
+it("serverTime() is the Date header of a fresh answer", async () => {
+  answer = () => ({ ...multistatus("/root/Z/a"), getResponseHeader: () => null });
+  expect(await provider.serverTime("/Z/a")).toBeNull();
+  for (const status of [207, 404]) {
+    answer = () => ({ ...multistatus("/root/Z/a"), status, getResponseHeader: (n: string) => n === "Date" ? "Tue, 01 Dec 2026 10:00:00 GMT" : null });
+    expect(await provider.serverTime("/Z/a")).toBe(Date.UTC(2026, 11, 1, 10));
+  }
 });

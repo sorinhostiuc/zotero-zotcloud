@@ -1,6 +1,7 @@
 import { VectorClock, SyncState } from "./types";
 import { generateUUID } from "../utils/uuid";
 import { log } from "../utils/logger";
+import { getPref } from "../utils/prefs";
 
 /**
  * StateManager handles device identity and vector clock state.
@@ -16,13 +17,15 @@ export class StateManager {
   private _lastSyncTimestamp: number = 0;
   private _lastSuccessfulSync: number = 0;
   private _pendingChanges: number = 0;
+  /** Conflicts waiting for the user. */
+  public conflictCount: number = 0;
 
   private static CLOCK_PREF = "extensions.zotcloud.vectorClock";
   private static APPLIED_SNAPSHOTS_PREF = "extensions.zotcloud.appliedSnapshots";
 
   async init() {
     // Load or generate device ID
-    let storedId = Zotero.Prefs.get("extensions.zotcloud.deviceId") as string;
+    let storedId = getPref("deviceId");
     if (!storedId) {
       storedId = generateUUID();
       Zotero.Prefs.set("extensions.zotcloud.deviceId", storedId);
@@ -31,7 +34,7 @@ export class StateManager {
     this.deviceId = storedId;
 
     // Set default device name if empty
-    let deviceName = Zotero.Prefs.get("extensions.zotcloud.deviceName") as string;
+    let deviceName = getPref("deviceName");
     if (!deviceName) {
       deviceName = this.getDefaultDeviceName();
       Zotero.Prefs.set("extensions.zotcloud.deviceName", deviceName);
@@ -84,6 +87,15 @@ export class StateManager {
     return 0;
   }
 
+  getAppliedSnapshots(): Record<string, number> {
+    try {
+      const map = JSON.parse((Zotero.Prefs.get(StateManager.APPLIED_SNAPSHOTS_PREF) as string) || "{}");
+      return map && typeof map === "object" ? map : {};
+    } catch {
+      return {};
+    }
+  }
+
   setAppliedSnapshot(deviceId: string, timestamp: number) {
     try {
       const raw = Zotero.Prefs.get(StateManager.APPLIED_SNAPSHOTS_PREF) as string;
@@ -93,11 +105,28 @@ export class StateManager {
     } catch { /* ignore */ }
   }
 
-  /** Increment this device's counter in the vector clock and return a copy */
-  incrementClock(): VectorClock {
-    this.vectorClock[this.deviceId] =
-      (this.vectorClock[this.deviceId] || 0) + 1;
+  /**
+   * Number for this device's next edit. It only ever grows, also when the
+   * clock is set back, and follows the time, so a profile restored from a
+   * backup does not hand out numbers that other devices have already seen.
+   */
+  nextSeq(): number {
+    const seq = Math.max((this.vectorClock[this.deviceId] || 0) + 1, Date.now());
+    this.vectorClock[this.deviceId] = seq;
     this.persistClock();
+    return seq;
+  }
+
+  /** Continue above numbers that are already in use for this device. */
+  raiseSeq(min: number) {
+    if (min <= (this.vectorClock[this.deviceId] || 0)) return;
+    this.vectorClock[this.deviceId] = min;
+    this.persistClock();
+  }
+
+  /** Take a new number for this device and return a copy of the clock. */
+  incrementClock(): VectorClock {
+    this.nextSeq();
     return { ...this.vectorClock };
   }
 
@@ -106,9 +135,12 @@ export class StateManager {
     return { ...this.vectorClock };
   }
 
-  /** Reset the vector clock to zero (force full re-pull on next sync) */
+  /**
+   * Forget what other devices have sent. This device's own number stays:
+   * other devices ignore everything up to the highest one they have seen.
+   */
   resetClock() {
-    this.vectorClock = { [this.deviceId]: 0 };
+    this.vectorClock = { [this.deviceId]: this.vectorClock[this.deviceId] || 0 };
     this.persistClock();
   }
 
@@ -139,7 +171,7 @@ export class StateManager {
 
   /** Get the device name */
   getDeviceName(): string {
-    return (Zotero.Prefs.get("extensions.zotcloud.deviceName") as string) || "Unknown";
+    return getPref("deviceName") || "Unknown";
   }
 
   get status(): SyncState["status"] {
@@ -176,7 +208,7 @@ export class StateManager {
 
   /** Get a SyncState snapshot */
   getSyncState(): SyncState {
-    const provider = Zotero.Prefs.get("extensions.zotcloud.provider") as string;
+    const provider = getPref("provider");
     return {
       deviceId: this.deviceId,
       lastSyncTimestamp: this._lastSyncTimestamp,

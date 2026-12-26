@@ -12,10 +12,11 @@
     #buttons { display: flex; gap: 8px; }
     h2 { font-size: 12px; margin: 0 0 4px; }
     [id$="-section"][hidden] { display: none; }
+    #notices { max-height: 80px; overflow-y: auto; }
     #problems { color: #a32d2d; max-height: 120px; overflow-y: auto; }
     #journal-section { flex: 1; min-height: 0; display: flex; flex-direction: column; }
     #journal { flex: 1; overflow-y: auto; font-size: 11px; color: #555555; }
-    #active div, #problems div, #journal div { overflow-wrap: anywhere; padding: 1px 0; }
+    #active div, #notices div, #problems div, #journal div { overflow-wrap: anywhere; padding: 1px 0; }
   </style>
 </head>
 <body>
@@ -27,12 +28,9 @@
     <button id="retry">Retry failed</button>
   </div>
   <div id="active-section"><h2>In progress</h2><div id="active"></div></div>
+  <div id="notices-section"><h2>Notices</h2><div id="notices"></div></div>
   <div id="problems-section"><h2>Problems</h2><div id="problems"></div></div>
   <div id="journal-section"><h2>Journal</h2><div id="journal"></div></div>
-  <script type="text/javascript"><![CDATA[
-    window.addEventListener("load", function() {
-      window.arguments[0].Zotero.ZotCloud.initProgressWindow(window);
-    });
-  ]]></script>
+  <script src="chrome://zotcloud/content/progress-window.js"></script>
 </body>
 </html>

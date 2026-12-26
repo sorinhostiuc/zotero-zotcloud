@@ -57,6 +57,13 @@ export function fakeDrive() {
       return json(view(file));
     }
 
+    const source = /\/files\/([^/]+)\/copy$/.exec(url.pathname)?.[1];
+    if (source) {
+      const from = files.find(f => f.id === source && !trashed(f));
+      if (!from) return missing(source);
+      const { name, parents } = JSON.parse(call.body);
+      return json(view(add(name, parents[0], false, from.data)));
+    }
     const id = /\/files\/([^/]+)$/.exec(url.pathname)?.[1];
     const file = id ? files.find(f => f.id === id) : undefined;
     if (id && !file) return missing(id);
@@ -197,10 +204,10 @@ export function fakeDropbox() {
         for (const p of [...folders]) if (p === arg.path || p.startsWith(arg.path + "/")) folders.delete(p);
         return json({});
       }
-      case "files/move_v2": {
+      case "files/copy_v2": {
         const file = files.get(arg.from_path);
         if (!file) return error("from_lookup/not_found");
-        files.delete(arg.from_path);
+        if (files.has(arg.to_path)) return error("to/conflict/file");
         put(arg.to_path, file.data);
         return json({});
       }
@@ -273,6 +280,13 @@ export function fakePCloud(region: "api" | "eapi" = "api", wrongHostResult = 200
         for (const p of [...files.keys()]) if (p.startsWith(path + "/")) files.delete(p);
         for (const p of [...folders]) if (p === path || p.startsWith(path + "/")) folders.delete(p);
         return ok();
+      case "copyfile": {
+        const to = url.searchParams.get("topath")!;
+        if (!files.has(path)) return error(2009, "File not found.");
+        if (files.has(to) && url.searchParams.get("noover") === "1") return error(2004, "File already exists.");
+        files.set(to, files.get(path)!);
+        return ok();
+      }
       case "renamefile": {
         const from = url.searchParams.has("fileid")
           ? [...files.keys()][Number(url.searchParams.get("fileid"))] : path;

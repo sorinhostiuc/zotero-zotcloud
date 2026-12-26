@@ -13,15 +13,19 @@ ZotCloud synchronizes your Zotero library with your own WebDAV server or a suppo
 
 ## Storage providers
 
-ZotCloud supports WebDAV, Google Drive, Dropbox, and pCloud. You can set the synchronization interval, maximum file size, automatic startup, and how the plugin responds to local changes.
+ZotCloud supports WebDAV, Google Drive, Dropbox, and pCloud. You can set the synchronization interval (or choose manual only), the maximum file size, synchronization at startup, and synchronization after local changes.
 
 ![ZotCloud providers](docs/images/zotcloud-providers.png)
+
+Until you change them, attachments, notes and annotations are synchronized, synchronization runs at startup, after changes and every 5 minutes, and files larger than 100 MB are skipped. The cloud folder setting applies to providers you connect afterwards.
 
 Naming and folder patterns can use fields such as author, year, title, journal, and item type. They have no effect on an encrypted folder.
 
 ![ZotCloud settings](docs/images/zotcloud-settings.png)
 
-The built-in browser shows files, linked Zotero items, devices, and synchronization history.
+The built-in browser shows files, linked Zotero items, devices, and synchronization history. The settings are under **Tools > ZotCloud Settings** and in Zotero's own settings. The interface is in English and Romanian.
+
+**Push local → Cloud**, **Pull Cloud → Local**, **Delete cloud data** and **Disconnect** ask for confirmation first. Push and Delete remove data from the cloud that may exist nowhere else.
 
 ## Encryption
 
@@ -43,12 +47,22 @@ Synchronization runs in the background and never opens a window by itself. The t
 2. In Zotero, open **Tools > Plugins**.
 3. Choose **Install Plugin From File**, select the `.xpi`, and restart Zotero if asked.
 
-ZotCloud supports Zotero 7 and later (including Zotero 10 and beyond).
+ZotCloud supports Zotero 7 to 11. Disabling or updating it takes effect without restarting Zotero.
+
+## Uninstalling
+
+Removing the add-on stops synchronization and removes its interface. It does not delete anything by itself. These remain, and you may remove them by hand:
+
+- the files in your cloud folder;
+- preferences starting with `extensions.zotero.extensions.zotcloud.` (in **Settings > Advanced > Config Editor**);
+- saved sign-in data: passwords saved by ZotCloud appear in Zotero's password store, and earlier versions also kept the WebDAV password or sign-in tokens in the preferences above. Disconnect each provider before uninstalling;
+- the tables `zotcloudChangeLog` and `zotcloudPendingDownloads` in `zotero.sqlite`, and `zotcloud-apply-errors.log` in the data directory.
 
 ## Development
 
 ```bash
 npm ci
+npm run typecheck
 npm test
 npm run build
 ```
