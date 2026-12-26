@@ -12,6 +12,7 @@ const ORIGIN = "chrome://zotcloud";
 const NOTICE = "credentials";
 const LOCKED_NOTICE = "credentials-locked";
 const REMOVAL_NOTICE = "credentials-removal";
+const UNPROTECTED_NOTICE = "credentials-unprotected";
 /** Names (not values) of secrets still to be deleted from the password manager. */
 const PENDING_PREF = "extensions.zotcloud.pendingRemovals";
 /** Sent by Zotero when the primary password has just been entered. */
@@ -119,8 +120,17 @@ function legacyValue(name: string): string {
   return pref ? String(Zotero.Prefs.get(pref) || "") : "";
 }
 
+/** Ask for prefs.js to be written now, so a removed clear-text value leaves the disk. */
+export function flushPrefs(): void {
+  try {
+    (Services as any).prefs.savePrefFile(null);
+  } catch { /* Zotero writes it on its own later */ }
+}
+
 function clearLegacy(name: string): void {
-  if (LEGACY_PREFS[name]) Zotero.Prefs.clear(LEGACY_PREFS[name]);
+  if (!legacyValue(name)) return;
+  Zotero.Prefs.clear(LEGACY_PREFS[name]);
+  flushPrefs();
 }
 
 /** Never pass the error object on: its text could quote the secret. */
@@ -241,7 +251,8 @@ export function readSecret(name: string): Promise<{ value: string | null; failed
       clearLegacy(name);
       return { value, failed: false };
     } catch (err) {
-      report(`cannot read or migrate ${name}`, err);
+      if (legacy && isLocked()) tellUnprotected();
+      else report(`cannot read or migrate ${name}`, err);
       return { value: legacy || null, failed: !legacy };
     }
   });
@@ -306,10 +317,16 @@ export function removeSecret(name: string): Promise<boolean> {
   });
 }
 
+/** Is this value only in memory, the password manager not having taken it? */
+export function isUnsaved(name: string): boolean {
+  return memory.has(name);
+}
+
 /** Save what memory holds and delete what waits to be deleted, if possible now. */
 export async function settleSecrets(): Promise<void> {
   for (const name of [...memory.keys(), ...pending()]) await readSecret(name);
   if (!isLocked()) transferMonitor.clearNotice(LOCKED_NOTICE);
+  await upgradeSecrets();
 }
 
 /**
@@ -382,6 +399,63 @@ export async function unlockStore(): Promise<Unlock> {
 /** Move every secret still in a preference to the password manager. */
 export async function migrateSecrets(): Promise<void> {
   for (const name of Object.keys(LEGACY_PREFS)) {
-    if (legacyValue(name)) await getSecret(name);
+    if (legacyValue(name)) await readSecret(name);
+  }
+}
+
+/** The part of the upgrade that only a provider knows about. */
+interface ProviderUpgrade {
+  /** Does one of its own settings still hold a secret in clear text? */
+  clearText(): boolean;
+  run(): Promise<unknown>;
+}
+
+let providerUpgrade: ProviderUpgrade = { clearText: () => false, run: async () => {} };
+
+export function setProviderUpgrade(upgrade: ProviderUpgrade): void {
+  providerUpgrade = upgrade;
+}
+
+const clearTextLeft = () =>
+  providerUpgrade.clearText() || Object.keys(LEGACY_PREFS).some(name => !!legacyValue(name));
+
+let told = false;
+
+/** Once: the user may dismiss it, and it must not come back at every sync. */
+function tellUnprotected(): void {
+  watchForUnlock();
+  if (told) return;
+  told = true;
+  transferMonitor.notice(
+    UNPROTECTED_NOTICE,
+    "Zotero's password store is locked, so passwords and sign-ins saved by an earlier version are still " +
+    "unprotected in its settings file. Unlock it (Tools > ZotCloud - Sync Now) to move them.",
+  );
+}
+
+let moving: Promise<void> | null = null;
+
+async function move(): Promise<void> {
+  await providerUpgrade.run();
+  await migrateSecrets();
+  if (!clearTextLeft()) transferMonitor.clearNotice(UNPROTECTED_NOTICE);
+}
+
+/**
+ * Finishes the upgrade from versions that kept secrets in preferences, if the
+ * store can be used now. A primary password locks it at every start, so this is
+ * called again after any unlock and before secrets are used. Never prompts, and
+ * doing it twice, or only half, is harmless.
+ */
+export async function upgradeSecrets(): Promise<void> {
+  try {
+    if (isLocked()) {
+      if (clearTextLeft()) tellUnprotected();
+      return;
+    }
+    moving ??= move().finally(() => { moving = null; });
+    await moving;
+  } catch (err) {
+    log(`Could not move the saved sign-ins (${(err as Error)?.name || "error"})`);
   }
 }

@@ -1,3 +1,4 @@
+import { upgradeSecrets } from "./credentials";
 import { CloudManifest, ConflictChoice, ConflictRecord } from "./types";
 import { StateManager } from "./state-manager";
 import { CloudChanges, CloudLog, PreparedSnapshot, Remote } from "./cloud-log";
@@ -582,6 +583,8 @@ export class SyncEngine {
     log("Sync started");
 
     try {
+      // The store may have been unlocked elsewhere in Zotero since the start.
+      await upgradeSecrets();
       await this.replica.init();
       await this.replica.settled();
       await this.queueChangedFiles(options.manual);
