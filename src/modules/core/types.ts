@@ -99,6 +99,8 @@ export interface CloudManifest {
       lastSeen: string;
       zoteroVersion: string;
       pluginVersion: string;
+      /** 2 from 0.1.12 on; absent in older versions. */
+      protocol?: number;
     }
   >;
   vectorClock: VectorClock;

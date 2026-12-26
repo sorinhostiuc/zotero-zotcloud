@@ -23,6 +23,8 @@ export interface OperationData {
   remove: OwnedFile[];
   /** Manifest entries whose files are among `remove`. */
   removeHashes: string[];
+  /** Delete only: versions of the two lists. If one changes, the folder is in use again. */
+  lists?: { attachments: string | null; manifest: string | null };
 }
 
 export interface Operation {

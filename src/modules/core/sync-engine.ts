@@ -14,7 +14,7 @@ import {
 } from "./file-sync";
 import {
   abandonOperation, CloudTarget, executePush, executeRemoval, localHashes, planCleanupTarget, planDeleteTarget,
-  planPushTarget, PushPlan, RemovalPlan, RemovalResult, resumeOperation,
+  planPushTarget, PROTOCOL, PushPlan, RemovalPlan, RemovalResult, resumeOperation,
 } from "./cloud-plan";
 import { Operation, OperationJournal } from "./operation-journal";
 import { closeStore } from "./store";
@@ -984,6 +984,7 @@ export class SyncEngine {
           lastSeen: now,
           zoteroVersion: Zotero.version || "unknown",
           pluginVersion: "0.1.0",
+          protocol: PROTOCOL,
         },
       },
       vectorClock,
@@ -1047,7 +1048,7 @@ export class SyncEngine {
     return this.runExclusive(async () => {
       const connections = [];
       for (const target of targets) connections.push(await plan(target));
-      return { connections, blockers: [] };
+      return { connections, blockers: connections.flatMap(c => c.blockers || []) };
     });
   }
 
@@ -1071,11 +1072,15 @@ export class SyncEngine {
     if (blocker) throw new Error(blocker);
     transferMonitor.resume(); // explicit user action
     let removed = 0;
+    let waiting = "";
     return this.destructiveAction(kind === "delete" ? "Delete cloud data" : "Cloud cleanup", async (target) => {
       const part = plan.connections.find(c => c.key === target.key);
       if (!part) throw new Error("this connection was not in the confirmed list");
       const result = await executeRemoval(kind, target, part, transferMonitor.token);
       removed += result.removed.length;
+      if (result.marked) {
+        waiting = `. ${result.marked.files} file(s) are marked and can be removed from ${result.marked.until.slice(0, 10)} on, if nothing uses them again`;
+      }
       if (kind === "delete" && result.failed.length === 0) {
         // Later syncs send new changes only; Push or Force full sync send everything.
         (target as ProviderConnection).lastSyncedTimestamp = Date.now();
@@ -1085,7 +1090,7 @@ export class SyncEngine {
         await this.forgetSupersededOperations(target);
       }
       return result;
-    }, () => `Removed ${removed} file(s) from the cloud`, targets);
+    }, () => `Removed ${removed} file(s) from the cloud${waiting}`, targets);
   }
 
   // --- Interrupted operations ---
@@ -2169,6 +2174,7 @@ export class SyncEngine {
       lastSeen: new Date().toISOString(),
       zoteroVersion: Zotero.version || "unknown",
       pluginVersion: "0.1.0",
+      protocol: PROTOCOL,
     };
 
     const ourClock = this.stateManager.getClock();

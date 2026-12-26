@@ -1,0 +1,386 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { changed, Client, Cloud, createClient, FOLDER, LIST, setClockOffset, sha } from "./file-world";
+
+/**
+ * What other devices do while files are removed, uploaded or moved. G1 to H6
+ * are the reproductions of the independent review.
+ */
+
+let cloud: Cloud;
+const realSetTimeout = globalThis.setTimeout;
+const DAY = 24 * 60 * 60 * 1000;
+beforeEach(() => {
+  cloud = new Cloud();
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: any, ms = 0, ...args: any[]) =>
+    realSetTimeout(fn, ms >= 100 ? 0 : ms, ...args)) as any);
+});
+afterEach(() => { setClockOffset(0); });
+
+const later = (days: number) => setClockOffset(days * DAY);
+const entryOf = (c: string) => cloud.manifest().files[sha(c)];
+const listedExists = (c: string) => !!entryOf(c) && cloud.files.has(`${FOLDER}/${entryOf(c).cloudPath}`);
+const sameName = (item: any, title: string) => { item.getField = (f: string) => f === "title" ? title : ""; return item; };
+const provider = (c: Client) => c.engine.connections[0].provider;
+const cleanup = async (c: Client) => c.engine.executeCloudCleanup(await c.engine.planCloudCleanup());
+const isPdf = (path: string) => path.endsWith(".pdf");
+
+/** An item with the content "same" was added and erased on device A. */
+async function erased(): Promise<Client> {
+  const a = await createClient(cloud, "devA");
+  a.add("GONE", "same"); await changed(a, "GONE"); await a.sync();
+  a.items.delete("GONE"); await changed(a, "GONE", "delete"); await a.sync();
+  return a;
+}
+/** ... and its file can be removed now. */
+async function due(): Promise<Client> {
+  const a = await erased();
+  await cleanup(a);
+  later(31);
+  return a;
+}
+/** Another device adds the same content under the same name. */
+async function adopt(): Promise<Client> {
+  const b = await createClient(cloud, "devB");
+  sameName(b.add("NEW", "same"), "GONE"); await changed(b, "NEW"); await b.sync();
+  return b;
+}
+function editManifest(change: (manifest: any) => void): void {
+  const path = `${FOLDER}/manifest.json`;
+  const manifest = JSON.parse(new TextDecoder().decode(cloud.files.get(path)!.data));
+  change(manifest);
+  cloud.put(path, JSON.stringify(manifest));
+}
+
+describe("cleanup and other devices", () => {
+  it("the undisturbed case removes the file after the grace period", async () => {
+    await cleanup(await due());
+    expect(cloud.hashes().has(sha("same"))).toBe(false);
+    expect(entryOf("same")).toBeUndefined();
+  });
+
+  for (const ready of [false, true]) {
+    it(`G1: cleanup fails, another device uses the file, Resume keeps it (due: ${ready})`, async () => {
+      const a = ready ? await due() : await erased();
+      const plan = await a.engine.planCloudCleanup();
+      cloud.fault = ({ op, path }) => { if (op === "DELETE" && isPdf(path)) throw new a.modules.errors.PermanentError("HTTP 423"); };
+      await a.engine.executeCloudCleanup(plan).catch(() => {});
+      cloud.fault = () => {};
+      await adopt(); a.use();
+      const [op] = await a.engine.listInterruptedOperations();
+      expect(!!op).toBe(ready);
+      if (op) await a.engine.resumeOperation(op).catch(() => {});
+      expect(listedExists("same")).toBe(true);
+    });
+
+    it(`G2: another device uses the file while cleanup runs (due: ${ready})`, async () => {
+      const a = ready ? await due() : await erased();
+      const plan = await a.engine.planCloudCleanup();
+      const remove = provider(a).delete;
+      let raced = false;
+      provider(a).delete = async (p: string) => { raced = true; await adopt(); a.use(); return remove(p); };
+      await a.engine.executeCloudCleanup(plan);
+      expect(raced).toBe(ready);
+      expect(ready || cloud.hashes().has(sha("same"))).toBe(true);
+      if (ready) expect(listedExists("same")).toBe(true); // its own copy, not the one that went
+    });
+  }
+
+  it("a device that reused the file before it was marked sends it again", async () => {
+    const a = await createClient(cloud, "devA");
+    a.add("P1", "same"); await changed(a, "P1"); await a.sync();
+    const b = await createClient(cloud, "devB");
+    sameName(b.add("NEW", "same"), "P1"); await changed(b, "NEW");
+    let marked = false;
+    cloud.fault = ({ op, path }) => {
+      if (marked || op !== "PUT" || path !== LIST) return;
+      marked = true;
+      const list = cloud.manifest();
+      list.files[sha("same")].removedAt = list.files[sha("same")].cleanupAt = new Date().toISOString();
+      cloud.put(LIST, JSON.stringify(list));
+    };
+    const old = entryOf("same").cloudPath;
+    await b.sync();
+    cloud.fault = () => {};
+    await b.sync({ manual: true, retryFailed: true });
+    expect(marked).toBe(true);
+    expect(entryOf("same").cloudPath).not.toBe(old);
+    expect(entryOf("same").cleanupAt).toBeUndefined();
+    expect(listedExists("same")).toBe(true);
+  });
+
+  for (const days of [0, 31]) {
+    it(`H2: an old list that lost the new owner is no reason to remove (${days} days)`, async () => {
+      const a = await due();
+      const stale = JSON.stringify(cloud.manifest());
+      const b = await adopt();
+      cloud.put(LIST, stale);
+      // Neither the device that has the item nor another one.
+      a.use(); await cleanup(a);
+      expect(cloud.hashes().has(sha("same"))).toBe(true);
+      b.use(); await b.sync(); later(31 + days); await cleanup(b);
+      expect(b.items.has("NEW")).toBe(true);
+      expect(listedExists("same")).toBe(true);
+      expect(entryOf("same").itemKeys).toContain("NEW");
+    });
+  }
+
+  it("an item that only a change log or snapshot knows blocks the removal", async () => {
+    for (const path of ["changelog/devA/9999999999998-x.json", "snapshots/9999999999998.json"]) {
+      cloud = new Cloud();
+      const a = await due();
+      const event = { type: "add", entityType: "item", entityKey: "ELSE", timestamp: Date.now(), data: { attachmentHash: sha("same") } };
+      cloud.put(`${FOLDER}/${path}`, JSON.stringify([event]));
+      expect((await a.engine.planCloudCleanup()).connections[0].files, path).toEqual([]);
+      cloud.put(`${FOLDER}/${path}`, "{ damaged");
+      await expect(a.engine.planCloudCleanup(), path).rejects.toThrow();
+    }
+  });
+
+  it("refuses and says why when an older version uses the folder", async () => {
+    const a = await due();
+    const plan = await a.engine.planCloudCleanup();
+    expect(plan.connections[0].remove).toHaveLength(1);
+    editManifest(m => { m.devices.old = { name: "Office PC", lastSeen: "2026-01-02T00:00:00Z", pluginVersion: "0.1.0" }; });
+    const refused = await a.engine.planCloudCleanup();
+    expect(refused.blockers[0]).toMatch(/older version.*Office PC \(last seen 2026-01-02\)/);
+    await expect(a.engine.executeCloudCleanup(refused)).rejects.toThrow("Office PC");
+    editManifest(m => { delete m.devices.old; });
+    cloud.put(`${FOLDER}/changelog/unknown/1-a.json`, "[]");
+    expect((await a.engine.planCloudCleanup()).blockers[0]).toContain("unknown");
+    expect(cloud.hashes().has(sha("same"))).toBe(true);
+  });
+
+  it("stops when an older version appears while files are removed", async () => {
+    const a = await due();
+    const plan = await a.engine.planCloudCleanup();
+    let begun = false;
+    cloud.fault = ({ op, path }) => {
+      if (begun || op !== "LIST" || !path.endsWith("/changelog") || cloud.log.filter(l => l.startsWith("LIST") && l.endsWith("/changelog")).length < 3) return;
+      begun = true;
+      editManifest(m => { m.devices.old = { name: "Office PC" }; });
+    };
+    cloud.resetCount(); cloud.log.length = 0;
+    await a.engine.executeCloudCleanup(plan).catch(() => {});
+    expect(begun).toBe(true);
+    expect(cloud.hashes().has(sha("same"))).toBe(true);
+  });
+
+  it("H4: keeps the old version when the current file is missing", async () => {
+    const a = await createClient(cloud, "devA");
+    a.add("E", "v1"); await changed(a, "E"); await a.sync();
+    a.edit("E", "v2 longer"); await a.sync();
+    expect((await a.engine.planCloudCleanup()).connections[0].files).toHaveLength(1);
+    const path = `${FOLDER}/${entryOf("v2 longer").cloudPath}`;
+    const { data } = cloud.files.get(path)!;
+    cloud.files.delete(path);
+    expect((await a.engine.planCloudCleanup()).connections[0].files).toEqual([]);
+    cloud.put(path, data.slice(0, 3)); // cut off
+    expect((await a.engine.planCloudCleanup()).connections[0].files).toEqual([]);
+  });
+
+  it("the last version stays when its successor goes during the removal", async () => {
+    const a = await createClient(cloud, "devA");
+    a.add("E", "v1"); await changed(a, "E"); await a.sync();
+    a.edit("E", "v2 longer"); await a.sync();
+    await cleanup(a); later(31);
+    const plan = await a.engine.planCloudCleanup();
+    expect(plan.connections[0].remove).toHaveLength(1);
+    const current = `${FOLDER}/${entryOf("v2 longer").cloudPath}`;
+    cloud.fault = ({ op, path }) => { if (op === "INFO" && path === current) cloud.files.delete(current); };
+    await a.engine.executeCloudCleanup(plan).catch(() => {});
+    expect(cloud.files.has(current)).toBe(false);
+    expect(cloud.hashes().has(sha("v1"))).toBe(true);
+  });
+
+  it("H5: the item is back between preview and confirmation", async () => {
+    const a = await createClient(cloud, "devA");
+    a.add("GONE", "same"); await changed(a, "GONE"); await a.sync();
+    const item = a.items.get("GONE");
+    a.items.delete("GONE"); await changed(a, "GONE", "delete"); await a.sync();
+    await cleanup(a); later(31);
+    const plan = await a.engine.planCloudCleanup();
+    expect(plan.connections[0].remove).toHaveLength(1);
+    a.items.set("GONE", item);
+    await a.engine.executeCloudCleanup(plan).catch(() => {});
+    expect(cloud.hashes().has(sha("same"))).toBe(true);
+  });
+
+  it("keeps both versions of a file in conflict", async () => {
+    const a = await due();
+    expect((await a.engine.planCloudCleanup()).connections[0].files).toHaveLength(1);
+    await a.modules.fileState.FileState.addConflict({
+      connection: a.engine.connections[0].key, libraryID: 1, itemKey: "X", localHash: sha("other"), remoteHash: sha("same"),
+    });
+    expect((await a.engine.planCloudCleanup()).connections[0].files).toEqual([]);
+  });
+
+  it("keeps a file that another entry also names", async () => {
+    const a = await due();
+    const list = cloud.manifest();
+    list.files[sha("other")] = { ...list.files[sha("same")], removedAt: undefined, cleanupAt: undefined, itemKeys: ["K"], itemKey: "K" };
+    cloud.put(LIST, JSON.stringify(list));
+    expect((await a.engine.planCloudCleanup()).connections[0].remove).toEqual([]);
+  });
+
+  it("does not mark an entry that changes after the check", async () => {
+    const a = await erased();
+    const plan = await a.engine.planCloudCleanup();
+    let raced = false;
+    cloud.fault = ({ op, path }) => {
+      if (raced || op !== "PUT" || path !== LIST) return;
+      raced = true;
+      const list = cloud.manifest();
+      list.files[sha("same")].itemKeys = ["GONE", "NEW"];
+      cloud.put(LIST, JSON.stringify(list));
+    };
+    await a.engine.executeCloudCleanup(plan);
+    expect(raced).toBe(true);
+    expect(entryOf("same").cleanupAt).toBeUndefined();
+  });
+
+  it("keeps a file whose content was replaced after the preview, also on Resume", async () => {
+    const a = await due();
+    const path = `${FOLDER}/${entryOf("same").cloudPath}`;
+    cloud.fault = ({ op }) => { if (op === "DELETE") throw new a.modules.errors.PermanentError("HTTP 423"); };
+    await cleanup(a).catch(() => {});
+    cloud.fault = () => {};
+    cloud.put(path, "diff"); // the same size: only the etag tells
+    const [op] = await a.engine.listInterruptedOperations();
+    await a.engine.resumeOperation(op).catch(() => {});
+    expect(cloud.files.has(path)).toBe(true);
+  });
+
+  it("a resumed Delete stops when the folder is in use again", async () => {
+    const a = await createClient(cloud, "devA");
+    a.add("P1", "same"); await changed(a, "P1"); await a.sync();
+    cloud.fault = ({ op, path }) => { if (op === "DELETE" && isPdf(path)) throw new a.modules.errors.PermanentError("HTTP 423"); };
+    await a.engine.deleteAllCloudData().catch(() => {});
+    a.engine.stopPeriodicSync();
+    cloud.fault = () => {};
+    const b = await createClient(cloud, "devB");
+    sameName(b.add("NEW", "same"), "P1"); await changed(b, "NEW"); await b.sync();
+    a.use();
+    const [op] = await a.engine.listInterruptedOperations();
+    await a.engine.resumeOperation(op).catch(() => {});
+    expect(listedExists("same")).toBe(true);
+  });
+});
+
+describe("one name, two contents", () => {
+  it("H6: two devices upload different PDFs under one name at the same time", async () => {
+    const a = await createClient(cloud, "devA");
+    a.add("AAA", "version from A"); await changed(a, "AAA");
+    const b = await createClient(cloud, "devB");
+    sameName(b.add("BBB", "version from B!!"), "AAA"); await changed(b, "BBB");
+    // B chose its path before A's file arrived.
+    const list = provider(b).list;
+    provider(b).list = async (d: string) => d.endsWith("/attachments") ? [] : list(d);
+    a.use();
+    const info = provider(a).getFileInfo;
+    let fired = false;
+    provider(a).getFileInfo = async (path: string) => {
+      const result = await info(path);
+      if (!fired && isPdf(path)) { fired = true; await b.sync(); a.use(); }
+      return result;
+    };
+    await a.sync();
+    b.use(); provider(b).list = list; await b.sync(); a.use(); await a.sync();
+    expect(fired).toBe(true);
+    for (const content of ["version from A", "version from B!!"]) expect(listedExists(content), content).toBe(true);
+  });
+});
+
+describe("an old list written back after a move", () => {
+  async function moved(): Promise<{ a: Client; stale: string; old: string }> {
+    const a = await createClient(cloud, "devA");
+    a.add("P1", "A one"); await changed(a, "P1"); await a.sync();
+    const stale = JSON.stringify(cloud.manifest());
+    const old = entryOf("A one").cloudPath;
+    a.prefs.set("extensions.zotcloud.folderOrganization", "itemtype"); a.use();
+    await a.engine.connections[0].attachmentSync.reorganizeAttachments();
+    expect(entryOf("A one").cloudPath).not.toBe(old);
+    expect(cloud.paths(".pdf")).toHaveLength(1);
+    cloud.put(LIST, stale);
+    return { a, stale, old };
+  }
+
+  it("H3: the device that moved it corrects the list", async () => {
+    const { a } = await moved();
+    await a.sync(); await a.sync();
+    expect(listedExists("A one")).toBe(true);
+    expect(cloud.paths(".pdf")).toHaveLength(1);
+  });
+
+  it("a device that never saw the new place finds the file", async () => {
+    await moved();
+    const c = await createClient(cloud, "devC");
+    c.add("P1");
+    await c.engine.forceFullSync();
+    expect(c.file("P1")).toBe("A one");
+  });
+
+  it("is uploaded again when it is nowhere", async () => {
+    const { a } = await moved();
+    for (const path of cloud.paths(".pdf")) cloud.files.delete(path);
+    await a.sync(); await a.sync();
+    expect(listedExists("A one")).toBe(true);
+  });
+
+  it("a crash at any request of a move leaves the file where the list says", async () => {
+    let n = 0;
+    for (let finished = false; !finished;) {
+      n++;
+      cloud = new Cloud();
+      const a = await createClient(cloud, "devA");
+      a.add("P1", "A one"); await changed(a, "P1"); await a.sync();
+      a.prefs.set("extensions.zotcloud.folderOrganization", "itemtype"); a.use();
+      let count = 0;
+      cloud.fault = () => { if (++count === n) return () => { a.kill(); throw new Error("killed"); }; };
+      await a.engine.connections[0].attachmentSync.reorganizeAttachments().catch(() => {});
+      finished = count < n;
+      expect(listedExists("A one"), `crash at ${n}`).toBe(true);
+    }
+    expect(n).toBeGreaterThan(8);
+  });
+});
+
+describe("push", () => {
+  async function pushed() {
+    const a = await createClient(cloud, "devA");
+    a.add("P1", "A one"); await changed(a, "P1"); await a.sync();
+    return { a, before: cloud.paths() };
+  }
+  const MANIFEST = `${FOLDER}/manifest.json`;
+
+  it("removes nothing when it is not certain that the new state was published", async () => {
+    const { a, before } = await pushed();
+    let published = false;
+    cloud.fault = ({ op, path }) => {
+      if (path !== MANIFEST) return;
+      if (published) throw new Error("Network error");
+      if (op === "PUT") return () => { published = true; throw new Error("Network error"); };
+    };
+    await expect(a.engine.pushToCloud()).rejects.toThrow("did not confirm");
+    expect(published).toBe(true);
+    const manifest = JSON.parse(new TextDecoder().decode(cloud.files.get(MANIFEST)!.data));
+    expect(manifest.pushId).toBeTruthy();
+    // The new state is live, so neither it nor the old one may go.
+    const created = cloud.paths().filter(p => !before.includes(p));
+    expect(created.some(p => p.includes("/snapshots/"))).toBe(true);
+    for (const path of before) expect(cloud.files.has(path), path).toBe(true);
+  });
+
+  it("compares the content when the service reports no sizes", async () => {
+    const { a, before } = await pushed();
+    const info = provider(a).getFileInfo;
+    provider(a).getFileInfo = async (p: string) => ({ ...await info(p), size: 0 });
+    cloud.fault = ({ op, path }) => {
+      if (op === "PUT" && path.includes("/snapshots/")) return () => {
+        const file = cloud.files.get(path)!;
+        file.data = file.data.slice(0, 5);
+      };
+    };
+    await expect(a.engine.pushToCloud()).rejects.toThrow("Incomplete upload");
+    for (const path of before) expect(cloud.files.has(path), path).toBe(true);
+  });
+});

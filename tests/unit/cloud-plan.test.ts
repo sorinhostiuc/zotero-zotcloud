@@ -1,8 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { changed, Client, Cloud, createClient, Fault, FOLDER, LIST, sha } from "./file-world";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { changed, Client, Cloud, createClient, Fault, FOLDER, LIST, setClockOffset, sha } from "./file-world";
 
 let cloud: Cloud;
 const realSetTimeout = globalThis.setTimeout;
+const GRACE = 30 * 24 * 60 * 60 * 1000;
+afterEach(() => { setClockOffset(0); });
 beforeEach(() => {
   cloud = new Cloud();
   vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: any, ms = 0, ...args: any[]) =>
@@ -80,6 +82,12 @@ describe("Push local → Cloud", () => {
     const a = await scenario();
     const plan = await a.engine.planPush();
     await a.engine.pushToCloud({ plan, deleteAttachments: true });
+    // Only marked: another device may be about to use it.
+    expect(cloud.hashes().has(sha("only in the cloud"))).toBe(true);
+    await a.engine.executeCloudCleanup(await a.engine.planCloudCleanup());
+    expect(cloud.hashes().has(sha("only in the cloud"))).toBe(true);
+    setClockOffset(GRACE + 60000);
+    await a.engine.executeCloudCleanup(await a.engine.planCloudCleanup());
     expect(cloud.hashes().has(sha("only in the cloud"))).toBe(false);
     expect(cloud.manifest().files[sha("only in the cloud")]).toBeUndefined();
     expect(cloud.manifest().purged[sha("only in the cloud")]).toBeTruthy();
@@ -99,7 +107,7 @@ describe("Push local → Cloud", () => {
   it("does not replace what another device writes during the upload", async () => {
     const a = await scenario();
     cloud.fault = ({ op, path }) => {
-      if (op === "PUT" && path.endsWith("P2.pdf")) cloud.put(`${FOLDER}/changelog/devB/9999999999999-new.json`, "[]");
+      if (op === "PUT" && /P2-\w+\.pdf$/.test(path)) cloud.put(`${FOLDER}/changelog/devB/9999999999999-new.json`, "[]");
     };
     await expect(a.engine.pushToCloud()).rejects.toThrow();
     expect(cloud.log.filter(l => l.startsWith("DELETE") && !l.includes("devA") && !l.includes("snapshots"))).toEqual([]);
@@ -212,7 +220,16 @@ describe("cloud cleanup", () => {
     expect(plan.connections[0].files.map((f: any) => [f.hash, f.reason]).sort()).toEqual([
       [sha("c GONE"), "item-removed"], [sha("c EDIT"), "old-version"],
     ].sort());
-    await a.engine.executeCloudCleanup(plan);
+    expect(plan.connections[0].remove).toEqual([]);
+    const before = cloud.paths();
+    await expect(a.engine.executeCloudCleanup(plan)).resolves.toContain("2 file(s) are marked");
+    expect(cloud.paths()).toEqual(before);
+    setClockOffset(GRACE - 60000);
+    expect((await a.engine.planCloudCleanup()).connections[0].remove).toEqual([]);
+    setClockOffset(GRACE + 60000);
+    const due = await a.engine.planCloudCleanup();
+    expect(due.connections[0].remove).toHaveLength(2);
+    await a.engine.executeCloudCleanup(due);
     const left = cloud.hashes();
     for (const content of ["c GONE", "c EDIT"]) expect(left.has(sha(content))).toBe(false);
     for (const content of ["c KEEP", "c TRASH", "edited"]) expect(left.has(sha(content))).toBe(true);

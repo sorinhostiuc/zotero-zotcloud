@@ -6,10 +6,13 @@ import { normalizeCloudFolder, safeRelative } from "../utils/remote-path";
 import { errorMessage, withRetry } from "../utils/transfer";
 import { AttachmentSync } from "./attachment-sync";
 import {
-  AttachmentManifest, companionPath, currentVersions, entryPath, ManifestEntry, MANIFEST_PATH, olderVersions, ownersOf,
+  allPaths, AttachmentManifest, companionPath, currentVersions, dropOldPath, entryPath, isMarked, isTaken,
+  ManifestEntry, MANIFEST_PATH, olderVersions, ownersOf,
 } from "./attachment-manifest";
 import { FileState } from "./file-state";
 import { Operation, OperationJournal, OwnedFile } from "./operation-journal";
+import { PendingDownloads } from "./pending-downloads";
+import { PendingUploads } from "./pending-uploads";
 import { CancelToken, TransferCancelledError } from "./transfer-monitor";
 import { ChangeEvent, CloudManifest, FileMetadata } from "./types";
 
@@ -46,6 +49,7 @@ export interface CloudInventory {
   attachments: AttachmentManifest;
   manifest: CloudManifest | null;
   manifestVersion: string | null;
+  attachmentsVersion: string | null;
   fingerprint: string;
 }
 
@@ -56,6 +60,8 @@ export interface CloudFile {
   path: string;
   reason: "not-on-this-computer" | "item-removed" | "old-version";
   removedAt?: string;
+  /** Cleanup: when it can be removed. Absent if it is not marked yet. */
+  removableAt?: string;
 }
 
 const BATCH_NAME = /^\d+[-\w]*\.json$/;
@@ -71,6 +77,41 @@ async function listFolder(provider: CloudProvider, path: string): Promise<FileMe
     if (err instanceof NotFoundError) return [];
     throw err;
   }
+}
+
+async function readManifest(
+  provider: CloudProvider, folder: string,
+): Promise<{ manifest: CloudManifest | null; manifestVersion: string | null }> {
+  let answer;
+  try {
+    answer = await provider.readVersioned(`${folder}/manifest.json`);
+  } catch (err) {
+    if (err instanceof NotFoundError) return { manifest: null, manifestVersion: null };
+    throw err;
+  }
+  let manifest: CloudManifest | null = null;
+  try {
+    manifest = JSON.parse(new TextDecoder().decode(answer.data));
+  } catch { /* checked below */ }
+  if (!manifest || typeof manifest !== "object") throw new Error("manifest.json in the cloud is damaged");
+  return { manifest, manifestVersion: answer.version };
+}
+
+/** The change logs and snapshots that are in the folder now. */
+async function listLogs(provider: CloudProvider, folder: string): Promise<InventoryFile[]> {
+  const logs: InventoryFile[] = [];
+  const add = (kind: FileKind, directory: string, names: RegExp, files: FileMetadata[]) => {
+    for (const f of files) {
+      if (!f.isDirectory && names.test(f.name)) logs.push({ kind, path: `${directory}/${f.name}`, size: f.size });
+    }
+  };
+  for (const device of await listFolder(provider, `${folder}/changelog`)) {
+    if (!device.isDirectory || device.name.includes("/")) continue;
+    const directory = `${folder}/changelog/${safeRelative(device.name)}`;
+    add("changelog", directory, BATCH_NAME, await listFolder(provider, directory));
+  }
+  add("snapshot", `${folder}/snapshots`, SNAPSHOT_NAME, await listFolder(provider, `${folder}/snapshots`));
+  return logs;
 }
 
 /** Everything in the cloud folder, sorted into "ours" and "not ours". Throws if any part is not certain. */
@@ -99,10 +140,7 @@ export async function takeInventory(target: CloudTarget): Promise<CloudInventory
   const listed = new Map<string, FileKind>([[`${folder}/${MANIFEST_PATH}`, "attachment-list"]]);
   for (const [hash, entry] of Object.entries(attachments.files)) {
     try {
-      listed.set(`${folder}/${entryPath(hash, entry)}`, "attachment");
-      if (entry.movingTo && safeRelative(entry.movingTo).startsWith("attachments/")) {
-        listed.set(`${folder}/${entry.movingTo}`, "attachment");
-      }
+      for (const path of allPaths(hash, entry)) listed.set(`${folder}/${path}`, "attachment");
       for (const file of Object.values(entry.companions || {}).flat()) {
         listed.set(`${folder}/${companionPath(file.hash)}`, "companion");
       }
@@ -140,25 +178,15 @@ export async function takeInventory(target: CloudTarget): Promise<CloudInventory
     } else foreign.push(`${path}/`);
   });
 
-  let manifest: CloudManifest | null = null;
-  let manifestVersion: string | null = null;
-  if (hasManifest) {
-    const { data, version } = await provider.readVersioned(`${folder}/manifest.json`);
-    manifestVersion = version;
-    try {
-      manifest = JSON.parse(new TextDecoder().decode(data));
-    } catch {
-      throw new Error("manifest.json in the cloud is damaged");
-    }
-    if (!manifest || typeof manifest !== "object") throw new Error("manifest.json in the cloud is damaged");
-  }
+  const { manifest, manifestVersion } = hasManifest
+    ? await readManifest(provider, folder) : { manifest: null, manifestVersion: null };
 
   // The time is left out: some servers do not report one.
   const facts = owned.map(f => `${f.path}|${f.size}|${f.etag || ""}`).sort();
   const fingerprint = await computeHash(new TextEncoder().encode(
     JSON.stringify([facts, attachmentsVersion, manifestVersion]),
   ));
-  return { folder, owned, foreign: foreign.sort(), attachments, manifest, manifestVersion, fingerprint };
+  return { folder, owned, foreign: foreign.sort(), attachments, manifest, manifestVersion, attachmentsVersion, fingerprint };
 }
 
 function assertUnchanged(inventory: CloudInventory, fingerprint: string): void {
@@ -191,10 +219,11 @@ export interface RemovalTargetPlan {
   folder: string;
   fingerprint: string;
   files: CloudFile[];
-  /** Every path that will be removed. */
+  /** Every path that will be removed now. A cleanup only marks the other `files`. */
   remove: string[];
   /** Files in the folder that are not ZotCloud's and stay. */
   foreign: string[];
+  blockers?: string[];
 }
 
 export interface RemovalPlan {
@@ -233,22 +262,62 @@ export async function localHashes(items: any[]): Promise<Set<string>> {
   return hashes;
 }
 
-/** Titles of the items the cloud has and this library has not, not even in the Trash. */
-async function itemsOnlyInCloud(target: CloudTarget, inventory: CloudInventory): Promise<string[]> {
-  const last = new Map<string, ChangeEvent>();
-  const time = (path: string) => parseInt(path.slice(path.lastIndexOf("/") + 1), 10) || 0;
-  const sources = inventory.owned
-    .filter(f => (f.kind === "changelog" || f.kind === "snapshot") && !f.path.endsWith(".meta.json"))
-    .sort((a, b) => time(a.path) - time(b.path));
-  for (const file of sources) {
-    const data = await target.provider.download(file.path);
-    const events: ChangeEvent[] = JSON.parse(new TextDecoder().decode(data));
-    for (const event of events) if (event.entityType === "item") last.set(event.entityKey, event);
-  }
-  return Array.from(last.values())
-    .filter(event => event.type !== "delete" && !itemHere(event.entityKey))
-    .map(event => String(event.data?.fields?.title || event.data?.filename || event.entityKey));
+interface KnownItem {
+  exists: boolean;
+  at: number;
+  title: string;
+  /** Content of its file, from the newest entry that names one. */
+  hash?: string;
 }
+
+/**
+ * What the change logs and snapshots of all devices say about each item. An
+ * item exists unless its newest entry is a deletion. Every file is read once;
+ * one that cannot be read or understood is an error, not "nothing".
+ */
+class CloudItems {
+  private read = new Map<string, ChangeEvent[]>();
+  readonly items = new Map<string, KnownItem>();
+  /** Contents that existing items use. */
+  readonly hashes = new Set<string>();
+
+  constructor(private provider: CloudProvider) {}
+
+  async refresh(files: Array<{ path: string; size: number }>): Promise<this> {
+    let changed = false;
+    for (const { path, size } of files) {
+      if (path.endsWith(".meta.json") || this.read.has(`${path}|${size}`)) continue;
+      const events = JSON.parse(new TextDecoder().decode(await this.provider.download(path)));
+      if (!Array.isArray(events)) throw new Error(`Not a valid ZotCloud file: ${path}`);
+      this.read.set(`${path}|${size}`, events);
+      changed = true;
+    }
+    if (!changed) return this;
+    this.items.clear();
+    this.hashes.clear();
+    const hashAt = new Map<string, number>();
+    for (const event of Array.from(this.read.values()).flat()) {
+      if (event.entityType !== "item") continue;
+      const at = event.timestamp || 0;
+      const known: KnownItem = this.items.get(event.entityKey) || { exists: false, at: -1, title: event.entityKey };
+      // At the same time: existing wins.
+      if (at > known.at || (at === known.at && event.type !== "delete")) {
+        known.at = at;
+        known.exists = event.type !== "delete";
+        known.title = String(event.data?.fields?.title || event.data?.filename || known.title);
+      }
+      if (event.data?.attachmentHash && at >= (hashAt.get(event.entityKey) ?? -1)) {
+        hashAt.set(event.entityKey, at);
+        known.hash = event.data.attachmentHash;
+      }
+      this.items.set(event.entityKey, known);
+    }
+    for (const { exists, hash } of this.items.values()) if (exists && hash) this.hashes.add(hash);
+    return this;
+  }
+}
+
+const isLog = (f: InventoryFile) => f.kind === "changelog" || f.kind === "snapshot";
 
 export async function planPushTarget(target: CloudTarget, here: Set<string>): Promise<PushTargetPlan> {
   const inventory = await takeInventory(target);
@@ -263,7 +332,9 @@ export async function planPushTarget(target: CloudTarget, here: Set<string>): Pr
     replaces: {
       changelogs: count("changelog"),
       snapshots: count("snapshot"),
-      itemsOnlyInCloud: await itemsOnlyInCloud(target, inventory),
+      itemsOnlyInCloud: Array.from((await new CloudItems(target.provider).refresh(inventory.owned.filter(isLog))).items)
+        .filter(([key, item]) => item.exists && !itemHere(key))
+        .map(([, item]) => item.title),
     },
     attachmentsOnlyInCloud: listable(files)
       .filter(hash => !here.has(hash))
@@ -281,40 +352,140 @@ function listable(files: AttachmentManifest["files"]): string[] {
 }
 
 /** The files of these entries and of their companions that no other entry needs. */
-function pathsOf(inventory: CloudInventory, hashes: Set<string>): string[] {
-  const { files } = inventory.attachments;
+function pathsOf(folder: string, files: AttachmentManifest["files"], hashes: Set<string>): string[] {
   const needed = new Set<string>();
   const paths = new Set<string>();
   for (const hash of listable(files)) {
     const entry = files[hash];
-    const own = [entryPath(hash, entry), ...(entry.movingTo ? [entry.movingTo] : []),
+    const own = [...allPaths(hash, entry),
       ...Object.values(entry.companions || {}).flat().map(c => companionPath(c.hash))];
-    for (const path of own) (hashes.has(hash) ? paths : needed).add(`${inventory.folder}/${path}`);
+    for (const path of own) (hashes.has(hash) ? paths : needed).add(`${folder}/${path}`);
   }
-  const present = new Set(inventory.owned.map(f => f.path));
-  return Array.from(paths).filter(path => !needed.has(path) && present.has(path));
+  return Array.from(paths).filter(path => !needed.has(path));
+}
+
+/** A file goes only this long after the cleanup that marked it. */
+export const CLEANUP_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
+/** Written into manifest.json by versions that respect marks and never write back an old list. */
+export const PROTOCOL = 2;
+
+function isDue(at: string | undefined): boolean {
+  return !!at && Date.parse(at) + CLEANUP_GRACE_MS <= Date.now(); // an unreadable time is never due
+}
+
+/** Why nobody can say whether a file is still in use, or null. */
+function cleanupBlocker(folder: string, manifest: CloudManifest | null, logs: InventoryFile[], me: string): string | null {
+  const known = manifest?.devices || {};
+  const writers = logs.filter(f => f.kind === "changelog").map(f => f.path.slice(folder.length + 1).split("/")[1]);
+  const names = Array.from(new Set([...Object.keys(known), ...writers]))
+    .filter(id => id !== me && !((known[id]?.protocol ?? 0) >= PROTOCOL))
+    .map(id => known[id] ? `${known[id].name || id} (last seen ${String(known[id].lastSeen || "?").slice(0, 10)})` : id);
+  if (!names.length) return null;
+  return `The cloud folder is also used by an older version of ZotCloud, or by a computer that is not in the list: ${names.join(", ")}. ` +
+    "Older versions can overwrite the list of files, so it is not certain which ones are still in use. " +
+    "Nothing was removed. Update ZotCloud there and sync, then try again.";
+}
+
+/** Contents used by items of this computer, whatever the cloud list says. The Trash counts. */
+async function usedHere(connection: string): Promise<Set<string>> {
+  const libraryID = Zotero.Libraries.userLibraryID;
+  const synced = await FileState.allSynced(connection, libraryID);
+  const local = await FileState.allLocal(libraryID);
+  const used = new Set<string>();
+  for (const key of new Set([...synced.keys(), ...local.keys()])) {
+    if (!itemHere(key)) continue;
+    // The last known content; the one before an edit is an old version.
+    used.add((local.get(key) || synced.get(key))!.hash);
+  }
+  for (const entry of [...await PendingUploads.all(connection), ...await PendingDownloads.all(connection)]) {
+    if (entry.hash && itemHere(entry.itemKey)) used.add(entry.hash);
+  }
+  return used;
+}
+
+interface Unused {
+  /** No item of any device uses these contents. */
+  hashes: Set<string>;
+  /** Second copies of contents that are also elsewhere: path -> content. */
+  copies: Map<string, string>;
+}
+
+/**
+ * What nothing refers to: not this library, not any change log or snapshot,
+ * not the attachment list. An old version counts only while the file of the
+ * present version is certainly in the cloud.
+ */
+async function findUnused(
+  target: CloudTarget, folder: string, files: AttachmentManifest["files"], items: CloudItems,
+  isPresent: (path: string, size: number) => Promise<boolean>, only?: Set<string>,
+): Promise<Unused> {
+  const current = currentVersions(files);
+  const used = await usedHere(target.key);
+  for (const c of await FileState.conflicts()) { used.add(c.localHash); used.add(c.remoteHash); }
+  const hashes = new Set<string>();
+  const copies = new Map<string, string>();
+  const hasFile = (hash: string) => isPresent(`${folder}/${entryPath(hash, files[hash])}`, files[hash].size);
+  for (const hash of listable(files)) {
+    if (only && !only.has(hash)) continue;
+    const entry = files[hash];
+    for (const [path, at] of Object.entries(entry.oldPaths || {})) {
+      if (path !== entryPath(hash, entry) && allPaths(hash, entry).includes(path) && isDue(at) && await hasFile(hash)) {
+        copies.set(`${folder}/${path}`, hash);
+      }
+    }
+    if (used.has(hash) || items.hashes.has(hash)) continue;
+    const reason = reasonFor(files, hash, current);
+    if (reason === "item-removed") {
+      if (ownersOf(entry).some(key => itemHere(key) || items.items.get(key)?.exists)) continue;
+    } else if (reason === "old-version") {
+      const newer = ownersOf(entry).map(key => current.get(key)!);
+      if (!(await Promise.all(newer.map(async h => !isMarked(files[h]) && await hasFile(h)))).every(Boolean)) continue;
+    } else continue;
+    hashes.add(hash);
+  }
+  return { hashes, copies };
+}
+
+/** What may go now: unused, and marked long enough ago. */
+function duePaths(folder: string, files: AttachmentManifest["files"], unused: Unused): Set<string> {
+  const due = new Set(Array.from(unused.hashes).filter(hash => isDue(files[hash].cleanupAt)));
+  const copies = Array.from(unused.copies)
+    .filter(([path, hash]) => !isTaken(files, path.slice(folder.length + 1), hash)).map(([path]) => path);
+  return new Set([...pathsOf(folder, files, due), ...copies]);
+}
+
+async function unusedIn(target: CloudTarget, inventory: CloudInventory): Promise<Unused> {
+  const present = new Map(inventory.owned.map(f => [f.path, f.size]));
+  return findUnused(
+    target, inventory.folder, inventory.attachments.files,
+    await new CloudItems(target.provider).refresh(inventory.owned.filter(isLog)),
+    async (path, size) => present.get(path) === size,
+  );
 }
 
 /** Files of items erased from the library, and versions that were replaced. */
 export async function planCleanupTarget(target: CloudTarget): Promise<RemovalTargetPlan> {
   const inventory = await takeInventory(target);
-  const { files } = inventory.attachments;
+  const { folder, attachments: { files } } = inventory;
+  const blocker = cleanupBlocker(folder, inventory.manifest, inventory.owned.filter(isLog), target.attachmentSync.deviceId);
   const current = currentVersions(files);
-  const inConflict = new Set((await FileState.conflicts()).flatMap(c => [c.localHash, c.remoteHash]));
-  const hashes = listable(files).filter((hash) => {
-    if (inConflict.has(hash)) return false;
-    const reason = reasonFor(files, hash, current);
-    // An item in the Trash can still be restored.
-    if (reason === "item-removed") return !ownersOf(files[hash]).some(key => itemHere(key));
-    return reason === "old-version";
-  });
+  const unused = blocker ? { hashes: new Set<string>(), copies: new Map() } : await unusedIn(target, inventory);
+  const due = duePaths(folder, files, unused);
   return {
     key: target.key,
-    folder: inventory.folder,
+    folder,
     fingerprint: inventory.fingerprint,
-    files: hashes.map(hash => describe(inventory.folder, hash, files[hash], reasonFor(files, hash, current))),
-    remove: pathsOf(inventory, new Set(hashes)),
+    files: Array.from(unused.hashes).map((hash) => {
+      const { cleanupAt } = files[hash];
+      const until = cleanupAt ? Date.parse(cleanupAt) + CLEANUP_GRACE_MS : NaN;
+      return {
+        ...describe(folder, hash, files[hash], reasonFor(files, hash, current)),
+        ...(until ? { removableAt: new Date(until).toISOString() } : {}),
+      };
+    }),
+    remove: inventory.owned.map(f => f.path).filter(path => due.has(path)),
     foreign: inventory.foreign,
+    ...(blocker ? { blockers: [blocker] } : {}),
   };
 }
 
@@ -340,6 +511,65 @@ export interface RemovalResult {
   removed: string[];
   /** Still in the cloud, with the reason. */
   failed: Array<{ path: string; error: string }>;
+  /** Cleanup: files marked for a later one. */
+  marked?: { files: number; until: string };
+}
+
+/** Why a file must stay after all, asked right before each attempt to remove it. */
+type Check = (path: string) => Promise<string | null>;
+
+async function versionOf(provider: CloudProvider, path: string): Promise<string | null> {
+  try {
+    return (await provider.readVersioned(path)).version;
+  } catch (err) {
+    if (err instanceof NotFoundError) return null;
+    throw err;
+  }
+}
+
+/**
+ * Other devices do not stop while files are removed, and an interrupted
+ * operation may be resumed days later. What remains between this check and the
+ * request is covered by uploadAll(): nobody starts to use a marked file.
+ */
+function checkFor(target: CloudTarget, op: Operation): Check {
+  const { provider } = target;
+  const { folder, lists } = op.data;
+  if (op.kind === "delete") {
+    return async (path) => {
+      const paths: Array<[string, string | null | undefined]> = [
+        [`${folder}/${MANIFEST_PATH}`, lists?.attachments], [`${folder}/manifest.json`, lists?.manifest],
+      ];
+      // The lists themselves go last, one after the other.
+      const own = paths.filter(([list]) => list === path);
+      for (const [list, version] of own.length ? own : paths) {
+        if (await versionOf(provider, list) !== version) return "another computer used the cloud folder meanwhile; it was kept";
+      }
+      return null;
+    };
+  }
+  if (op.kind === "push") return async () => null; // replaced logs: nobody writes those again
+  const items = new CloudItems(provider);
+  const hashes = new Set(op.data.removeHashes);
+  return async (path) => {
+    const logs = await listLogs(provider, folder);
+    const devices = await readManifest(provider, folder);
+    const blocker = cleanupBlocker(folder, devices.manifest, logs, target.attachmentSync.deviceId);
+    if (blocker) return blocker;
+    await items.refresh(logs);
+    // Last, so that nothing comes between it and the request.
+    const { files } = (await target.attachmentSync.manifests.readRaw()).manifest;
+    const isPresent = async (file: string, size: number) => {
+      try {
+        return (await provider.getFileInfo(file)).size === size;
+      } catch (err) {
+        if (err instanceof NotFoundError) return false;
+        throw err;
+      }
+    };
+    const unused = await findUnused(target, folder, files, items, isPresent, hashes);
+    return duePaths(folder, files, unused).has(path) ? null : "it is in use again and was kept";
+  };
 }
 
 /**
@@ -349,6 +579,7 @@ export interface RemovalResult {
  */
 async function removeFiles(target: CloudTarget, op: Operation, token: CancelToken): Promise<RemovalResult> {
   const result: RemovalResult = { removed: [], failed: [] };
+  const check = checkFor(target, op);
   const now = new Map((await takeInventory(target)).owned.map(f => [f.path, f]));
   const remaining: OwnedFile[] = [];
   const kept: string[] = [];
@@ -374,8 +605,16 @@ async function removeFiles(target: CloudTarget, op: Operation, token: CancelToke
       }
     }
     try {
-      await withRetry(() => target.provider.delete(file.path), token);
-      result.removed.push(file.path);
+      const reason = await withRetry(async () => {
+        const inUse = await check(file.path);
+        if (inUse === null) await target.provider.delete(file.path);
+        return inUse;
+      }, token);
+      if (reason === null) result.removed.push(file.path);
+      else { // out of the journal too: resuming must not remove it either
+        kept.push(file.path);
+        result.failed.push({ path: file.path, error: reason });
+      }
     } catch (err) {
       remaining.push(file);
       if (err instanceof TransferCancelledError) stop = err;
@@ -402,14 +641,21 @@ async function removeFiles(target: CloudTarget, op: Operation, token: CancelToke
   }
 
   // Entries leave the manifest only after their files are really gone.
-  if (op.data.removeHashes.length && op.kind !== "delete") {
+  if (op.kind === "cleanup") {
     const deviceId = target.attachmentSync.deviceId;
     const at = new Date().toISOString();
     await target.attachmentSync.manifests.update((manifest) => {
       let changed = false;
+      for (const path of result.removed) {
+        for (const entry of Object.values(manifest.files)) {
+          changed = dropOldPath(entry, path.slice(op.data.folder.length + 1)) || changed;
+        }
+      }
       for (const hash of op.data.removeHashes) {
         const entry = manifest.files[hash];
-        if (!entry || after.has(`${op.data.folder}/${entryPath(hash, entry)}`)) continue;
+        // Somebody may have uploaded it again meanwhile, which takes the mark away.
+        if (!entry || !isDue(entry.cleanupAt)) continue;
+        if (allPaths(hash, entry).some(path => after.has(`${op.data.folder}/${path}`))) continue;
         manifest.purged = { ...manifest.purged, [hash]: { name: entry.originalName, at, by: deviceId } };
         delete manifest.files[hash];
         changed = true;
@@ -425,27 +671,31 @@ async function removeFiles(target: CloudTarget, op: Operation, token: CancelToke
 }
 
 /**
- * Mark entries as removed before their files go. An entry that changed since
- * the preview (it got a new owner, for instance) is left out, with its files.
+ * First phase of a removal: mark the entries with the time. One that changed
+ * since the preview (it got a new owner, for instance) is left out.
  */
-async function claimEntries(target: CloudTarget, inventory: CloudInventory, hashes: string[]): Promise<Set<string>> {
-  let claimed = new Set<string>();
+async function markEntries(
+  target: CloudTarget, inventory: CloudInventory, hashes: string[], removed = false,
+): Promise<number> {
+  let marked = 0;
   const at = new Date().toISOString();
   await target.attachmentSync.manifests.update(({ files }) => {
-    claimed = new Set();
-    let changed = false;
+    marked = 0;
     for (const hash of hashes) {
       const entry = files[hash];
       if (!entry || JSON.stringify(entry) !== JSON.stringify(inventory.attachments.files[hash])) continue;
-      claimed.add(hash);
-      if (entry.removedAt) continue;
-      entry.removedAt = at;
-      entry.removedBy = target.attachmentSync.deviceId;
-      changed = true;
+      if (entry.cleanupAt && !Number.isNaN(Date.parse(entry.cleanupAt))) continue;
+      entry.cleanupAt = at;
+      entry.cleanupBy = target.attachmentSync.deviceId;
+      if (removed && !entry.removedAt) {
+        entry.removedAt = at;
+        entry.removedBy = target.attachmentSync.deviceId;
+      }
+      marked++;
     }
-    return changed;
+    return marked > 0;
   });
-  return claimed;
+  return marked;
 }
 
 function ownedAt(inventory: CloudInventory, paths: string[]): OwnedFile[] {
@@ -474,18 +724,33 @@ export async function executeRemoval(
 ): Promise<RemovalResult> {
   const inventory = await takeInventory(target);
   assertUnchanged(inventory, plan.fingerprint);
-  let paths = plan.remove;
-  let hashes: string[] = [];
-  if (kind === "cleanup") {
-    const claimed = await claimEntries(target, inventory, plan.files.map(f => f.hash));
-    hashes = Array.from(claimed);
-    const allowed = new Set(pathsOf(inventory, claimed));
-    paths = plan.remove.filter(path => allowed.has(path));
+  if (kind === "delete") {
+    const op = await OperationJournal.begin(kind, target.key, {
+      folder: inventory.folder, created: [], remove: ownedAt(inventory, plan.remove), removeHashes: [],
+      lists: { attachments: inventory.attachmentsVersion, manifest: inventory.manifestVersion },
+    });
+    return withJournal(op, () => removeFiles(target, op, token));
   }
-  const op = await OperationJournal.begin(kind, target.key, {
-    folder: inventory.folder, created: [], remove: ownedAt(inventory, paths), removeHashes: hashes,
-  });
-  return withJournal(op, () => removeFiles(target, op, token));
+
+  const { folder, attachments: { files } } = inventory;
+  const blocker = cleanupBlocker(folder, inventory.manifest, inventory.owned.filter(isLog), target.attachmentSync.deviceId);
+  if (blocker) throw new Error(blocker);
+  // The library may have changed since the preview, for instance by a sync.
+  const unused = await unusedIn(target, inventory);
+  const approved = plan.files.map(f => f.hash).filter(hash => unused.hashes.has(hash));
+  const due = duePaths(folder, files, unused);
+  const paths = plan.remove.filter(path => due.has(path));
+  const marked = await markEntries(target, inventory, approved);
+  let result: RemovalResult = { removed: [], failed: [] };
+  if (paths.length) {
+    const op = await OperationJournal.begin(kind, target.key, {
+      folder, created: [], remove: ownedAt(inventory, paths),
+      removeHashes: [...approved.filter(hash => isDue(files[hash].cleanupAt)), ...unused.copies.values()],
+    });
+    result = await withJournal(op, () => removeFiles(target, op, token));
+  }
+  if (marked) result.marked = { files: marked, until: new Date(Date.now() + CLEANUP_GRACE_MS).toISOString() };
+  return result;
 }
 
 // --- Push ---
@@ -558,9 +823,8 @@ export async function executePush(
     // 4. Only now the old state goes.
     op.phase = "removing";
     if (approved.deleteAttachments?.length) {
-      const claimed = await claimEntries(target, before, approved.deleteAttachments.map(f => f.hash));
-      op.data.removeHashes = Array.from(claimed);
-      op.data.remove.push(...ownedAt(before, pathsOf(before, claimed)));
+      // Another device may be about to use them: a later cleanup removes them.
+      await markEntries(target, before, approved.deleteAttachments.map(f => f.hash), true);
     }
     await OperationJournal.save(op);
   } catch (err) {
