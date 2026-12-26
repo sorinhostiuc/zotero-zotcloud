@@ -1,5 +1,5 @@
 import { ChangeEvent, EventVersions, Sibling } from "./types";
-import { EntityType, Fields, fromData, isEmpty, ParsedData, sameValue } from "./entity";
+import { EntityType, Fields, fromData, isEmpty, isInternal, ParsedData, sameValue } from "./entity";
 
 /**
  * What this device knows about one entity: the last synced state plus its own
@@ -235,6 +235,65 @@ export function merge(mine: EntityState, theirs: EntityState): EntityState {
   return normalize(out);
 }
 
+/**
+ * Two copies of a group come from zotero.org, which also brings them together
+ * again. Values nobody edited are therefore no conflict there: an edit replaces
+ * them, and two different ones stay as they are. Returns the versions to merge;
+ * `replaced` collects values of `mine` the other device had never seen.
+ */
+export function alignGroupCopies(mine: EntityState, theirs: EntityState, replaced: Fields): [EntityState, EntityState] {
+  const a = clone(mine), b = clone(theirs);
+  for (const name of new Set([mine, theirs].flatMap(state => [...Object.keys(state.f), ...Object.keys(state.s)]))) {
+    if (name === DEFAULT || isInternal(name) || sameValue(mine.f[name], theirs.f[name])) continue;
+    const at = stampFor(mine, name), from = stampFor(theirs, name);
+    if (at === BASELINE && from === BASELINE) {
+      if (isEmpty(mine.f[name])) delete b.f[name];
+      else b.f[name] = mine.f[name];
+    } else if (from === BASELINE && name in mine.s) noteReplaced(a, name, theirs.f[name]);
+    // Without a stamp of its own it only says that the whole item was recorded.
+    else if (at === BASELINE && name in theirs.s && !theirs.o?.[name]?.includes(hashValue(mine.f[name]))) {
+      if (isEmpty(theirs.f[name]) && settlesItself(name)) continue;
+      noteReplaced(b, name, mine.f[name]);
+      if (!isEmpty(mine.f[name]) && !settlesItself(name)) replaced[name] = mine.f[name];
+    }
+  }
+  return [a, b];
+}
+
+/**
+ * The sync state was lost. `seen` is what this device is known to have received
+ * or sent, so where the library has something else, it was edited here and may
+ * be unsent, unless `cloud` names it as a version that came after the seen one. Marked as such, the user is asked instead of getting the cloud's
+ * value back. A tag or collection that is missing is not enough to say it was
+ * removed. Null if nothing had to be marked.
+ *
+ * The stamps are of another "device" (see ownerOf): the library may also come
+ * from a backup, so they do not claim to know this device's own later edits.
+ */
+export function markEditedSince(state: EntityState, seen: EntityState, cloud: EntityState, deviceId: string, seq: number): EntityState | null {
+  const out = clone(state);
+  const device = deviceId + REBUILT;
+  let marked = false;
+  const age = (name: string, value: any) => (cloud.o?.[name] || []).indexOf(hashValue(value));
+  for (const name of new Set([...Object.keys(state.f), ...Object.keys(seen.f)])) {
+    if (settlesItself(name) || stampFor(state, name) !== BASELINE) continue;
+    if (elements(seen, name).some(e => equivalent(name, e.v, state.f[name]))) continue;
+    if (age(name, seen.f[name]) >= 0 && age(name, state.f[name]) > age(name, seen.f[name])) continue;
+    out.s[name] = stampOf(device, seq);
+    out.v[device] = seq;
+    marked = true;
+  }
+  return marked ? normalize(out) : null;
+}
+
+const REBUILT = "~";
+/** The device that a stamp belongs to. */
+export const ownerOf = (device: string): string => device.endsWith(REBUILT) ? device.slice(0, -1) : device;
+
+/** Nobody has edited it since it was first seen. */
+export const isUntouched = (state: EntityState): boolean =>
+  stampFor(state, DEFAULT) === BASELINE && Object.values(state.s).every(stamp => stamp === BASELINE);
+
 // --- Local edits ---
 
 /** Values that show the user worked on the entity, not just filed it. */
@@ -272,6 +331,12 @@ export function edit(state: EntityState, changes: Fields, deviceId: string, seq:
 
 export function newState(f: Fields, deviceId: string, seq: number): EntityState {
   return normalize({ f: { ...f }, s: { [DEFAULT]: stampOf(deviceId, seq) }, v: { [deviceId]: seq } });
+}
+
+/** Has `after` replaced an unedited value of `theirs` that `before` had not heard of? */
+export function replacedBaselines(before: EntityState, theirs: EntityState, after: EntityState): boolean {
+  return [...new Set([...Object.keys(theirs.f), ...Object.keys(theirs.x || {})])].some(name => name !== DEFAULT &&
+    elements(theirs, name).some(e => e.s === BASELINE && !includes(before, name, e) && includes(after, name, e)));
 }
 
 /** The user decided: `value` replaces all versions known here. */

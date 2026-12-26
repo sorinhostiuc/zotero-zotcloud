@@ -1,4 +1,5 @@
 import { ChangeEventData } from "./types";
+import { isUnloaded } from "./library-data";
 import { getPref } from "../utils/prefs";
 
 /**
@@ -82,8 +83,9 @@ export function findObject(ref: EntityRef, libraryID: number): any {
   return container(ref.type).getByLibraryAndKey(libraryID, ref.key) || null;
 }
 
-export function objectByID(type: EntityType, id: number): any {
-  return container(type).get(id) || null;
+/** Also of an object whose library is not loaded yet. */
+export function identityOf(type: EntityType, id: number): { libraryID: number; key: string } | null {
+  return container(type).getLibraryAndKeyFromID(id) || null;
 }
 
 /** Notes and annotations can be excluded in Settings. */
@@ -131,7 +133,9 @@ function readItem(item: any, f: Fields): void {
     try {
       const value = item.getField(name);
       if (!isEmpty(value)) f[`f:${name}`] = String(value);
-    } catch { /* not readable for this item */ }
+    } catch (err) {
+      if (isUnloaded(err)) throw err; // else: not readable for this item
+    }
   }
   const attachment = item.isAttachment();
   const note = item.isNote?.();

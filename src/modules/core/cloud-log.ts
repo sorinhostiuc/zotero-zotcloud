@@ -2,8 +2,10 @@ import { breathe } from "../../utils/breathe";
 import { ChangeEvent, CloudManifest, FileMetadata } from "./types";
 import { EntityRef, EntityType, Fields, fromData, isSyncable, libOf, libraryIDOf, OBJECT_KEY, parseRef, refId, toData } from "./entity";
 import { MANIFEST_PATH } from "./attachment-manifest";
+import { salvageManifest } from "./manifest-repair";
+import { transferMonitor } from "./transfer-monitor";
 import { PROTOCOL } from "./cloud-plan";
-import { conflictsOf, EntityState, isGone, parseStamp, stateOf } from "./conflict-resolver";
+import { conflictsOf, EntityState, hashValue, isGone, parseStamp, stateOf } from "./conflict-resolver";
 import { Incoming, mergeIncoming, Replica, UpgradeInfo } from "./replica";
 import { StateManager } from "./state-manager";
 import { PendingEntity, SyncStore } from "./sync-store";
@@ -11,6 +13,7 @@ import { EncryptedDataError } from "../crypto/errors";
 import { CloudProvider } from "../providers/provider";
 import { log, logError } from "../utils/logger";
 import { ConflictError } from "../utils/errors";
+import { tr } from "../utils/l10n";
 import { getPref } from "../utils/prefs";
 import { errorMessage, isNotFoundError, runPool } from "../utils/transfer";
 import { generateUUID } from "../utils/uuid";
@@ -73,6 +76,8 @@ type LogKind = "json" | "trash" | "group";
 
 const EVENTS_PER_FILE = 1000; // read by 0.1.11 in one go
 const PARALLEL_READS = 6;
+/** A file that is still being written looks like one that was cut off. */
+export const manifestRepair = { wait: 5000 };
 const COMPACT_AT = 100;
 const COMPACT_DAILY_AT = 20;
 const TYPES = new Set(["item", "collection", "search"]);
@@ -130,8 +135,62 @@ export class CloudLog {
       manifest = await this.readJSON(remote, `${remote.folder}/manifest.json`);
     } catch (err) {
       if (isNotFoundError(err)) return null;
+      if (err instanceof DamagedFileError) return this.repairManifest(remote, err);
       throw err;
     }
+    return this.checked(manifest);
+  }
+
+  /**
+   * manifest.json ends too early (G-19). Without it no computer can sync, so
+   * write a complete one: the values that are whole, and the change logs for
+   * the rest. Devices that are missing add themselves at their next sync and
+   * count as old ones until then, which only costs a few extra files. The
+   * damaged file is copied first, and replaced only if it is still the same.
+   */
+  private async repairManifest(remote: Remote, damage: Error): Promise<CloudManifest> {
+    const path = `${remote.folder}/manifest.json`;
+    const decode = (data: ArrayBuffer) => new TextDecoder().decode(data);
+    const first = await remote.provider.readVersioned(path);
+    if (!salvageManifest(decode(first.data))) throw damage;
+    await new Promise(resolve => setTimeout(resolve, manifestRepair.wait));
+    const { data, version } = await remote.provider.readVersioned(path);
+    const text = decode(data);
+    if (decode(first.data) !== text) throw damage; // somebody is writing it
+    try {
+      return this.checked(JSON.parse(text)); // repaired by another computer
+    } catch { /* still damaged */ }
+    const salvaged = salvageManifest(text)!;
+
+    const copy = `${remote.folder}/manifest.damaged-${hashValue(text)}.json`;
+    await remote.provider.upload(copy, data);
+    if (decode(await remote.provider.download(copy)) !== text) throw new Error(`${copy} could not be written. Nothing was changed`);
+
+    const object = (value: any) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
+    const manifest: CloudManifest = {
+      ...this.newManifest(), ...salvaged, devices: object(salvaged.devices), vectorClock: { ...object(salvaged.vectorClock) },
+      lastModified: new Date().toISOString(),
+    };
+    for (const [id, device] of Object.entries(manifest.devices)) if (!object(device).name) delete manifest.devices[id];
+    const newest = new Map<string, LogFile>();
+    for (const file of await this.logFiles(remote, manifest, true)) if (file.name.endsWith(".json")) newest.set(file.device, file);
+    for (const [device, file] of newest) {
+      const events = await this.readJSON(remote, file.path).catch((err) => {
+        if (err instanceof DamagedFileError || isNotFoundError(err)) return [];
+        throw err;
+      });
+      for (const event of Array.isArray(events) ? events : []) {
+        manifest.vectorClock[device] = Math.max(manifest.vectorClock[device] || 0, Number(event?.vectorClock?.[device]) || 0);
+      }
+    }
+    try {
+      await remote.provider.writeVersioned(path, JSON.stringify(manifest, null, 2), version);
+    } catch (err) {
+      if (!(err instanceof ConflictError)) throw err;
+      return this.checked(await this.readJSON(remote, path)); // another computer was faster
+    }
+    log(`${path} was incomplete and has been written again; the old content is in ${copy}`);
+    transferMonitor.notice(`manifest:${remote.key}`, tr("zotcloud-notice-manifest-repaired", { connection: remote.key, file: copy }), true);
     return this.checked(manifest);
   }
 
@@ -185,6 +244,10 @@ export class CloudLog {
         version = read.version;
         manifest = this.checked(this.parse(path, read.data));
       } catch (err) {
+        if (err instanceof DamagedFileError) {
+          await this.repairManifest(remote, err);
+          if (attempt < 4) continue;
+        }
         if (!isNotFoundError(err)) throw err;
       }
       if (!manifest && !options.create) throw new Error(`${path} is missing`);
@@ -211,15 +274,13 @@ export class CloudLog {
     }
   }
 
-  /** The manifest with this device's present state in it; other entries stay as they are. */
-  withOwnEntry(previous: CloudManifest | null, published: number, itemCount?: number): CloudManifest {
-    const now = new Date().toISOString();
-    const manifest: CloudManifest = previous || {
+  private newManifest(): CloudManifest {
+    return {
       version: "1.0",
       schemaVersion: 1,
       libraryName: "My Zotero Library",
       libraryID: Zotero.Libraries.userLibraryID || 1,
-      createdAt: now,
+      createdAt: new Date().toISOString(),
       lastModified: "",
       devices: {},
       vectorClock: {},
@@ -227,6 +288,12 @@ export class CloudLog {
       totalAttachments: 0,
       snapshotInterval: this.snapshotInterval(),
     };
+  }
+
+  /** The manifest with this device's present state in it; other entries stay as they are. */
+  withOwnEntry(previous: CloudManifest | null, published: number, itemCount?: number): CloudManifest {
+    const now = new Date().toISOString();
+    const manifest: CloudManifest = previous || this.newManifest();
     manifest.devices = {
       ...manifest.devices,
       [this.me]: {
@@ -318,7 +385,10 @@ export class CloudLog {
       if (!(err instanceof DamagedFileError || err instanceof EncryptedDataError)) incomplete = true;
     };
     const files: string[] = [];
-    const logs = await this.logFiles(remote, manifest, all);
+    // After a loss of the database (see Replica.open) this device's own files are
+    // news to it as well; one may be missing from the first listing.
+    const own = all || !!await this.store.getMeta(`own:${remote.key}`);
+    const logs = await this.logFiles(remote, manifest, own);
     const snapshots = (await this.list(remote, `${remote.folder}/snapshots`))
       .filter(f => !f.isDirectory && /^\d+\.json$/.test(f.name))
       .sort((a, b) => fileTime(b.name) - fileTime(a.name)); // newest first
@@ -359,7 +429,7 @@ export class CloudLog {
       }
       const owner = String(meta?.deviceId || "");
       if (!owner) continue;
-      if (owners.has(owner) || (!all && owner === this.me)) { files.push(name); continue; }
+      if (owners.has(owner) || (!own && owner === this.me)) { files.push(name); continue; }
       owners.add(owner);
       const covered = !all && !!meta.batches && !!meta.previous && applied.has(snapshotMark(meta.previous)) &&
         meta.batches.every(batch => applied.has(`log/${owner}/${batch}`));
@@ -595,6 +665,9 @@ export class CloudLog {
         const name = `${await this.nextFileTime(remote)}-${Math.random().toString(36).slice(2, 8)}.${extension}`;
         await remote.provider.upload(`${dir}/${name}`, JSON.stringify(events));
         await this.store.published(remote.key, part);
+        if (await this.store.getMeta(`own:${remote.key}`)) {
+          await this.store.markApplied(remote.key, [mark({ device: this.me, name, path: "" })]);
+        }
         sent += part.length;
         log(`Published ${name} (${part.length} changes)`);
       }

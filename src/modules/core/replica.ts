@@ -2,18 +2,20 @@ import { breathe } from "../../utils/breathe";
 import { ChangeEvent, ConflictChoice, ConflictField, ConflictRecord, ConflictSide } from "./types";
 import {
   createObject, EntityRef, EntityType, Fields, findObject, fromData, isEmpty, isInternal, isSyncable, libOf,
-  libraryIDOf, OBJECT_KEY, objectByID, parseRef, readObject, readWritten, refId, sameValue, writeObject,
+  libraryIDOf, OBJECT_KEY, identityOf, parseRef, readObject, readWritten, refId, sameValue, writeObject,
 } from "./entity";
 import {
-  BASELINE, baselineState, conflictsOf, decide, edit, EntityState, hasOurEdits, isGone, localChanges, merge, mergeLegacy, newState,
-  oursGone, parseStamp, sharedForm, stampFor, withLibrary,
+  alignGroupCopies, BASELINE, baselineState, conflictsOf, decide, edit, EntityState, hasOurEdits, isGone, isUntouched, localChanges, markEditedSince, merge, mergeLegacy, newState,
+  oursGone, ownerOf, parseStamp, replacedBaselines, sharedForm, stampFor, withLibrary,
 } from "./conflict-resolver";
 import { ChangeLog } from "./change-log";
+import { loadLibraries, loadLibrary } from "./library-data";
 import { PendingDownloads } from "./pending-downloads";
 import { StateManager } from "./state-manager";
 import { SyncStore } from "./sync-store";
 import { transferMonitor } from "./transfer-monitor";
 import { log, logError } from "../utils/logger";
+import { tr } from "../utils/l10n";
 import { getPref } from "../utils/prefs";
 import { errorMessage } from "../utils/transfer";
 import { generateUUID } from "../utils/uuid";
@@ -36,6 +38,8 @@ export interface ApplyOptions {
   cloudWins?: boolean;
   /** First contact with this folder: nobody has seen this library before. */
   joining?: boolean;
+  /** The local sync state was lost, see markEditedSince(). */
+  rebuild?: boolean;
   /** Create again what the library lacks, unless it was deleted. */
   restore?: boolean;
 }
@@ -75,7 +79,11 @@ export function mergeIncoming(
       if (state && !joining) continue;
       state = state ? merge(state, baselineState(item.fields)) : baselineState(item.fields);
       baseline = item;
-    } else if (item.kind === "state") state = state ? merge(state, item.state) : item.state;
+    } else if (item.kind === "state") {
+      if (!state) state = item.state;
+      else if (ref.lib !== "u" && device) state = merge(...alignGroupCopies(state, item.state, replaced));
+      else state = merge(state, item.state);
+    }
     else {
       // The snapshot already contains older edits. A deletion it does not know
       // about still counts if nothing happened to the item afterwards.
@@ -88,6 +96,9 @@ export function mergeIncoming(
   }
   return state;
 }
+
+/** Kept outside zotcloud.sqlite, to notice when that file is gone. */
+const STORE_PREF = "extensions.zotcloud.storeCreated";
 
 /**
  * This device's copy of the synced library: turns local edits into versions,
@@ -108,14 +119,24 @@ export class Replica {
   /** This start is the first one after an upgrade. */
   private upgraded = false;
   private conflictsChanged = true;
+  /** A reported edit could not be recorded; Zotero's own dates tell which. */
+  private missed = false;
+  /** Erased objects that could not be recorded. Nothing else tells of them. */
+  private unrecorded = new Set<string>();
 
   constructor(private stateManager: StateManager) {}
 
   /** Open the store; on the first start after an upgrade, set it up. */
   init(): Promise<void> {
     if (!this.opening) {
-      this.opening = this.open().then(() => { this.ready = true; });
-      this.opening.catch(() => { this.opening = null; }); // try again next time
+      this.opening = this.open().then(() => {
+        this.ready = true;
+        transferMonitor.clearNotice("library");
+      });
+      this.opening.catch((err) => {
+        this.opening = null; // try again next time
+        transferMonitor.notice("library", tr("zotcloud-notice-library", { error: errorMessage(err) }));
+      });
     }
     return this.opening;
   }
@@ -129,7 +150,9 @@ export class Replica {
 
   /** Wait until edits already reported by Zotero have been recorded. */
   async settled(): Promise<void> {
-    await this.exclusive(async () => {});
+    await this.exclusive(async () => {
+      if (this.missed || this.unrecorded.size) await this.captureMissed();
+    });
   }
 
   private exclusive<T>(action: () => Promise<T>): Promise<T> {
@@ -150,7 +173,23 @@ export class Replica {
     const newest = await ChangeLog.newestTimestamp();
     const seeded = await this.store.getMeta<number>("seeded");
     if (seeded === undefined) {
-      if (this.targets.size) await this.upgrade();
+      if (Zotero.Prefs.get(STORE_PREF)) {
+        // Not a first start: the database was deleted or damaged. Nobody knows
+        // any more what is unsent, so no connection counts as joined and the
+        // next sync compares the library with the whole cloud.
+        log("zotcloud.sqlite is missing, comparing everything with the cloud");
+        for (const conn of this.targets) {
+          await this.store.setMeta(`rebuild:${conn}`, true);
+          await this.store.setMeta(`own:${conn}`, true);
+        }
+        if (this.targets.size) transferMonitor.notice("rebuilt", tr("zotcloud-notice-rebuilt"), true);
+      } else if (this.targets.size) {
+        const interrupted = await this.store.getMeta<number>("firstStart");
+        if (interrupted === undefined) await this.store.setMeta("firstStart", Date.now());
+        await this.upgrade();
+        // An earlier attempt failed. What was edited since is in the library, but not in the old log.
+        if (interrupted !== undefined) await this.captureSince(interrupted, true);
+      }
       await this.store.setMeta("seeded", newest);
     } else if (newest > seeded) {
       // An older version ran in between and logged edits only in its own table.
@@ -159,6 +198,7 @@ export class Replica {
       await this.store.setMeta("seeded", newest);
     }
     await this.captureMissed();
+    Zotero.Prefs.set(STORE_PREF, true);
   }
 
   /**
@@ -168,20 +208,29 @@ export class Replica {
   private async captureMissed(): Promise<void> {
     const now = Date.now();
     const since = await this.store.getMeta<number>("checked");
-    if (since && this.targets.size) {
-      const from = new Date(since - 60000).toISOString().slice(0, 19).replace("T", " ");
-      for (const [type, table, column] of [["collection", "collections", "collectionID"], ["item", "items", "itemID"]] as const) {
-        const rows = await Zotero.DB.queryAsync(`SELECT ${column} AS id FROM ${table} WHERE clientDateModified >= ?`, [from]) || [];
-        // Subcollections go to the Trash with their parent, but keep their date.
-        if (type === "collection") rows.push(...await Zotero.DB.queryAsync("SELECT collectionID AS id FROM deletedCollections") || []);
-        const ids = [...new Set<number>(rows.map((row: any) => Number(row.id)))];
-        for (let i = 0; i < ids.length; i += BATCH) {
-          await this.captureNow(this.refsOf(type, ids.slice(i, i + BATCH)), this.changed);
-          await new Promise(resolve => setTimeout(resolve, 0));
-        }
+    if (since && this.targets.size) await this.captureSince(since - 60000);
+    const erased = new Set([...this.unrecorded, ...await this.store.getMeta<string[]>("unrecorded") || []]);
+    if (erased.size) {
+      await this.captureNow([...erased].map(parseRef), this.erased);
+      await this.store.setMeta("unrecorded", []);
+      for (const id of erased) this.unrecorded.delete(id);
+    }
+    this.missed = false;
+    await this.store.setMeta("checked", now);
+  }
+
+  private async captureSince(time: number, early = false): Promise<void> {
+    const from = new Date(time).toISOString().slice(0, 19).replace("T", " ");
+    for (const [type, table, column] of [["collection", "collections", "collectionID"], ["item", "items", "itemID"]] as const) {
+      const rows = await Zotero.DB.queryAsync(`SELECT ${column} AS id FROM ${table} WHERE clientDateModified >= ?`, [from]) || [];
+      // Subcollections go to the Trash with their parent, but keep their date.
+      if (type === "collection" && !early) rows.push(...await Zotero.DB.queryAsync("SELECT collectionID AS id FROM deletedCollections") || []);
+      const ids = [...new Set<number>(rows.map((row: any) => Number(row.id)))];
+      for (let i = 0; i < ids.length; i += BATCH) {
+        await this.captureNow(this.refsOf(type, ids.slice(i, i + BATCH)), this.changed, early);
+        await new Promise(resolve => setTimeout(resolve, 0));
       }
     }
-    await this.store.setMeta("checked", now);
   }
 
   /**
@@ -291,33 +340,54 @@ export class Replica {
 
   // --- Local edits ---
 
-  /** Visit every synced object of My Library, leaving time for the interface. */
+  /**
+   * Visit every synced object of My Library and of the groups that can be
+   * edited here, leaving time for the interface.
+   * Throws if one could not be read: the caller must not go on as if the rest
+   * were the whole library.
+   */
   private async forEachObject(visit: (id: string, obj: any, current: Fields) => void): Promise<void> {
-    const libraryID = Zotero.Libraries.userLibraryID;
     const Z = Zotero as any;
-    const groups: Array<[EntityType, any[]]> = [
-      ["collection", Zotero.Collections.getByLibrary(libraryID, true, true)],
-      ["search", Z.Searches?.getByLibrary?.(libraryID) || []],
-      ["item", await Zotero.Items.getAll(libraryID, false, true)],
-    ];
+    const groups: Array<{ libraryID: number; editable: boolean }> = Z.Groups?.getAll?.() || [];
+    const unreadable: string[] = [];
     let count = 0;
-    for (const [type, objects] of groups) {
-      for (const obj of objects) {
+    for (const libraryID of [Zotero.Libraries.userLibraryID, ...groups.filter(g => g.editable).map(g => g.libraryID)]) {
+      const lib = libOf(libraryID);
+      if (!lib) continue;
+      await loadLibrary(libraryID);
+      const objects: Array<[EntityType, any]> = [
+        ...Zotero.Collections.getByLibrary(libraryID, true, true).map((obj: any): [EntityType, any] => ["collection", obj]),
+        ...(Z.Searches?.getByLibrary?.(libraryID) || []).map((obj: any): [EntityType, any] => ["search", obj]),
+        ...(await Zotero.Items.getAll(libraryID, false, true)).map((obj: any): [EntityType, any] => ["item", obj]),
+      ];
+      for (const [type, obj] of objects) {
+        let current: Fields | undefined;
         try {
-          visit(refId({ lib: "u", type, key: obj.key }), obj, readObject(type, obj));
-        } catch (err) {
-          logError(`Could not read ${type} ${obj?.key}`, err);
+          current = readObject(type, obj);
+        } catch {
+          try {
+            await obj.loadAllData?.(true);
+            current = readObject(type, obj);
+          } catch (err) {
+            logError(`Could not read ${type} ${obj?.key}`, err);
+            unreadable.push(`${type} ${obj?.key}: ${errorMessage(err)}`);
+          }
         }
+        if (current) visit(refId({ lib, type, key: obj.key }), obj, current);
         if (++count % BATCH === 0) await this.store.flush();
         await breathe();
       }
     }
     await this.store.flush();
+    if (unreadable.length) {
+      throw new Error(tr("zotcloud-error-unreadable", { count: unreadable.length, names: unreadable.slice(0, 3).join("; ") }));
+    }
   }
 
   /**
    * Compare the whole library with the sync state. Objects without a state
-   * become part of it as they are; differences are recorded as edits.
+   * become part of it as they are; differences are recorded as edits. What is
+   * in a group is not sent, only what somebody changes there.
    * An object missing here is never taken for a deletion.
    */
   async scanLibrary(): Promise<void> {
@@ -328,7 +398,7 @@ export class Replica {
         const state = states.get(id);
         if (!state) {
           this.store.put(id, baselineState(current));
-          this.store.enqueue(id, this.targets);
+          if (parseRef(id).lib === "u") this.store.enqueue(id, this.targets);
           return;
         }
         const changes = localChanges(state, current);
@@ -345,13 +415,24 @@ export class Replica {
   }
 
   private refsOf(type: EntityType, ids: number[]): EntityRef[] {
-    const objects = ids.map(id => objectByID(type, id)).filter(obj => obj && !obj.isFeedItem);
-    // Zotero moves subcollections to the Trash along, without reporting them.
-    const all = new Set(objects.flatMap(obj => type === "collection" && obj.deleted ? [obj, ...subcollections(obj)] : [obj]));
-    return [...all].flatMap(obj => {
-      const lib = libOf(obj.libraryID);
-      return lib ? [{ lib, type, key: obj.key }] : [];
+    return ids.flatMap((id) => {
+      const known = identityOf(type, id);
+      const lib = known && libOf(known.libraryID);
+      return lib ? [{ lib, type, key: known.key }] : [];
     });
+  }
+
+  /** Zotero moves subcollections to the Trash along, without reporting them. */
+  private withTrashedAlong(refs: EntityRef[]): EntityRef[] {
+    const all = new Map(refs.map(ref => [refId(ref), ref]));
+    for (const ref of refs) {
+      if (ref.type !== "collection") continue;
+      const libraryID = libraryIDOf(ref.lib);
+      const obj = libraryID === null ? null : findObject(ref, libraryID);
+      if (!obj?.deleted) continue;
+      for (const { key } of subcollections(obj)) all.set(refId({ ...ref, key }), { ...ref, key });
+    }
+    return [...all.values()];
   }
 
   /** The new version of an object, or null if nothing that is synced changed. */
@@ -366,15 +447,27 @@ export class Replica {
     return changes && edit(state, changes, this.me, this.stateManager.nextSeq());
   };
 
-  captureErased(objects: Array<{ type: EntityType; libraryID: number; key: string }>): Promise<number> {
-    return this.capture(() => objects.flatMap(({ type, libraryID, key }) => {
+  async captureErased(objects: Array<{ type: EntityType; libraryID: number; key: string }>): Promise<number> {
+    const refs = objects.flatMap(({ type, libraryID, key }) => {
       const lib = libOf(libraryID);
       return lib && key ? [{ lib, type, key }] : [];
-    }), (_ref, state) => {
-      if (state?.f.erased) return null;
-      return edit(state || baselineState({}), { deleted: true, erased: true }, this.me, this.stateManager.nextSeq());
     });
+    try {
+      return await this.capture(() => refs, this.erased);
+    } catch (err) {
+      for (const ref of refs) this.unrecorded.add(refId(ref));
+      try {
+        const before = await this.store.getMeta<string[]>("unrecorded") || [];
+        await this.store.setMeta("unrecorded", [...new Set([...before, ...this.unrecorded])]);
+      } catch { /* the database itself is the problem: kept in memory */ }
+      throw err;
+    }
   }
+
+  private erased = (_ref: EntityRef, state?: EntityState): EntityState | null => {
+    if (state?.f.erased) return null;
+    return edit(state || baselineState({}), { deleted: true, erased: true }, this.me, this.stateManager.nextSeq());
+  };
 
   private async capture(
     find: () => EntityRef[], update: (ref: EntityRef, state?: EntityState) => EntityState | null,
@@ -383,13 +476,20 @@ export class Replica {
     if (!this.targets.size) return 0;
     const early = !this.ready;
     const refs = find();
-    await this.init();
-    return this.exclusive(() => this.captureNow(refs, update, early && this.upgraded));
+    try {
+      await this.init();
+      return await this.exclusive(() => this.captureNow(refs, update, early && this.upgraded));
+    } catch (err) {
+      this.missed = true;
+      throw err;
+    }
   }
 
   private async captureNow(
     refs: EntityRef[], update: (ref: EntityRef, state?: EntityState) => EntityState | null, early = false,
   ): Promise<number> {
+    await loadLibraries(refs.map(ref => libraryIDOf(ref.lib)));
+    refs = this.withTrashedAlong(refs);
     const states = await this.store.getMany(refs.map(refId));
     let changed = 0;
     for (const ref of refs) {
@@ -427,6 +527,7 @@ export class Replica {
   ): Promise<ApplyReport> {
     const report: ApplyReport = { applied: 0, failed: [] };
     await breathe();
+    await loadLibraries([...incoming.keys()].map(id => libraryIDOf(parseRef(id).lib)));
     const ids = this.order(incoming);
     const queued = new Set(conn ? await this.store.queuedIds(conn) : []);
     for (let i = 0; i < ids.length; i += BATCH) {
@@ -522,9 +623,6 @@ export class Replica {
     const ref = parseRef(id);
     const libraryID = libraryIDOf(ref.lib);
     if (libraryID === null) return null; // a group this device does not have
-    const Z = Zotero as any;
-    if (ref.lib !== "u") await Z.Libraries.get(libraryID).waitForDataLoad?.("item");
-
     const known = await this.store.get(id);
     const hidden = await this.workBelow(ref, libraryID, incoming);
 
@@ -543,6 +641,14 @@ export class Replica {
         }
       }
     }
+    if (options.rebuild && obj && state) {
+      const seen = mergeIncoming(undefined, incoming.filter(item => this.hadSeen(item)), ref, "");
+      const marked = seen && markEditedSince(state, seen, mergeIncoming(undefined, incoming, ref, "")!, this.me, this.stateManager.nextSeq());
+      if (marked) {
+        state = marked;
+        edited = true;
+      }
+    }
     // Only for a deletion that would take effect now, not one seen before.
     if (hidden && state && !state.f.deleted && mergeIncoming(state, incoming, ref, this.me, options.joining)?.f.deleted) {
       state = edit(state, { deleted: undefined }, this.me, this.stateManager.nextSeq());
@@ -557,7 +663,11 @@ export class Replica {
     this.stateManager.raiseSeq(next.v[this.me] || 0); // after restoring an old profile
     if (options.cloudWins) next = await this.preferCloud(ref, before, next, incoming);
     const changed = !before || sharedForm(before) !== sharedForm(next);
-    if (!changed && !edited && known && incoming.length && (obj || next.f.deleted) && !options.cloudWins) {
+    // The other device holds a first value that was replaced here long ago. It
+    // cannot know that, and would ask the user.
+    const settled = !!before && !options.cloudWins &&
+      incoming.some(item => item.kind === "state" && replacedBaselines(before, item.state, next!));
+    if (!changed && !edited && !settled && known && incoming.length && (obj || next.f.deleted) && !options.cloudWins) {
       if (conn && queued.has(id) && this.isWhatTheCloudHas(ref, next, incoming)) await this.store.dequeue(id, conn);
       // Another device still shows a conflict that is settled here.
       const theirs = options.peers && conn && !conflictsOf(next) ? incoming.filter(item => item.kind === "state") : [];
@@ -611,20 +721,32 @@ export class Replica {
     }
 
     this.store.put(id, next, waiting);
-    if (changed || edited) {
+    if (changed || edited || settled) {
       this.store.enqueue(id, [...this.targets].filter(target => target !== conn));
       // An old device's edit next to ours can be judged differently elsewhere,
       // depending on what came first. Exchanging the results ends that.
       const revived = options.legacyPeers && changed && next.f.erased && !isGone(next);
       const judged = options.peers && changed && (incoming.some(item => item.kind === "event") ? hasOurEdits(next)
         : !!next.c && !this.isWhatTheCloudHas(ref, next, incoming));
-      if (conn && (edited || judged || revived || options.cloudWins && changed || options.legacyPeers && this.differsForOldPeers(ref, next, incoming))) {
+      if (conn && (edited || settled || judged || revived || options.cloudWins && changed || options.legacyPeers && this.differsForOldPeers(ref, next, incoming))) {
         this.store.enqueue(id, [conn]);
       } else if (conn && queued.has(id) && this.isWhatTheCloudHas(ref, next, incoming)) await this.store.dequeue(id, conn);
     }
     await this.trackConflict(ref, next, before);
     await this.captureTrashedAlong(ref, obj);
     return error;
+  }
+
+  /** The clock is kept in the preferences, so it outlives the database. */
+  private hadSeen(item: Incoming): boolean {
+    if (item.kind === "baseline") return false;
+    const [device, clock] = item.kind === "state" ? [item.device, item.clock] : [item.event.deviceId, item.event.vectorClock || {}];
+    const known = this.stateManager.getClock();
+    const reached = (id: string, number: number) => number > 0 && (known[id] || 0) >= number;
+    if (device === this.me || reached(device, Number(clock[device]) || 0)) return true;
+    // Written again later, for example in a new snapshot: is there a newer edit in it?
+    const edits = item.kind === "state" ? Object.entries(item.state.v) : [];
+    return edits.length > 0 && edits.every(([id, number]) => ownerOf(id) === this.me || reached(ownerOf(id), number));
   }
 
   /** Keep a value edited with a newer version that an old device replaced. */
@@ -761,7 +883,7 @@ export class Replica {
       for (const [id, state] of states) {
         await breathe();
         const ref = parseRef(id);
-        if (!isSyncable(ref.type, state.f)) continue;
+        if (!isSyncable(ref.type, state.f) || ref.lib !== "u" && isUntouched(state)) continue;
         if (!this.cloudHas(ref, state, cloud.get(id) || [])) {
           this.store.enqueue(id, [conn]);
           count++;
@@ -821,6 +943,7 @@ export class Replica {
   // --- Conflicts ---
 
   private side(deviceId: string, stamp: string): ConflictSide {
+    deviceId = ownerOf(deviceId);
     const names = this.deviceNames;
     const { seq } = parseStamp(stamp);
     return {
@@ -936,6 +1059,7 @@ export class Replica {
       if (!conflict || conflict.status !== "open") throw new Error("This conflict no longer exists.");
       if (choice === "both" && !conflict.canKeepBoth) throw new Error("Both versions cannot be kept for this conflict.");
       const parts = [conflict, ...(await this.store.conflicts("open")).filter(c => c.parent === conflict.id)];
+      await loadLibraries(parts.map(part => libraryIDOf(parseRef(part.entity).lib)));
       for (const part of parts) {
         const ref = parseRef(part.entity);
         const state = await this.store.get(part.entity);
@@ -967,6 +1091,7 @@ export class Replica {
       if (!conflict || conflict.status !== "resolved") throw new Error("Only a resolved conflict can be restored.");
       // What was decided together with it comes back together with it.
       const parts = [conflict, ...(await this.store.conflicts("resolved")).filter(c => c.parent === conflict.id)];
+      await loadLibraries(parts.map(part => libraryIDOf(parseRef(part.entity).lib)));
       let first: ConflictRecord | undefined;
       for (const part of parts) {
         const ref = parseRef(part.entity);

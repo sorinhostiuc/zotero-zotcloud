@@ -42,7 +42,8 @@ export class Run {
   private acting: Client | null = null;
   private userErased = new Set<string>();
 
-  constructor(readonly seed: number, readonly size: number, readonly oldTag?: string) {
+  /** `loses`: zotcloud.sqlite disappears now and then (G-16). */
+  constructor(readonly seed: number, readonly size: number, readonly oldTag?: string, readonly loses = false) {
     this.rand = random(seed);
   }
 
@@ -89,6 +90,7 @@ export class Run {
 
   private async work(client: Client): Promise<void> {
     client.use();
+    client.unloaded.clear(); // the user looks at My Library
     this.acting = client;
     pass(this.int(5000));
     const Z = client.zotero;
@@ -234,6 +236,8 @@ export class Run {
   async step(): Promise<void> {
     const client = this.pick(this.old ? [...this.clients, this.old] : this.clients)!;
     client.use();
+    // Which library is selected when it is started again.
+    if (client !== this.old) client.notLoaded = this.chance(0.5) ? [1] : [];
     // Now and then, several files are written within one millisecond.
     if (this.chance(time.still ? 0.2 : 0.05)) time.still = !time.still;
     const dice = this.rand();
@@ -245,7 +249,14 @@ export class Run {
       return this.risky(client, () => connect(client));
     }
     if (dice < 0.98) {
-      await client.stop();
+      if (this.loses && client !== this.old && this.chance(0.5)) {
+        // Versions that were kept only there, as the other side of a conflict, go with it.
+        const kept = [...await this.conflicts(client), ...await this.conflicts(client, true)];
+        this.replace(...JSON.stringify(kept.map(c => [c.localVersion, c.remoteVersion, c.fields])).match(/v\d+/g) || []);
+        this.history.push(`${client.name}: database lost`);
+        await client.stop();
+        client.syncDB = new (client.syncDB.constructor as any)(":memory:");
+      } else await client.stop();
       return client.start();
     }
     // The same files come again.
@@ -278,6 +289,7 @@ export class Run {
 
   async conflicts(client: Client, resolved = false): Promise<any[]> {
     client.use();
+    await client.app.replica.init();
     return client.app.replica.store.conflicts(resolved ? "resolved" : "open");
   }
 
@@ -399,8 +411,8 @@ afterEach(() => { restoreClock(); vi.restoreAllMocks(); });
 
 const seeds = Array.from({ length: SEEDS }, (_, i) => FIRST + i);
 
-const run = async (seed: number, size: number, oldTag?: string) => {
-  const run = new Run(seed, size, oldTag);
+const run = async (seed: number, size: number, oldTag?: string, loses = false) => {
+  const run = new Run(seed, size, oldTag, loses);
   vi.spyOn(Math, "random").mockImplementation(random(-seed)); // every run of a seed is the same
   try {
     await run.go();
@@ -412,6 +424,11 @@ const run = async (seed: number, size: number, oldTag?: string) => {
 
 describe.each([2, 3])("%i computers", size => {
   it.each(seeds)("converge without losing anything (seed %i)", seed => run(seed, size));
+});
+
+describe("two computers that lose their database", () => {
+  it.each(seeds)("converge without losing what the library and the cloud still have (seed %i)", seed => run(seed, 2, undefined, true));
+  it.skipIf(!oldVersion(OLD_VERSIONS[0])).each(seeds)("also next to an old version (seed %i)", seed => run(seed, 2, OLD_VERSIONS[0], true));
 });
 
 describe.each(OLD_VERSIONS)("two computers and one with %s", tag => {

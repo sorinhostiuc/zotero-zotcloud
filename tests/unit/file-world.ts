@@ -194,9 +194,10 @@ export async function createClient(cloud: Cloud, id: string, previous?: Client):
     Items: {
       getAll: async () => [...items.values()].filter(i => !i.deleted),
       get: (id: string) => items.get(id) || false,
+      getLibraryAndKeyFromID: (id: string) => items.has(id) ? { libraryID: items.get(id).libraryID, key: items.get(id).key } : false,
       getByLibraryAndKey: (_: number, key: string) => items.get(key) || false,
     },
-    Collections: { getByLibrary: () => [], get: () => null, getByLibraryAndKey: () => false },
+    Collections: { getByLibrary: () => [], get: () => null, getLibraryAndKeyFromID: () => false, getByLibraryAndKey: () => false },
     ItemTypes: { getName: () => "attachment", getID: () => 1 },
     ItemFields: { getItemTypeFields: () => [], getName: () => "" },
     CreatorTypes: { getName: () => "author" },
