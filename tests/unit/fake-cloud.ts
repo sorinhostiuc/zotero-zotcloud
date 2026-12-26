@@ -210,7 +210,7 @@ export function fakeDropbox() {
 }
 
 /** pCloud answers HTTP 200 with a "result" code. */
-export function fakePCloud(region: "api" | "eapi" = "api") {
+export function fakePCloud(region: "api" | "eapi" = "api", wrongHostResult = 2000) {
   const files = new Map<string, Uint8Array>();
   const folders = new Set<string>(["/"]);
   const calls: Call[] = [];
@@ -231,7 +231,7 @@ export function fakePCloud(region: "api" | "eapi" = "api") {
     const url = new URL(input);
     if (url.hostname === "content.pcloud.com") return new Response(files.get(decodeURIComponent(url.pathname)) as BodyInit);
     if (url.hostname !== `${region}.pcloud.com` || call.headers.Authorization !== "Bearer t") {
-      return error(2000, "Log in failed.");
+      return error(wrongHostResult, "Log in failed.");
     }
     const method = url.pathname.slice(1);
     const path = url.searchParams.get("path") ?? "";

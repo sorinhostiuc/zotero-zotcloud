@@ -33,6 +33,9 @@ const PCLOUD_HOSTS: Record<string, string> = {
 /** The token may name the API host of its region. */
 type PCloudToken = AuthToken & { apiHost?: string };
 
+/** "Log in required", "Log in failed", "Invalid access_token". */
+const TOKEN_REFUSED = [1000, 2000, 2094];
+
 function pcloudError(method: string, path: string, data: any): Error {
   const message = `pCloud ${method} failed: ${data.error || "unknown error"} (result ${data.result})`;
   switch (data.result) {
@@ -288,32 +291,18 @@ export class PCloudProvider implements CloudProvider {
     this.apiBase = null;
   }
 
-  /**
-   * The API host of this account: named by the token, or, for a token stored
-   * by an older version, found by asking both regions.
-   */
+  /** The host named by the token, else the one that worked last, else US. */
   private async host(): Promise<string> {
     await this.ensureAuth();
     if (this.apiBase) return this.apiBase;
 
     const named = this.token!.apiHost;
-    if (named) {
-      const host = named.replace(/^https:\/\//, "").replace(/\/+$/, "");
-      if (!Object.prototype.hasOwnProperty.call(PCLOUD_HOSTS, host)) {
-        throw new PermanentError(`Refusing to send the pCloud token to "${named}"`);
-      }
-      return (this.apiBase = PCLOUD_HOSTS[host]);
+    if (!named) return PCLOUD_HOSTS["api.pcloud.com"];
+    const host = named.replace(/^https:\/\//, "").replace(/\/+$/, "");
+    if (!Object.prototype.hasOwnProperty.call(PCLOUD_HOSTS, host)) {
+      throw new PermanentError(`Refusing to send the pCloud token to "${named}"`);
     }
-
-    for (const [host, base] of Object.entries(PCLOUD_HOSTS)) {
-      const data = await this.request(base, "userinfo", {});
-      if (data.result === 0) {
-        log(`pCloud: the account is on ${host}`);
-        return (this.apiBase = base);
-      }
-      if (data.result !== 2000 && data.result !== 1000) throw pcloudError("userinfo", "/", data);
-    }
-    throw new AuthRequiredError("pCloud");
+    return PCLOUD_HOSTS[host];
   }
 
   /** The token goes in a header only, never in the URL. */
@@ -342,7 +331,18 @@ export class PCloudProvider implements CloudProvider {
     path: string,
     init?: { method?: string; headers?: Record<string, string>; body?: Uint8Array },
   ): Promise<any> {
-    const data = await this.request(await this.host(), method, params, init);
+    const base = await this.host();
+    let used = base;
+    let data = await this.request(used, method, params, init);
+    // A token of the other region is refused here. Nothing was done, so ask there.
+    if (TOKEN_REFUSED.includes(data.result)) {
+      used = Object.values(PCLOUD_HOSTS).find(h => h !== base)!;
+      data = await this.request(used, method, params, init);
+    }
+    if (!TOKEN_REFUSED.includes(data.result) && this.apiBase !== used) {
+      this.apiBase = used;
+      log(`pCloud: using ${used}`);
+    }
     if (data.result !== 0) throw pcloudError(method, path, data);
     return data;
   }

@@ -16,8 +16,8 @@ import { fakePCloud, json, str } from "./fake-cloud";
 let cloud: ReturnType<typeof fakePCloud>;
 let provider: PCloudProvider;
 
-function setup(region: "api" | "eapi" = "api", token: object = {}) {
-  cloud = fakePCloud(region);
+function setup(region: "api" | "eapi" = "api", token: object = {}, wrongHostResult = 2000) {
+  cloud = fakePCloud(region, wrongHostResult);
   vi.stubGlobal("fetch", cloud.fetch);
   vi.stubGlobal("FormData", undefined); // as in the plugin sandbox
   (globalThis as any).Zotero.Prefs.get = () => "id";
@@ -45,13 +45,49 @@ describe("pCloud", () => {
     expect(cloud.calls.every(c => new URL(c.url).hostname === "eapi.pcloud.com")).toBe(true);
   });
 
+  const hosts = () => cloud.calls.map(c => new URL(c.url).hostname);
+
   it("D-07: finds the region of a token stored without a host", async () => {
     setup("eapi");
     await provider.upload("/Z/a", "1");
     await provider.upload("/Z/b", "2");
-    // Both regions are asked once; everything afterwards goes to the right one.
-    expect(cloud.calls.filter(c => c.url.includes("/userinfo"))).toHaveLength(2);
-    expect(cloud.calls.slice(2).every(c => new URL(c.url).hostname === "eapi.pcloud.com")).toBe(true);
+    // The wrong region is asked once; everything afterwards goes to the right one.
+    expect(hosts()[0]).toBe("api.pcloud.com");
+    expect(hosts().slice(1).every(h => h === "eapi.pcloud.com")).toBe(true);
+  });
+
+  for (const code of [1000, 2000, 2094]) {
+    it(`G-03: result ${code} from one host means: try the other`, async () => {
+      setup("eapi", {}, code);
+      await provider.upload("/Z/a", "1");
+      expect(await download("/Z/a")).toBe("1");
+      // Also when the token names the wrong one.
+      setup("api", { apiHost: "eapi.pcloud.com" }, code);
+      await provider.upload("/Z/a", "1");
+      expect(hosts().at(-1)).not.toBe("eapi.pcloud.com");
+    });
+  }
+
+  it("G-03: refused by both hosts is a sign-in problem", async () => {
+    cloud.state.fail = () => json({ result: 2094, error: "Invalid 'access_token' provided." });
+    await expect(provider.list("/")).rejects.toBeInstanceOf(AuthRequiredError);
+    expect(hosts()).toEqual(["api.pcloud.com", "eapi.pcloud.com"]);
+  });
+
+  it("G-06: other errors are passed on, not turned into a sign-in problem", async () => {
+    cloud.state.fail = () => json({ result: 5000, error: "Internal error." });
+    await expect(provider.list("/")).rejects.toThrow("Internal error");
+    expect(hosts()).toEqual(["api.pcloud.com"]);
+    cloud.state.fail = c => (c.url.includes("//api.")
+      ? json({ result: 2000, error: "Log in failed." })
+      : json({ result: 5000, error: "Internal error." }));
+    await expect(provider.list("/")).rejects.toThrow("Internal error");
+  });
+
+  it("G-06: an upload stored with another size is a failure", async () => {
+    cloud.state.fail = c => (c.url.includes("/uploadfile")
+      ? json({ result: 0, metadata: [{ name: "a", size: 1, fileid: 1 }] }) : null);
+    await expect(provider.upload("/Z/a", "123")).rejects.toThrow("not stored completely");
   });
 
   it("D-07: never sends the token to another host", async () => {
