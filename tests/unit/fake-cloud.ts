@@ -117,3 +117,94 @@ export function fakeDrive() {
   const live = () => files.filter(f => !trashed(f)).map(path).sort();
   return { fetch: handle, files, calls, state, add, live };
 }
+
+export function fakeDropbox() {
+  const files = new Map<string, { data: Uint8Array; rev: string }>();
+  const folders = new Set<string>();
+  const calls: Call[] = [];
+  const cursors = new Map<string, { rest: unknown[] }>();
+  const sessions = new Map<string, number[]>();
+  const state = { pageSize: 2000, uploadLimit: 150 * 1024 * 1024, fail: null as null | ((c: Call) => Response | null) };
+  let seq = 0;
+  const error = (summary: string, status = 409) => json({ error_summary: `${summary}/..` }, status);
+  const put = (path: string, data: Uint8Array) => {
+    files.set(path, { data, rev: `rev${++seq}` });
+    for (let d = path.slice(0, path.lastIndexOf("/")); d; d = d.slice(0, d.lastIndexOf("/"))) folders.add(d);
+    return meta(path);
+  };
+  const meta = (path: string) => folders.has(path)
+    ? { ".tag": "folder", name: path.split("/").pop(), path_display: path }
+    : { ".tag": "file", name: path.split("/").pop(), path_display: path, size: files.get(path)!.data.length, rev: files.get(path)!.rev };
+  const children = (dir: string) => [...folders, ...files.keys()]
+    .filter(p => p.startsWith(dir + "/") && !p.slice(dir.length + 1).includes("/")).sort().map(meta);
+  const page = (items: unknown[]) => {
+    const rest = items.slice(state.pageSize);
+    const cursor = rest.length ? `c${++seq}` : "";
+    if (cursor) cursors.set(cursor, { rest });
+    return json({ entries: items.slice(0, state.pageSize), cursor, has_more: !!cursor });
+  };
+  const commit = (arg: any, data: Uint8Array) => {
+    const old = files.get(arg.path);
+    const tag = arg.mode?.[".tag"];
+    if ((tag === "add" && old) || (tag === "update" && old?.rev !== arg.mode.update)) return error("path/conflict/file");
+    return json(put(arg.path, data));
+  };
+
+  const handle = vi.fn(async (url: string, init: any = {}) => {
+    const call = { method: init.method || "GET", url, headers: init.headers || {}, body: init.body };
+    calls.push(call);
+    const injected = state.fail?.(call);
+    if (injected) return injected;
+    const header = call.headers["Dropbox-API-Arg"];
+    // Header values must be ASCII; fetch itself refuses characters above 0xFF.
+    if (header && /[^\x20-\x7e]/.test(header)) return new Response("could not decode input as JSON", { status: 400 });
+    const endpoint = new URL(url).pathname.replace(/^\/2\//, "");
+    const arg = JSON.parse(header ?? (str(call.body) || "null"));
+    const data: Uint8Array = header && call.body ? new Uint8Array(call.body) : new Uint8Array();
+    if (endpoint.startsWith("files/upload") && data.length > state.uploadLimit) return error("payload_too_large", 409);
+    switch (endpoint) {
+      case "files/upload": return commit(arg, data);
+      case "files/upload_session/start": {
+        const id = `s${++seq}`;
+        sessions.set(id, [...data]);
+        return json({ session_id: id });
+      }
+      case "files/upload_session/append_v2":
+      case "files/upload_session/finish": {
+        const got = sessions.get(arg.cursor.session_id)!;
+        if (got.length !== arg.cursor.offset) return error("incorrect_offset");
+        for (const b of data) got.push(b);
+        return endpoint.endsWith("finish") ? commit(arg.commit, new Uint8Array(got)) : json(null);
+      }
+      case "files/download": {
+        const file = files.get(arg.path);
+        if (!file) return error("path/not_found");
+        return new Response(file.data as BodyInit, { headers: { "Dropbox-API-Result": JSON.stringify({ rev: file.rev }) } });
+      }
+      case "files/list_folder":
+        return arg.path === "" || folders.has(arg.path) ? page(children(arg.path)) : error("path/not_found");
+      case "files/list_folder/continue": return page(cursors.get(arg.cursor)!.rest);
+      case "files/get_metadata":
+        return files.has(arg.path) || folders.has(arg.path) ? json(meta(arg.path)) : error("path/not_found");
+      case "files/create_folder_v2":
+        if (folders.has(arg.path)) return error("path/conflict/folder");
+        folders.add(arg.path);
+        return json({});
+      case "files/delete_v2": {
+        if (!files.has(arg.path) && !folders.has(arg.path)) return error("path_lookup/not_found");
+        for (const p of [...files.keys()]) if (p === arg.path || p.startsWith(arg.path + "/")) files.delete(p);
+        for (const p of [...folders]) if (p === arg.path || p.startsWith(arg.path + "/")) folders.delete(p);
+        return json({});
+      }
+      case "files/move_v2": {
+        const file = files.get(arg.from_path);
+        if (!file) return error("from_lookup/not_found");
+        files.delete(arg.from_path);
+        put(arg.to_path, file.data);
+        return json({});
+      }
+      default: return json({});
+    }
+  });
+  return { fetch: handle, files, folders, calls, state, put };
+}

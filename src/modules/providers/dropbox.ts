@@ -13,6 +13,7 @@ import {
 import { log } from "../utils/logger";
 import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
 import { ConflictError, NotFoundError } from "../utils/errors";
+import { cleanRemotePath } from "../utils/remote-path";
 
 /**
  * Dropbox provider.
@@ -203,14 +204,23 @@ export class DropboxProvider implements CloudProvider {
 
   async list(remotePath: string): Promise<FileMetadata[]> {
     await this.ensureAuth();
+    const path = cleanRemotePath(remotePath);
 
-    const response = await this.api(`${API_BASE}/files/list_folder`, "POST", {
-      path: remotePath === "/" ? "" : remotePath,
+    let response = await this.api(`${API_BASE}/files/list_folder`, "POST", {
+      path: path === "/" ? "" : path,
       limit: 2000,
     });
-
-    const data = await response.json();
-    return (data.entries || []).map((entry: any) => this.toFileMetadata(entry));
+    let data = await response.json();
+    const entries: any[] = [...data.entries];
+    // The limit is approximate: only has_more says whether this was everything.
+    while (data.has_more) {
+      response = await this.api(`${API_BASE}/files/list_folder/continue`, "POST", {
+        cursor: data.cursor,
+      });
+      data = await response.json();
+      entries.push(...data.entries);
+    }
+    return entries.map((entry: any) => this.toFileMetadata(entry));
   }
 
   async move(fromPath: string, toPath: string): Promise<boolean> {
