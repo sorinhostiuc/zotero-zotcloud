@@ -170,10 +170,15 @@ describe("no way around the gate", () => {
 });
 
 describe("texts", () => {
-  const messages = (locale: string) => new Map(read(`addon/locale/${locale}/zotcloud-encryption.ftl`).split("\n")
-    .filter(line => /^[a-z]/.test(line)).map((line) => {
-      const [, id, text] = line.match(/^([\w-]+) = (.+)$/)!;
-      return [id, text.match(/\$\w+/g)?.sort().join() || ""];
+  it("Romanian counts in its three forms", () => {
+    const text = read("addon/locale/ro-RO/zotcloud-encryption.ftl");
+    for (const form of ["[one]", "[few]", "*[other]"]) expect(text).toContain(form);
+    expect(text).toMatch(/\*\[other\].*\{ \$count \} de elemente/);
+  });
+  const messages = (locale: string) => new Map(read(`addon/locale/${locale}/zotcloud-encryption.ftl`).split(/\n(?=[a-z#])/)
+    .filter(block => /^[a-z]/.test(block)).map((block) => {
+      const [, id, text] = block.match(/^([\w-]+) = ([\s\S]+)$/)!;
+      return [id, [...new Set(text.match(/\$\w+/g))].sort().join()];
     }));
 
   it("exist in English and Romanian with the same variables, and all are used", () => {
