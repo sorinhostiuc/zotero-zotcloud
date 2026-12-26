@@ -119,7 +119,6 @@ zotcloud-reorganize-done = { $count ->
        *[other] Gata: { $count } de fișiere mutate.
     }
 zotcloud-reorganize-nothing = Toate fișierele sunt deja la locul lor.
-zotcloud-reorganize-failed = Fișiere care nu au putut fi mutate: { $failed } (mutate: { $moved }). Vedeți consola de erori.
 zotcloud-failed-with = Eșec: { $error }
 zotcloud-settings-cloud-folder = Calea dosarului din cloud
 zotcloud-settings-cloud-folder-hint = Se aplică serviciilor conectate de acum înainte. Cele deja conectate își păstrează dosarul.

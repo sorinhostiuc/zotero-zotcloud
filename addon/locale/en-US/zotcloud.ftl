@@ -113,7 +113,6 @@ zotcloud-reorganize-done = { $count ->
        *[other] Done! { $count } files moved.
     }
 zotcloud-reorganize-nothing = All files already in the correct location.
-zotcloud-reorganize-failed = { $failed } file(s) could not be moved ({ $moved } moved). See the error console.
 zotcloud-failed-with = Failed: { $error }
 zotcloud-settings-cloud-folder = Cloud folder path
 zotcloud-settings-cloud-folder-hint = Applies to providers you connect from now on. Connected providers keep their folder.
