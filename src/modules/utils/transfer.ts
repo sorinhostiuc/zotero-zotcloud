@@ -155,6 +155,7 @@ export async function withRetry<T>(
   operation: () => Promise<T>,
   token: CancelToken,
   onRetry?: (attempt: number, err: unknown) => void,
+  pause: (ms: number, err: unknown) => Promise<void> = ms => cancellableDelay(ms, token),
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     token.throwIfCancelled();
@@ -168,23 +169,67 @@ export async function withRetry<T>(
         isNotFoundError(err) || err instanceof ConflictError || err instanceof TransferCancelledError
       ) throw err;
       onRetry?.(attempt + 1, err);
-      await cancellableDelay(wait, token);
+      await pause(wait, err);
     }
   }
 }
 
-/** Run `worker` over `items` with at most `limit` in flight. Stops early when it returns false. */
+/** One item's place among those that runPool() works on. */
+export interface PoolPlace {
+  /** Wait without keeping others out: the next item starts meanwhile. */
+  pause(wait: () => Promise<void>): Promise<void>;
+}
+
+/** So many items may wait beside the running ones; more would only pile up behind a server that is down. */
+const MAX_PAUSED = 10;
+
+/**
+ * Run `worker` over `items` with at most `limit` in flight, not counting those
+ * in PoolPlace.pause(). Stops early when it returns false. After a pause an
+ * item goes on at once, so what must not exceed the limit then needs a slot of
+ * its own (see QueueManager).
+ */
 export async function runPool<T>(
   items: T[],
   limit: number,
-  worker: (item: T) => Promise<boolean>,
+  worker: (item: T, place: PoolPlace) => Promise<boolean>,
 ): Promise<void> {
   let next = 0;
   let stopped = false;
-  const run = async () => {
-    while (!stopped && next < items.length) {
-      if (!await worker(items[next++])) stopped = true;
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, run));
+  let running = 0;
+  let paused = 0;
+  await new Promise<void>((resolve, reject) => {
+    const place: PoolPlace = {
+      async pause(wait) {
+        if (paused >= MAX_PAUSED) return wait();
+        paused++;
+        running--;
+        startMore();
+        try {
+          await wait();
+        } finally {
+          paused--;
+          running++;
+        }
+      },
+    };
+    const work = async (item: T) => {
+      try {
+        if (!await worker(item, place)) stopped = true;
+      } catch (err) {
+        stopped = true;
+        reject(err);
+      }
+      running--;
+      startMore();
+    };
+    const startMore = () => {
+      while (!stopped && running < limit && next < items.length) {
+        running++;
+        void work(items[next++]);
+      }
+      if (running === 0 && paused === 0) resolve();
+    };
+    startMore();
+  });
 }

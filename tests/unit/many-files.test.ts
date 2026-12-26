@@ -50,7 +50,9 @@ it("120 uploads and 120 downloads with failures, a cancel and crashes on both si
   let stop = () => {};
   cloud.fault = (request) => {
     const after = put(request);
-    if (request.op === "PUT" && request.path.endsWith(".pdf") && ++sent === stopAt) return () => { after?.(); stop(); };
+    if (request.op === "PUT" && request.path.endsWith(".pdf") && ++sent === stopAt) {
+      return () => { try { after?.(); } finally { stop(); } };
+    }
     return after;
   };
   stop = () => { a.kill(); throw new Error("killed"); };

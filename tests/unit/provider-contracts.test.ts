@@ -34,7 +34,10 @@ describe("errors", () => {
     const limited = httpError("X", "PUT", 429, "", "30") as RateLimitError;
     expect(limited).toBeInstanceOf(RateLimitError);
     expect(limited.retryAfterMs).toBe(30000);
-    expect((httpError("X", "GET", 503) as RateLimitError).retryAfterMs).toBeGreaterThan(0);
+    expect((httpError("X", "GET", 429) as RateLimitError).retryAfterMs).toBeGreaterThan(0);
+    // "Unavailable" without a time may concern this request only.
+    expect((httpError("X", "GET", 503) as RateLimitError).retryAfterMs).toBe(0);
+    expect((httpError("X", "GET", 503, "", "7") as RateLimitError).retryAfterMs).toBe(7000);
   });
 });
 

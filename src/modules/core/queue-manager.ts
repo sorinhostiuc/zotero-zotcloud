@@ -5,6 +5,14 @@ export const MAX_PARALLEL_TRANSFERS = 3;
 /** And over one connection. */
 export const MAX_PER_CONNECTION = 3;
 
+/** The slot of a running transfer. */
+export interface Slot {
+  /** Let others use it while this transfer only waits. */
+  release(): void;
+  /** Wait for a slot again. */
+  acquire(): Promise<void>;
+}
+
 /**
  * Slots for file transfers. One queue is shared by every connection. A
  * connection that answers "slow down" gets a single slot and a pause.
@@ -18,13 +26,26 @@ export class QueueManager {
   constructor(private total = MAX_PARALLEL_TRANSFERS, private perConnection = MAX_PER_CONNECTION) {}
 
   /** Run a transfer as soon as a slot is free. Waiting ends at once when cancelled. */
-  async run<T>(connection: string, token: CancelToken, transfer: () => Promise<T>): Promise<T> {
-    await this.acquire(connection, token);
+  async run<T>(connection: string, token: CancelToken, transfer: (slot: Slot) => Promise<T>): Promise<T> {
+    let held = false;
+    const slot: Slot = {
+      release: () => {
+        if (!held) return;
+        held = false;
+        this.running.set(connection, (this.running.get(connection) || 1) - 1);
+        this.startWaiting();
+      },
+      acquire: async () => {
+        if (held) return;
+        await this.acquire(connection, token);
+        held = true;
+      },
+    };
+    await slot.acquire();
     try {
-      return await transfer();
+      return await transfer(slot);
     } finally {
-      this.running.set(connection, (this.running.get(connection) || 1) - 1);
-      this.startWaiting();
+      slot.release();
     }
   }
 
