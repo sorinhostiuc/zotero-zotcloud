@@ -18,6 +18,15 @@ export interface PendingDownload {
 const TABLE = "zotcloudPendingDownloads";
 const RETRY_BASE_MS = 5 * 60 * 1000;
 const RETRY_MAX_MS = 24 * 60 * 60 * 1000;
+/** A file another device is still uploading is looked for more often. */
+const NOT_THERE_YET_MAX_MS = 30 * 60 * 1000;
+/** "Not before the user asks": later than any date, still an exact number. */
+const NEVER = 8.64e15;
+
+/** 5 min, 10 min, ... 24 h, each up to 20% shorter or longer so that devices spread out. */
+export function retryDelay(attempts: number, max = RETRY_MAX_MS): number {
+  return Math.round(Math.min(RETRY_BASE_MS * 2 ** Math.min(attempts, 20), max) * (0.8 + 0.4 * Math.random()));
+}
 
 export class PendingDownloads {
   private static initialized = false;
@@ -67,6 +76,16 @@ export class PendingDownloads {
     ));
   }
 
+  static async all(provider: string): Promise<PendingDownload[]> {
+    return this.due(provider, true);
+  }
+
+  /** The cloud data of this connection was deleted: nothing is coming any more. */
+  static async forgetProvider(provider: string): Promise<void> {
+    await this.init();
+    await Zotero.DB.queryAsync(`DELETE FROM ${TABLE} WHERE provider = ?`, [provider]);
+  }
+
   static async withErrors(): Promise<PendingDownload[]> {
     await this.init();
     return this.toRecords(await Zotero.DB.queryAsync(
@@ -74,13 +93,20 @@ export class PendingDownloads {
     ));
   }
 
-  /** Reschedule with growing delays. A null error means "not in the cloud yet". */
-  static async postpone(entry: PendingDownload, error: string | null): Promise<void> {
-    const delay = Math.min(RETRY_BASE_MS * 2 ** entry.attempts, RETRY_MAX_MS);
+  /**
+   * Reschedule with growing delays. A null error means "not in the cloud yet".
+   * permanent: repeating it cannot help, so it waits for Retry failed.
+   */
+  static async postpone(
+    entry: PendingDownload, error: string | null, options: { permanent?: boolean; retryAfterMs?: number } = {},
+  ): Promise<void> {
+    const delay = Math.max(
+      retryDelay(entry.attempts, error === null ? NOT_THERE_YET_MAX_MS : RETRY_MAX_MS), options.retryAfterMs || 0,
+    );
     await Zotero.DB.queryAsync(
       `UPDATE ${TABLE} SET attempts = attempts + 1, nextAttempt = ?, lastError = ?
        WHERE provider = ? AND libraryID = ? AND itemKey = ? AND hash = ?`,
-      [Date.now() + delay, error, entry.provider, entry.libraryID, entry.itemKey, entry.hash],
+      [options.permanent ? NEVER : Date.now() + delay, error, entry.provider, entry.libraryID, entry.itemKey, entry.hash],
     );
   }
 

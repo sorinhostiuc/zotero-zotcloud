@@ -9,8 +9,8 @@ import { log, logError } from "../utils/logger";
 
 /** Thrown when the user cancels; never reported as a sync error. */
 export class TransferCancelledError extends Error {
-  constructor() {
-    super("Transfers cancelled");
+  constructor(message = "Transfers cancelled") {
+    super(message);
     this.name = "TransferCancelledError";
   }
 }
@@ -43,14 +43,23 @@ export class CancelToken {
     this.callbacks.clear();
   }
 
+  /** A token cancelled together with this one, or alone. Call release() when done. */
+  child(): { token: CancelToken; release: () => void } {
+    const token = new CancelToken();
+    return { token, release: this.onCancel(() => token.cancel()) };
+  }
+
   throwIfCancelled(): void {
     if (this._cancelled) throw new TransferCancelledError();
   }
 }
 
 export interface ActiveTransfer {
+  /** For cancelFile(). */
+  id: number;
   name: string;
   percent: number;
+  cancellable: boolean;
 }
 
 export interface JournalEntry {
@@ -89,6 +98,7 @@ export class TransferMonitor {
   private cancellable = false;
   private nextId = 1;
   private active = new Map<number, ActiveTransfer>();
+  private cancellers = new Map<number, () => void>();
   private failures = new Map<string, string>();
   private notices = new Map<string, TransferNotice>();
   private journal: JournalEntry[] = [];
@@ -123,9 +133,11 @@ export class TransferMonitor {
     this.changed();
   }
 
-  startFile(name: string): number {
+  /** onCancel makes this file cancellable on its own, with cancelFile(). */
+  startFile(name: string, onCancel?: () => void): number {
     const id = this.nextId++;
-    this.active.set(id, { name, percent: 0 });
+    this.active.set(id, { id, name, percent: 0, cancellable: !!onCancel });
+    if (onCancel) this.cancellers.set(id, onCancel);
     this.changed();
     return id;
   }
@@ -141,6 +153,7 @@ export class TransferMonitor {
   finishFile(id: number, key: string, error?: string): void {
     const name = this.active.get(id)?.name || key;
     this.active.delete(id);
+    this.cancellers.delete(id);
     this.done++;
     if (error) {
       this.failures.set(key, `${name}: ${error}`);
@@ -154,6 +167,7 @@ export class TransferMonitor {
   /** Drop an unfinished file (cancelled) without counting it. */
   abandonFile(id: number): void {
     this.active.delete(id);
+    this.cancellers.delete(id);
     this.changed();
   }
 
@@ -202,6 +216,15 @@ export class TransferMonitor {
     this.paused = true;
     this.record("info", "Cancelled by user; automatic sync paused");
     this.token.cancel();
+  }
+
+  /** Stop one file. The others go on, and it waits for Retry failed. */
+  cancelFile(id: number): boolean {
+    const cancel = this.cancellers.get(id);
+    if (!cancel) return false;
+    this.cancellers.delete(id);
+    cancel();
+    return true;
   }
 
   resume(): void {
