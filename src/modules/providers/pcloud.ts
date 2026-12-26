@@ -1,4 +1,5 @@
 import { AuthOptions, CloudProvider } from "./provider";
+import { TransferCancelledError } from "../core/transfer-monitor";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
   OAuthConfig,
@@ -135,6 +136,8 @@ export class PCloudProvider implements CloudProvider {
     }
 
     const downloadUrl = `https://${linkData.hosts[0]}${linkData.path}`;
+    // The link needs no token: nothing else would stop this after shutdown.
+    if ((this as { sealed?: boolean }).sealed) throw new TransferCancelledError();
     const response = await guard(fetch(downloadUrl), options.token);
     if (!response.ok) throw new Error(`pCloud download failed: ${response.status}`);
     return readBody(response, options);

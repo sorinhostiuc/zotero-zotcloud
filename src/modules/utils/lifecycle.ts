@@ -8,21 +8,38 @@
 import { TransferCancelledError } from "../core/transfer-monitor";
 
 /** Every method through which a provider talks to its server. */
-const PROVIDER_REQUESTS = [
+export const PROVIDER_REQUESTS = [
   "authenticate", "refreshToken", "upload", "download", "delete", "list",
   "mkdir", "move", "getFileInfo", "exists", "getQuota",
   "readVersioned", "writeVersioned",
-  // WebDAV funnels every HTTP request through these.
-  "rawRequest", "propfind", "propfindQuota", "ensureDirectory",
+  // The private methods a running call makes its next request through. Sealing
+  // only the public ones would let an upload already under way carry on.
+  "rawRequest", "propfind", "propfindQuota", "ensureDirectory", // WebDAV
+  "apiRequest", "store", "uploadResumable", // Google Drive
+  "api", "request", "get", "send", "put", // Dropbox, pCloud
+  "uploadFile", "downloadFile", "ensureAuth", "detectDatacenter",
 ];
 
-/** Refuse all further requests of this provider instance. disconnect() stays. */
+/**
+ * Refuse all further requests of this provider instance. disconnect() stays.
+ *
+ * A call already under way keeps running, so three things stop its next
+ * request: the methods it goes through are replaced, the token it would sign
+ * with is dropped, and `sealed` is there for a request that needs neither
+ * (a download link).
+ */
 export function sealProvider(provider: any): void {
   if (!provider) return;
+  provider.sealed = true;
+  if ("token" in provider) provider.token = null; // only in memory
   for (const name of PROVIDER_REQUESTS) {
     if (typeof provider[name] === "function") {
       provider[name] = async () => { throw new TransferCancelledError(); };
     }
+  }
+  // Called without await, just before the retry of a rejected WebDAV request.
+  if (typeof provider.buildDigestAuth === "function") {
+    provider.buildDigestAuth = () => { throw new TransferCancelledError(); };
   }
 }
 
