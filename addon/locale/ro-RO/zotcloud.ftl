@@ -120,7 +120,6 @@ zotcloud-reorganize-done = { $count ->
        *[other] Gata: { $count } de fișiere mutate.
     }
 zotcloud-reorganize-nothing = Toate fișierele sunt deja la locul lor.
-zotcloud-reorganize-failed = Fișiere care nu au putut fi mutate: { $failed } (mutate: { $moved }). Vedeți consola de erori.
 zotcloud-failed-with = Eșec: { $error }
 zotcloud-settings-cloud-folder = Calea dosarului din cloud
 zotcloud-settings-cloud-folder-hint = Se aplică serviciilor conectate de acum înainte. Cele deja conectate își păstrează dosarul.
@@ -165,7 +164,7 @@ zotcloud-confirm-pull-summary = Starea din cloud se aplică bibliotecii locale. 
 zotcloud-confirm-pull-irreversible = Acțiunea nu poate fi anulată: modificările locale ale elementelor existente și în cloud sunt suprascrise.
 zotcloud-confirm-delete-title = Ștergeți datele din cloud?
 zotcloud-confirm-delete-action = Șterge datele din cloud
-zotcloud-confirm-delete-summary = Tot ce se află în dosarul de mai sus este șters: datele bibliotecii, atașamentele și orice alt fișier aflat acolo. Biblioteca locală nu este atinsă.
+zotcloud-confirm-delete-summary = Fișierele din lista de mai jos sunt șterse din dosarul de mai sus. Fișierele care nu sunt create de ZotCloud rămân, iar biblioteca locală nu este atinsă.
 zotcloud-confirm-delete-irreversible = Acțiunea nu poate fi anulată. Fișierele care nu au fost descărcate pe acest calculator se pierd.
 zotcloud-confirm-disconnect-title = Deconectați acest serviciu?
 zotcloud-confirm-disconnect-action = Deconectează
@@ -272,3 +271,10 @@ zotcloud-operation-again-delete = Șterge din nou
 zotcloud-confirm-abandon-title = Abandonați trimiterea neterminată?
 zotcloud-confirm-abandon-summary = Trimiterea neterminată a încărcat fișierele de mai jos. Abandonarea le elimină. Dacă se dovedește că fusese publicată, nu se elimină nimic.
 zotcloud-confirm-abandon-irreversible = Ce era în cloud înainte de trimitere rămâne neschimbat.
+zotcloud-missing-files = { $count ->
+        [one] { $count } fișier este în cloud, dar nu pe acest calculator. Adu Cloud → Local îl descarcă.
+        [few] { $count } fișiere sunt în cloud, dar nu pe acest calculator. Adu Cloud → Local le descarcă.
+       *[other] { $count } de fișiere sunt în cloud, dar nu pe acest calculator. Adu Cloud → Local le descarcă.
+    }
+zotcloud-interrupted-operation = O operație asupra datelor din cloud a fost întreruptă ({ $connections }). Nu s-a pierdut nimic; rulați-o din nou pentru a o încheia.
+zotcloud-reorganize-failed = { $failed } fișiere nu au putut fi mutate și au rămas la locul lor; { $moved } mutate

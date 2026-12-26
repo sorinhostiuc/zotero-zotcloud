@@ -404,8 +404,6 @@ async function connect() {
     saveCredentials();
   } catch (err) {
     status.textContent = 'Error: ' + err.message; status.className = 'status';
-    // Clear stored credentials on auth failure to avoid auto-connecting with wrong creds
-    try { localStorage.removeItem('zotcloud_pass'); } catch(e) {}
   }
 }
 
@@ -913,7 +911,6 @@ function saveCredentials() {
   try {
     localStorage.setItem('zotcloud_url', document.getElementById('webdav-url').value);
     localStorage.setItem('zotcloud_user', document.getElementById('webdav-user').value);
-    localStorage.setItem('zotcloud_pass', document.getElementById('webdav-pass').value);
     localStorage.setItem('zotcloud_folder', document.getElementById('webdav-folder').value);
   } catch(e) { /* localStorage might not be available in chrome:// context */ }
 }
@@ -922,11 +919,10 @@ function loadCredentials() {
   try {
     const url = localStorage.getItem('zotcloud_url');
     const user = localStorage.getItem('zotcloud_user');
-    const pass = localStorage.getItem('zotcloud_pass');
+    localStorage.removeItem('zotcloud_pass'); // earlier versions saved it here
     const folder = localStorage.getItem('zotcloud_folder');
     if (url) document.getElementById('webdav-url').value = url;
     if (user) document.getElementById('webdav-user').value = user;
-    if (pass) document.getElementById('webdav-pass').value = pass;
     if (folder) document.getElementById('webdav-folder').value = folder;
     return !!(url && user);
   } catch(e) { return false; }
@@ -1005,14 +1001,20 @@ let hasLocalCreds = loadCredentials();
 
 // Step 2: Override with URL params if provided (from Zotero addon)
 const params = new URLSearchParams(location.search);
-if (params.get('url')) document.getElementById('webdav-url').value = params.get('url');
-if (params.get('user')) document.getElementById('webdav-user').value = params.get('user');
-if (params.get('pass')) document.getElementById('webdav-pass').value = params.get('pass');
 if (params.get('folder')) document.getElementById('webdav-folder').value = params.get('folder');
 
 // Step 3: Auto-connect — provider key from URL params takes priority
 const providerParam = params.get('provider');
-if (providerParam) {
+const webdavParam = params.get('webdav');
+if (webdavParam && Zotero?.ZotCloud?.getWebDAVLogin) {
+  // Never from the URL: the plugin hands over the login directly
+  Zotero.ZotCloud.getWebDAVLogin(webdavParam).then((login) => {
+    document.getElementById('webdav-url').value = login.url;
+    document.getElementById('webdav-user').value = login.username;
+    document.getElementById('webdav-pass').value = login.password;
+    if (login.url && login.username && login.password) connect();
+  }).catch((e) => console.log('[ZotCloud Browser] No saved login: ' + e.name));
+} else if (providerParam) {
   // Connect via provider API (OAuth providers)
   document.getElementById('connect-bar-webdav').style.display = 'none';
   setTimeout(() => connectProvider(providerParam), 50);

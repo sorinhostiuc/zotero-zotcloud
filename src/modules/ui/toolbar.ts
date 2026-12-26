@@ -141,7 +141,7 @@ function updateBadge(win: Window, container: HTMLElement): void {
     label = tr("zotcloud-status-not-connected");
   } else if (state.status === "conflict") {
     color = COLORS.amber;
-    label = tr("zotcloud-status-conflicts", { count: stateManager.pendingChanges });
+    label = tr("zotcloud-status-conflicts", { count: stateManager.conflictCount });
   } else if (state.status === "error") {
     color = COLORS.red;
     label = tr("zotcloud-status-error");

@@ -1,104 +1,88 @@
-import { log, logError } from "../utils/logger";
+import { CancelToken, TransferCancelledError } from "./transfer-monitor";
+
+/** Files transferred at the same time, over all connections. */
+export const MAX_PARALLEL_TRANSFERS = 3;
+/** And over one connection. */
+export const MAX_PER_CONNECTION = 3;
 
 /**
- * QueueManager handles operation queuing with retry and exponential backoff.
- *
- * Operations are prioritized: metadata before attachments.
- * Rate limiting is provider-specific and configured per-provider.
+ * Slots for file transfers. One queue is shared by every connection. A
+ * connection that answers "slow down" gets a single slot and a pause.
  */
-
-export interface QueuedOperation {
-  id: string;
-  type: "metadata" | "attachment";
-  priority: number; // Lower = higher priority
-  execute: () => Promise<void>;
-  retries: number;
-  maxRetries: number;
-  lastError?: string;
-}
-
 export class QueueManager {
-  private queue: QueuedOperation[] = [];
-  private isProcessing = false;
-  private maxConcurrent = 3;
-  private activeCount = 0;
+  private running = new Map<string, number>();
+  private throttledUntil = new Map<string, number>();
+  private waiting: Array<{ connection: string; start: () => void }> = [];
+  private wakeTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** Add an operation to the queue */
-  enqueue(op: Omit<QueuedOperation, "retries" | "maxRetries"> & { maxRetries?: number }) {
-    this.queue.push({
-      ...op,
-      retries: 0,
-      maxRetries: op.maxRetries ?? 3,
+  constructor(private total = MAX_PARALLEL_TRANSFERS, private perConnection = MAX_PER_CONNECTION) {}
+
+  /** Run a transfer as soon as a slot is free. Waiting ends at once when cancelled. */
+  async run<T>(connection: string, token: CancelToken, transfer: () => Promise<T>): Promise<T> {
+    await this.acquire(connection, token);
+    try {
+      return await transfer();
+    } finally {
+      this.running.set(connection, (this.running.get(connection) || 1) - 1);
+      this.startWaiting();
+    }
+  }
+
+  /** The service asked for a pause (429, Retry-After). */
+  throttle(connection: string, ms: number): void {
+    this.throttledUntil.set(connection, Math.max(this.throttledUntil.get(connection) || 0, Date.now() + ms));
+  }
+
+  private get active(): number {
+    let sum = 0;
+    for (const count of this.running.values()) sum += count;
+    return sum;
+  }
+
+  private hasSlot(connection: string): boolean {
+    const mine = this.running.get(connection) || 0;
+    if (this.active >= this.total || mine >= this.perConnection) return false;
+    return mine === 0 || (this.throttledUntil.get(connection) || 0) <= Date.now();
+  }
+
+  private acquire(connection: string, token: CancelToken): Promise<void> {
+    token.throwIfCancelled();
+    return new Promise((resolve, reject) => {
+      let unregister = () => {};
+      const entry = {
+        connection,
+        start: () => {
+          unregister();
+          this.running.set(connection, (this.running.get(connection) || 0) + 1);
+          resolve();
+        },
+      };
+      this.waiting.push(entry);
+      unregister = token.onCancel(() => {
+        const index = this.waiting.indexOf(entry);
+        if (index >= 0) this.waiting.splice(index, 1);
+        reject(new TransferCancelledError());
+      });
+      this.startWaiting();
     });
-    // Sort by priority (metadata before attachments)
-    this.queue.sort((a, b) => a.priority - b.priority);
   }
 
-  /** Start processing the queue */
-  async processAll(): Promise<{ succeeded: number; failed: number }> {
-    if (this.isProcessing) {
-      log("Queue already processing");
-      return { succeeded: 0, failed: 0 };
+  private startWaiting(): void {
+    for (let i = 0; i < this.waiting.length;) {
+      if (this.hasSlot(this.waiting[i].connection)) this.waiting.splice(i, 1)[0].start();
+      else i++;
     }
-
-    this.isProcessing = true;
-    let succeeded = 0;
-    let failed = 0;
-
-    while (this.queue.length > 0) {
-      // Process up to maxConcurrent operations at once
-      const batch = this.queue.splice(0, this.maxConcurrent);
-      const results = await Promise.allSettled(
-        batch.map((op) => this.executeWithRetry(op)),
-      );
-
-      for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "fulfilled") {
-          succeeded++;
-        } else {
-          failed++;
-          const op = batch[i];
-          logError(`Queue operation ${op.id} failed permanently`, (results[i] as PromiseRejectedResult).reason);
-        }
-      }
-    }
-
-    this.isProcessing = false;
-    log(`Queue processed: ${succeeded} succeeded, ${failed} failed`);
-    return { succeeded, failed };
+    // Nobody will finish later to wake the throttled ones up.
+    if (this.wakeTimer !== null) clearTimeout(this.wakeTimer);
+    this.wakeTimer = null;
+    const ends = this.waiting.map(w => this.throttledUntil.get(w.connection) || 0).filter(t => t > Date.now());
+    if (ends.length) this.wakeTimer = setTimeout(() => this.startWaiting(), Math.min(...ends) - Date.now() + 5);
   }
 
-  /** Stop processing */
-  stop() {
-    this.isProcessing = false;
-    this.queue = [];
-  }
-
-  /** Get queue length */
-  get length(): number {
-    return this.queue.length;
-  }
-
-  private async executeWithRetry(op: QueuedOperation): Promise<void> {
-    while (op.retries <= op.maxRetries) {
-      try {
-        await op.execute();
-        return;
-      } catch (err) {
-        op.retries++;
-        op.lastError = err instanceof Error ? err.message : String(err);
-
-        if (op.retries > op.maxRetries) {
-          throw err;
-        }
-
-        // Exponential backoff: 1s, 2s, 4s, 8s...
-        const delay = Math.pow(2, op.retries - 1) * 1000;
-        log(
-          `Operation ${op.id} failed (attempt ${op.retries}/${op.maxRetries}), retrying in ${delay}ms`,
-        );
-        await new Promise((resolve) => setTimeout(resolve, delay));
-      }
-    }
+  stop(): void {
+    if (this.wakeTimer !== null) clearTimeout(this.wakeTimer);
+    this.wakeTimer = null;
   }
 }
+
+export const transferSlots = new QueueManager();

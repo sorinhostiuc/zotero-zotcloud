@@ -114,7 +114,6 @@ zotcloud-reorganize-done = { $count ->
        *[other] Done! { $count } files moved.
     }
 zotcloud-reorganize-nothing = All files already in the correct location.
-zotcloud-reorganize-failed = { $failed } file(s) could not be moved ({ $moved } moved). See the error console.
 zotcloud-failed-with = Failed: { $error }
 zotcloud-settings-cloud-folder = Cloud folder path
 zotcloud-settings-cloud-folder-hint = Applies to providers you connect from now on. Connected providers keep their folder.
@@ -159,7 +158,7 @@ zotcloud-confirm-pull-summary = The cloud state is applied to your local library
 zotcloud-confirm-pull-irreversible = This cannot be undone: local changes to items that also exist in the cloud are overwritten.
 zotcloud-confirm-delete-title = Delete cloud data?
 zotcloud-confirm-delete-action = Delete cloud data
-zotcloud-confirm-delete-summary = Everything in the folder above is erased: library data, attachments and any other file stored there. Your local library is not touched.
+zotcloud-confirm-delete-summary = The files listed below are erased from the folder above. Files that ZotCloud did not create stay, and your local library is not touched.
 zotcloud-confirm-delete-irreversible = This cannot be undone. Files that were never downloaded to this computer are lost.
 zotcloud-confirm-disconnect-title = Disconnect this provider?
 zotcloud-confirm-disconnect-action = Disconnect
@@ -266,3 +265,9 @@ zotcloud-operation-again-delete = Delete again
 zotcloud-confirm-abandon-title = Abandon the unfinished push?
 zotcloud-confirm-abandon-summary = The unfinished push uploaded the files listed below. Abandoning removes them. If it turns out to have been published, nothing is removed.
 zotcloud-confirm-abandon-irreversible = What was in the cloud before the push stays as it was.
+zotcloud-missing-files = { $count ->
+        [one] { $count } file is in the cloud but not on this computer. Pull Cloud → Local downloads it.
+       *[other] { $count } files are in the cloud but not on this computer. Pull Cloud → Local downloads them.
+    }
+zotcloud-interrupted-operation = An operation on the cloud data was interrupted ({ $connections }). Nothing was lost; run it again to finish it.
+zotcloud-reorganize-failed = { $failed } file(s) could not be moved and stay where they were; { $moved } moved

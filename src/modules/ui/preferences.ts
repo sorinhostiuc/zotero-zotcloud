@@ -1,4 +1,5 @@
 import { SyncEngine, ProviderConnection } from "../core/sync-engine";
+import type { PushPlan, RemovalPlan } from "../core/cloud-plan";
 import { StateManager } from "../core/state-manager";
 import { AttachmentSync, ItemMetadata } from "../core/attachment-sync";
 import {
@@ -9,7 +10,10 @@ import {
   isWebDAVProvider,
   ProviderType,
 } from "../providers/factory";
-import { WebDAVProvider } from "../providers/webdav";
+import { WebDAVProvider, webdavPassword, webdavSettings } from "../providers/webdav";
+import {
+  getSecret, removalPending, searchLogins, SECRETS, setSecret, STILL_LOCKED, unlockStore,
+} from "../core/credentials";
 import { log, logError } from "../utils/logger";
 import { getPref } from "../utils/prefs";
 import { localizeForm, tr } from "../utils/l10n";
@@ -17,6 +21,33 @@ import { transferMonitor } from "../core/transfer-monitor";
 import { confirmPlan, ConfirmPlan } from "./confirm-plan";
 import { appendFileActions, prepareDelete, preparePush } from "./file-actions";
 import { actionOutcome } from "./outcome";
+
+/** Connections being set up, across settings windows: blocks a double Connect. */
+const connecting = new Set<string>();
+/** Shown once below the cards: a failed first sync, a sign-in still to delete. */
+let firstSyncError = "";
+
+const HTTP_HINT = "This server address uses http://, so your password and library travel unencrypted. Use https:// if the server offers it.";
+
+function httpHint(doc: Document, url: string): HTMLElement {
+  const hint = el(doc, "div", "font-size:11px;color:#8a5300;margin-bottom:8px;line-height:1.4;", HTTP_HINT);
+  hint.className = "zotcloud-http-hint";
+  hint.style.display = /^http:/i.test(url.trim()) ? "" : "none";
+  return hint;
+}
+
+/** The provider is signed in and saved; a failing first sync is retried later. */
+async function firstSync(syncEngine: SyncEngine, type: ProviderType): Promise<void> {
+  try {
+    await syncEngine.initialSyncForConnection(type);
+  } catch (err) {
+    firstSyncError = `${getProviderLabel(type)} is connected, but the first sync failed: ` +
+      (err instanceof Error ? err.message : String(err)) + " It is tried again at the next sync.";
+    transferMonitor.notice(`sync:${type}`, firstSyncError);
+    logError("First sync failed", err);
+  }
+  syncEngine.startPeriodicSync();
+}
 
 /**
  * Preference pane controller.
@@ -58,13 +89,13 @@ function currentCloudFolder(syncEngine?: SyncEngine): string {
 }
 
 /**
- * What the confirmation dialog says. INTEGRATION POINT for lot FILES: once
- * planPush() and planCloudCleanup() exist, "push" and "delete" must put their
- * exact lists (names of the files) in `groups` instead of this general text.
+ * What the confirmation dialog says. For "push" and "delete" the groups are the
+ * exact lists of the plan that is then executed.
  */
 function buildPlan(
   kind: "push" | "pull" | "delete" | "disconnect",
   connections: ProviderConnection[],
+  groups: ConfirmPlan["groups"] = [],
 ): ConfirmPlan {
   return {
     title: tr(`zotcloud-confirm-${kind}-title`),
@@ -74,7 +105,7 @@ function buildPlan(
       folder: c.cloudFolder,
     })),
     summary: tr(`zotcloud-confirm-${kind}-summary`),
-    groups: [],
+    groups: groups.filter(group => group.names.length > 0),
     irreversible: tr(`zotcloud-confirm-${kind}-irreversible`),
   };
 }
@@ -269,13 +300,21 @@ function buildProviderSection(doc: Document, syncEngine: SyncEngine): HTMLElemen
       : "";
     info.appendChild(el(doc, "div", "font-size:11px;color:#185fa5;", statusText + lastSync));
     info.appendChild(el(doc, "div", "font-size:10px;color:#6b6b6b;", conn.cloudFolder));
+    if (isWebDAVProvider(conn.key as ProviderType)) {
+      info.appendChild(httpHint(doc, webdavSettings(conn.key).url));
+    }
 
     const disconnectBtn = doc.createElement("button") as HTMLButtonElement;
     disconnectBtn.textContent = tr("zotcloud-provider-disconnect");
     disconnectBtn.style.cssText = "color:#a32d2d;border:1px solid #a32d2d;font-size:11px;padding:3px 8px;border-radius:4px;background:transparent;cursor:pointer;";
     disconnectBtn.addEventListener("click", async () => {
       if (!await confirmPlan(doc, buildPlan("disconnect", [conn]))) return;
+      await unlockStore();
       await conn.provider.disconnect();
+      if (removalPending()) {
+        firstSyncError = "Disconnected. The saved sign-in is still in Zotero's password store, which is locked; " +
+          "it is removed as soon as you unlock it.";
+      }
       syncEngine.removeProvider(conn.key);
       // Stop periodic sync if no providers remain
       if (syncEngine.getConnections().length === 0) {
@@ -288,6 +327,11 @@ function buildProviderSection(doc: Document, syncEngine: SyncEngine): HTMLElemen
     card.appendChild(info);
     card.appendChild(disconnectBtn);
     container.appendChild(card);
+  }
+
+  if (firstSyncError) {
+    container.appendChild(el(doc, "div", "font-size:11px;color:#a32d2d;", firstSyncError));
+    firstSyncError = "";
   }
 
   // "Add provider" dropdown — always shown so user can add more
@@ -324,39 +368,11 @@ function buildProviderSection(doc: Document, syncEngine: SyncEngine): HTMLElemen
   return container;
 }
 
-/** Fix mangled WebDAV URLs from previous bugs (e.g. https://http:/host → http://host) */
-function cleanWebDAVUrl(url: string): string {
-  let cleaned = url.replace(/^https?:\/\/(https?:)/i, "$1");
-  cleaned = cleaned.replace(/^(https?):\/([^/])/i, "$1://$2");
-  return cleaned;
-}
-
-/** Load saved WebDAV password from nsILoginManager or prefs fallback */
-function loadSavedPassword(): string {
-  try {
-    const loginManager = Components.classes[
-      "@mozilla.org/login-manager;1"
-    ].getService(Components.interfaces.nsILoginManager);
-    const logins = loginManager.findLogins(
-      "chrome://zotcloud", null, "ZotCloud WebDAV",
-    );
-    if (logins.length > 0) return logins[0].password;
-  } catch { /* nsILoginManager not available */ }
-
-  // Fallback to prefs
-  try {
-    const pwd = Zotero.Prefs.get("extensions.zotcloud.webdav._password") as string;
-    if (pwd) return pwd;
-  } catch { /* pref not found */ }
-
-  return "";
-}
-
 /**
  * Load WebDAV credentials from Zotero's built-in sync settings.
  * Tries multiple pref key patterns and password storage locations.
  */
-function loadZoteroWebDAVCredentials(): { url: string; username: string; password: string } | null {
+async function loadZoteroWebDAVCredentials(): Promise<{ url: string; username: string; password: string } | null> {
   try {
     // Try reading Zotero's WebDAV prefs — try multiple key patterns
     let scheme = "";
@@ -374,7 +390,6 @@ function loadZoteroWebDAVCredentials(): { url: string; username: string; passwor
         const s = (Zotero.Prefs.get(pattern.scheme) as string) || "";
         const u = (Zotero.Prefs.get(pattern.url) as string) || "";
         const n = (Zotero.Prefs.get(pattern.user) as string) || "";
-        log(`Zotero prefs [${pattern.scheme}]: scheme=${s}, url=${u}, user=${n}`);
         if (s && u && n) {
           scheme = s;
           urlPart = u;
@@ -393,9 +408,6 @@ function loadZoteroWebDAVCredentials(): { url: string; username: string; passwor
 
     // Try multiple password storage locations
     let password = "";
-    const loginManager = Components.classes[
-      "@mozilla.org/login-manager;1"
-    ].getService(Components.interfaces.nsILoginManager);
 
     // Locations Zotero might store WebDAV passwords
     const searchLocations = [
@@ -407,15 +419,14 @@ function loadZoteroWebDAVCredentials(): { url: string; username: string; passwor
 
     for (const loc of searchLocations) {
       try {
-        const logins = loginManager.findLogins(loc.hostname, null, loc.realm);
-        log(`LoginManager search: hostname=${loc.hostname}, realm=${loc.realm} → ${logins.length} login(s)`);
-        if (logins.length > 0) {
-          password = logins[0].password;
-          log(`Found password (len=${password.length}) at hostname=${loc.hostname}, realm=${loc.realm}`);
+        const logins = await searchLogins(loc.hostname, loc.realm);
+        const login = logins.find(l => l.username === username) || logins[0];
+        if (login) {
+          password = login.password;
           break;
         }
       } catch (err) {
-        log(`LoginManager search failed for ${loc.hostname}: ${err}`);
+        log(`LoginManager search failed: ${(err as Error).name}`);
       }
     }
 
@@ -424,7 +435,7 @@ function loadZoteroWebDAVCredentials(): { url: string; username: string; passwor
       return null;
     }
 
-    log("Imported Zotero WebDAV credentials: url=" + fullUrl + " user=" + username + " pass-len=" + password.length);
+    log("Imported Zotero WebDAV credentials");
     return { url: fullUrl, username, password };
   } catch (err) {
     log("Failed to load Zotero WebDAV credentials: " + String(err));
@@ -440,6 +451,8 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
   if (existingOAuth) existingOAuth.remove();
 
   const preset = getWebDAVPreset(providerType);
+  // Only this connection's own settings, never another server's login
+  const saved = webdavSettings(providerType, false);
   const form = el(doc, "div", "margin-top:12px;padding:12px;border:1px solid #e0e0d8;border-radius:6px;");
   form.id = "zotcloud-webdav-config";
 
@@ -454,12 +467,12 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
   // URL — use dropdown if preset has multiple servers, otherwise text input
   form.appendChild(fieldLabel(doc, "Server URL"));
   let urlInput: HTMLInputElement;
-  let urlValue = preset?.url || cleanWebDAVUrl((Zotero.Prefs.get("extensions.zotcloud.webdav.url") as string) || "");
+  let urlValue = preset?.url || saved.url;
+  const hint = httpHint(doc, "");
 
   if (preset?.servers && preset.servers.length > 1) {
     // Dropdown for server selection (e.g. pCloud EU/US)
-    const savedUrl = cleanWebDAVUrl((Zotero.Prefs.get("extensions.zotcloud.webdav.url") as string) || "");
-    const matchedServer = preset.servers.find(s => s.url === savedUrl);
+    const matchedServer = preset.servers.find(s => s.url === saved.url);
     const initialValue = matchedServer ? matchedServer.url : preset.servers[0].url;
     urlValue = initialValue;
 
@@ -476,26 +489,34 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
     urlInput = textInput(doc, initialValue, "display:none;");
     form.appendChild(urlInput);
   } else {
-    const defaultUrl = preset?.url || cleanWebDAVUrl((Zotero.Prefs.get("extensions.zotcloud.webdav.url") as string) || "");
+    const defaultUrl = preset?.url || saved.url;
     urlInput = textInput(doc, defaultUrl, "width:100%;font-size:12px;height:32px;padding:5px 10px;border:1px solid #e0e0d8;border-radius:4px;background-color:#ffffff;color:#1a1a1a;box-sizing:border-box;box-sizing:border-box;margin-bottom:8px;");
     urlInput.placeholder = preset?.placeholder || "https://nas.local:5006/webdav";
     if (preset) urlInput.setAttribute("readonly", "true");
     form.appendChild(urlInput);
   }
 
+  hint.style.display = /^http:/i.test(urlInput.value) ? "" : "none";
+  urlInput.addEventListener("input", () => {
+    hint.style.display = /^http:/i.test(urlInput.value.trim()) ? "" : "none";
+  });
+  form.appendChild(hint);
+
   // Credentials
   const credRow = el(doc, "div", "display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px;");
 
   const userDiv = el(doc, "div");
   userDiv.appendChild(fieldLabel(doc, "Username"));
-  const userInput = textInput(doc, (Zotero.Prefs.get("extensions.zotcloud.webdav.username") as string) || "");
+  const userInput = textInput(doc, saved.username);
   userDiv.appendChild(userInput);
 
   const passDiv = el(doc, "div");
   passDiv.appendChild(fieldLabel(doc, "Password"));
   const passInput = doc.createElement("input") as HTMLInputElement;
   passInput.type = "password";
-  passInput.value = loadSavedPassword();
+  webdavPassword(providerType, false).then((password) => {
+    if (!passInput.value) passInput.value = password;
+  }).catch(() => { /* locked: the field stays empty */ });
   passInput.style.cssText = "width:100%;font-size:12px;height:32px;padding:5px 10px;border:1px solid #e0e0d8;border-radius:4px;background-color:#ffffff;color:#1a1a1a;box-sizing:border-box;box-sizing:border-box;";
   passDiv.appendChild(passInput);
 
@@ -514,13 +535,19 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
     const importBtn = styledButton(doc, "Import from Zotero", false);
     importBtn.style.marginBottom = "8px";
     form.appendChild(importBtn);
-    importBtn.addEventListener("click", () => {
-      const zotCreds = loadZoteroWebDAVCredentials();
+    importBtn.addEventListener("click", async () => {
+      if ((await unlockStore()) === "cancelled") {
+        statusDiv.textContent = STILL_LOCKED;
+        statusDiv.style.color = "#a32d2d";
+        return;
+      }
+      const zotCreds = await loadZoteroWebDAVCredentials();
       if (zotCreds) {
         urlInput.value = zotCreds.url;
         urlValue = zotCreds.url;
         userInput.value = zotCreds.username;
         passInput.value = zotCreds.password;
+        hint.style.display = /^http:/i.test(zotCreds.url) ? "" : "none";
         statusDiv.textContent = "Imported credentials from Zotero sync settings.";
         statusDiv.style.color = "#0f6e56";
       } else {
@@ -556,7 +583,7 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
       statusDiv.style.color = "#a32d2d";
       return;
     }
-    const provider = new WebDAVProvider();
+    const provider = new WebDAVProvider(providerType);
     provider.configure(currentUrl, userInput.value, passInput.value);
     try {
       statusDiv.textContent = "Testing...";
@@ -577,25 +604,40 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
       statusDiv.style.color = "#a32d2d";
       return;
     }
-    const provider = new WebDAVProvider();
+    if (connecting.has(providerType)) return;
+    const provider = new WebDAVProvider(providerType);
     provider.configure(currentUrl, userInput.value, passInput.value);
+    // Asked only here: a click by the user, never background work
+    if (/^http:/i.test(provider.getUrl()) && !Services.prompt.confirm(
+      doc.defaultView as any, "ZotCloud", HTTP_HINT + "\n\nConnect anyway?")) {
+      statusDiv.textContent = "Not connected.";
+      statusDiv.style.color = "#6b6b6b";
+      return;
+    }
+    connecting.add(providerType);
+    connectBtn.disabled = testBtn.disabled = true;
     try {
       statusDiv.textContent = "Connecting...";
       statusDiv.style.color = "#6b6b6b";
+      // Asked before the first save, or it would only last until Zotero closes
+      if ((await unlockStore()) === "cancelled") throw new Error(STILL_LOCKED);
+      // Nothing is saved unless the server accepts these values
       await provider.authenticate();
-      // configure() already saved normalized URL + username + password to prefs
+      await provider.persist();
       const cloudFolder = folderInput.value || "/ZotCloud";
       Zotero.Prefs.set("extensions.zotcloud.cloudFolderPath", cloudFolder);
       // Multi-provider: add connection (doesn't remove existing providers)
       syncEngine.addProvider(providerType, provider, cloudFolder);
       Zotero.Prefs.set("extensions.zotcloud.provider", providerType);
       statusDiv.textContent = "Running initial sync...";
-      await syncEngine.initialSyncForConnection(providerType);
-      syncEngine.startPeriodicSync();
+      await firstSync(syncEngine, providerType);
       initPreferences(doc);
     } catch (err) {
       statusDiv.textContent = "Failed: " + (err instanceof Error ? err.message : String(err));
       statusDiv.style.color = "#a32d2d";
+    } finally {
+      connecting.delete(providerType);
+      connectBtn.disabled = testBtn.disabled = false;
     }
   });
 }
@@ -614,7 +656,7 @@ const OAUTH_CONFIG: Record<string, { prefPrefix: string; needsSecret: boolean; h
       "4. OAuth consent screen → Test users → Add your Google email address",
       "5. APIs & Services → Credentials → + Create Credentials → OAuth client ID",
       "6. Application type: Web application (NOT Desktop!), Name: ZotCloud",
-      "7. Authorized redirect URIs → Add: http://localhost:23119/oauth/callback",
+      "7. Authorized redirect URIs → Add: http://localhost:23120/oauth/callback",
       "8. Copy the Client ID and Client Secret below",
     ],
   },
@@ -701,11 +743,15 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
   let clientSecretInput: HTMLInputElement | null = null;
   if (config.needsSecret) {
     form.appendChild(fieldLabel(doc, "Client Secret"));
-    clientSecretInput = textInput(
+    const secretInput = textInput(
       doc,
-      (Zotero.Prefs.get(`extensions.zotcloud.${config.prefPrefix}.clientSecret`) as string) || "",
+      "",
       "width:100%;font-size:12px;height:32px;padding:5px 10px;border:1px solid #e0e0d8;border-radius:4px;background-color:#ffffff;color:#1a1a1a;box-sizing:border-box;box-sizing:border-box;margin-bottom:8px;",
     );
+    getSecret(clientSecretName(type)).then((secret) => {
+      if (secret && !secretInput.value) secretInput.value = secret;
+    }).catch(() => { /* locked: the field stays empty */ });
+    clientSecretInput = secretInput;
     clientSecretInput.placeholder = "Paste your Client Secret here";
     form.appendChild(clientSecretInput);
   }
@@ -737,11 +783,14 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
       return;
     }
 
-    // Save credentials to prefs
-    Zotero.Prefs.set(`extensions.zotcloud.${config.prefPrefix}.clientId`, clientId);
-    if (config.needsSecret && clientSecretInput) {
-      Zotero.Prefs.set(`extensions.zotcloud.${config.prefPrefix}.clientSecret`, clientSecretInput.value.trim());
-    }
+    if (connecting.has(type)) return;
+    connecting.add(type);
+    // The provider reads these while signing in; put back if that fails
+    const idPref = `extensions.zotcloud.${config.prefPrefix}.clientId`;
+    const previousId = (Zotero.Prefs.get(idPref) as string) || "";
+    let previousSecret: string | null = null;
+    let secretChanged = false;
+    let signedIn = false;
 
     try {
       connectBtn.textContent = "Connecting...";
@@ -749,8 +798,17 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
       statusDiv.textContent = "Opening browser for authorization...";
       statusDiv.style.color = "#6b6b6b";
 
+      if ((await unlockStore()) === "cancelled") throw new Error(STILL_LOCKED);
+      Zotero.Prefs.set(idPref, clientId);
+      if (config.needsSecret && clientSecretInput) {
+        previousSecret = await getSecret(clientSecretName(type));
+        secretChanged = true;
+        await setSecret(clientSecretName(type), clientSecretInput.value.trim());
+      }
+
       const provider = createProvider(type);
       await provider.authenticate({ interactive: true });
+      signedIn = true;
       // Multi-provider: add connection (doesn't remove existing providers)
       const cloudFolder =
         (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) || "/ZotCloud";
@@ -758,16 +816,25 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
       Zotero.Prefs.set("extensions.zotcloud.provider", type);
 
       statusDiv.textContent = "Running initial sync...";
-      await syncEngine.initialSyncForConnection(type);
-      syncEngine.startPeriodicSync();
+      await firstSync(syncEngine, type);
       initPreferences(doc);
     } catch (err) {
+      if (!signedIn) {
+        Zotero.Prefs.set(idPref, previousId);
+        if (secretChanged) await setSecret(clientSecretName(type), previousSecret || "");
+      }
       connectBtn.textContent = "Authenticate & Connect";
       connectBtn.removeAttribute("disabled");
       statusDiv.textContent = "Failed: " + (err instanceof Error ? err.message : String(err));
       statusDiv.style.color = "#a32d2d";
+    } finally {
+      connecting.delete(type);
     }
   });
+}
+
+function clientSecretName(type: ProviderType): string {
+  return type === "google-drive" ? SECRETS.gdriveClientSecret : SECRETS.pcloudClientSecret;
 }
 
 function buildSyncOptions(doc: Document, syncEngine: SyncEngine): HTMLElement {

@@ -128,7 +128,7 @@ describe("lifecycle guards (U-04)", () => {
   });
 
   it("stop() seals the provider of every connection", async () => {
-    const engine = new SyncEngine({ deviceId: "d" } as any, {} as any);
+    const engine = new SyncEngine({ deviceId: "d" } as any, { targets: new Set() } as any);
     const first = provider();
     const second = provider();
     engine.addProvider("webdav", first, "/Z");

@@ -1,7 +1,155 @@
-import { CloudProvider } from "./provider";
+import {
+  checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, VersionedData, ServerClock,
+} from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { log, logError } from "../utils/logger";
-import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
+import { STALL_TIMEOUT_MS, TransferOptions, writeBlob } from "../utils/transfer";
+import { ConflictError, httpError, NotFoundError, PermanentError } from "../utils/errors";
+import { cleanRemotePath, deletablePath } from "../utils/remote-path";
+
+/** After the last byte is sent the server may still be writing a large file. */
+const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
+import {
+  getSecret, migrateSecrets, readSecret, removeSecret, SECRETS, setSecret, settleSecrets, unsavedOrigin,
+} from "../core/credentials";
+import { transferMonitor } from "../core/transfer-monitor";
+
+/*
+ * Each connection has its own settings. "webdav" keeps the original names;
+ * "pcloud-webdav" shared them in earlier versions.
+ */
+const SHARED = { prefs: "extensions.zotcloud.webdav", secret: SECRETS.webdav };
+const PCLOUD = { prefs: "extensions.zotcloud.pcloud-webdav", secret: SECRETS.pcloudWebdav };
+
+const slot = (key: string) => (key === "pcloud-webdav" ? PCLOUD : SHARED);
+
+function pref(name: string): string {
+  return String(Zotero.Prefs.get(name) || "");
+}
+
+function savedConnections(): string[] {
+  try {
+    const keys = JSON.parse(pref("extensions.zotcloud.providers") || "[]").map((c: any) => c.key);
+    if (keys.length > 0) return keys;
+  } catch { /* unreadable list */ }
+  return [pref("extensions.zotcloud.provider")];
+}
+
+/** A pcloud-webdav connection made by an earlier version, still on the shared settings. */
+function inherits(key: string): boolean {
+  return slot(key) === PCLOUD && !pref(`${PCLOUD.prefs}.url`);
+}
+
+function cleanUrl(url: string): string {
+  return url
+    // Fix double-prefixed URLs from previous bug: https://http:/host → http:/host
+    .replace(/^https?:\/\/(https?:)/i, "$1")
+    // Fix single-slash protocols: http:/host → http://host
+    .replace(/^(https?):\/([^/])/i, "$1://$2")
+    .replace(/\/+$/, ""); // strip trailing slash → avoid //ZotCloud
+}
+
+/** A URL typed as https://user:password@host must not be saved or logged whole. */
+function splitUserInfo(url: string): { url: string; username: string; password: string } {
+  const match = url.match(/^(https?:\/\/)([^/?#]*)@(.*)$/i);
+  if (!match) return { url, username: "", password: "" };
+  const [username, ...rest] = match[2].split(":");
+  const decode = (s: string) => {
+    try { return decodeURIComponent(s); } catch { return s; }
+  };
+  return { url: match[1] + match[3], username: decode(username), password: decode(rest.join(":")) };
+}
+
+/** Saved URL and user name. `inherit` is for connections that already exist. */
+export function webdavSettings(key: string, inherit = true): { url: string; username: string } {
+  const from = inherit && inherits(key) ? SHARED : slot(key);
+  return {
+    url: splitUserInfo(cleanUrl(pref(`${from.prefs}.url`))).url,
+    username: pref(`${from.prefs}.username`),
+  };
+}
+
+/** The server a password belongs to: it is sent to no other. */
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin.toLowerCase();
+  } catch {
+    return url.toLowerCase();
+  }
+}
+
+const bindingPref = (own: typeof SHARED) => `${own.prefs}.passwordOrigin`;
+
+const binding = (own: typeof SHARED, url: string) => ({ pref: bindingPref(own), origin: originOf(url) });
+
+/** The saved password for `url`, or "" if there is none or it is another server's. */
+export async function webdavPassword(
+  key: string,
+  inherit = true,
+  url = webdavSettings(key, inherit).url,
+): Promise<string> {
+  let from = slot(key);
+  let value = await getSecret(from.secret);
+  if (value === null && inherit && inherits(key)) {
+    from = SHARED;
+    value = await getSecret(from.secret);
+  }
+  if (!value) return "";
+  const bound = unsavedOrigin(from.secret) ?? pref(bindingPref(from));
+  if (bound && bound !== originOf(url)) {
+    transferMonitor.notice(`password:${key}`,
+      `${key}: the saved password belongs to another server and was not sent. Disconnect and connect again.`);
+    return "";
+  }
+  transferMonitor.clearNotice(`password:${key}`);
+  return value;
+}
+
+/**
+ * Give an existing pcloud-webdav connection its own copy of the shared settings.
+ * False if it still depends on the shared password and no copy could be made.
+ */
+async function separatePCloud(): Promise<boolean> {
+  const saved = savedConnections();
+  if (!saved.includes("pcloud-webdav") || !inherits("pcloud-webdav")) return true;
+  const { url, username } = webdavSettings("webdav");
+  if (!url) return true;
+  const shared = await readSecret(SHARED.secret);
+  if (shared.failed) return false;
+  const password = await webdavPassword("webdav");
+  // If this fails the connection keeps using the shared settings.
+  if (password && !(await setSecret(PCLOUD.secret, password, username, binding(PCLOUD, url)))) return false;
+  Zotero.Prefs.set(`${PCLOUD.prefs}.url`, url);
+  Zotero.Prefs.set(`${PCLOUD.prefs}.username`, username);
+  Zotero.Prefs.set(bindingPref(PCLOUD), originOf(url));
+  if (saved.includes("webdav")) {
+    log("WebDAV and pCloud (WebDAV) were saved with one shared server; disconnect and reconnect one of them if it is wrong");
+  } else if (password) {
+    await removeSecret(SHARED.secret);
+  }
+  return true;
+}
+
+/** Run once at startup, before connections are restored. */
+export async function prepareCredentials(): Promise<void> {
+  const typed = splitUserInfo(cleanUrl(pref(`${SHARED.prefs}.url`)));
+  if (typed.username || typed.password) {
+    if (!typed.password || (await readSecret(SHARED.secret)).value || (await setSecret(SHARED.secret, typed.password, typed.username))) {
+      if (!pref(`${SHARED.prefs}.username`)) Zotero.Prefs.set(`${SHARED.prefs}.username`, typed.username);
+      Zotero.Prefs.set(`${SHARED.prefs}.url`, typed.url);
+    }
+  }
+  // Record which server each saved password is for, before anything can change
+  // the URL. Earlier versions write the preference together with the URL.
+  for (const own of [SHARED, PCLOUD]) {
+    const url = splitUserInfo(cleanUrl(pref(`${own.prefs}.url`))).url;
+    const fresh = own === SHARED && pref(`${SHARED.prefs}._password`);
+    if (url && (fresh || !pref(bindingPref(own)))) Zotero.Prefs.set(bindingPref(own), originOf(url));
+  }
+  await settleSecrets();
+  await separatePCloud();
+  await migrateSecrets();
+}
 
 /**
  * WebDAV provider implementation.
@@ -15,48 +163,74 @@ import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
  * Falls back to XMLHttpRequest for methods Zotero.HTTP doesn't support (PROPFIND, MKCOL).
  */
 export class WebDAVProvider implements CloudProvider {
+  private clock = new ServerClock();
   private baseUrl: string = "";
   private username: string = "";
   private password: string = "";
   private _authenticated = false;
+  /** True once the server has sent a strong ETag, usable in If-Match. */
+  private strongETags = false;
 
-  constructor() {
-    this.loadConfig();
+  get atomicVersions(): boolean {
+    return this.strongETags;
   }
 
-  private loadConfig() {
-    let savedUrl = (Zotero.Prefs.get("extensions.zotcloud.webdav.url") as string) || "";
-    // Clean up any mangled URLs from previous bugs
-    savedUrl = savedUrl.replace(/^https?:\/\/(https?:)/i, "$1");
-    savedUrl = savedUrl.replace(/^(https?):\/([^/])/i, "$1://$2");
-    savedUrl = savedUrl.replace(/\/+$/, ""); // strip trailing slash → avoid //ZotCloud
-    this.baseUrl = savedUrl;
-    this.username =
-      (Zotero.Prefs.get("extensions.zotcloud.webdav.username") as string) || "";
-    // Load password from credential manager
-    this.password = this.loadPassword();
+  /** Set by configure(): then the saved password must not be used instead. */
+  private typedIn = false;
+
+  constructor(private readonly key: string = "webdav") {
+    const { url, username } = webdavSettings(key);
+    this.baseUrl = url;
+    this.username = username;
   }
 
-  /** Configure the WebDAV connection */
+  getUrl(): string {
+    return this.baseUrl;
+  }
+
+  /** Use these values for this object only; persist() saves them. */
   configure(url: string, username: string, password: string) {
-    let normalized = url.trim().replace(/\/+$/, "");
-    // Fix double-prefixed URLs from previous bug: https://http:/host → http:/host
-    normalized = normalized.replace(/^https?:\/\/(https?:)/i, "$1");
-    // Fix single-slash protocols: http:/host → http://host
-    normalized = normalized.replace(/^(https?):\/([^/])/i, "$1://$2");
+    let normalized = cleanUrl(url.trim().replace(/\/+$/, ""));
     if (normalized && !/^https?:\/\//i.test(normalized)) {
       normalized = "https://" + normalized;
     }
-    this.baseUrl = normalized;
-    this.username = username;
-    this.password = password;
+    const typed = splitUserInfo(normalized);
+    this.baseUrl = typed.url;
+    this.username = username || typed.username;
+    this.password = password || typed.password;
+    this.typedIn = true;
+  }
 
-    Zotero.Prefs.set("extensions.zotcloud.webdav.url", this.baseUrl);
-    Zotero.Prefs.set("extensions.zotcloud.webdav.username", this.username);
-    this.savePassword(password);
+  /** Save the values of a connection that has just signed in. */
+  async persist(): Promise<void> {
+    const own = slot(this.key);
+    if (own === SHARED && !(await separatePCloud())) {
+      throw new Error("pCloud (WebDAV) still uses the same saved password, which cannot be read or saved now. " +
+        "Unlock Zotero's password store and try again, or disconnect pCloud (WebDAV) first.");
+    }
+    const previous = pref(`${own.prefs}.url`);
+    // What stays stored if saving fails is still the previous server's password.
+    if (previous && !pref(bindingPref(own))) Zotero.Prefs.set(bindingPref(own), originOf(previous));
+    const changed = previous !== this.baseUrl || pref(`${own.prefs}.username`) !== this.username;
+    const stored = await setSecret(own.secret, this.password, this.username, binding(own, this.baseUrl));
+    // An old clear-text password must not be sent to a different server later.
+    if (!stored && changed && own === SHARED) Zotero.Prefs.clear(`${SHARED.prefs}._password`);
+    Zotero.Prefs.set(`${own.prefs}.url`, this.baseUrl);
+    Zotero.Prefs.set(`${own.prefs}.username`, this.username);
+  }
+
+  /** Load the password if it is still missing; nothing is sent without one. */
+  private async ensurePassword(): Promise<void> {
+    if (!this.typedIn && !this.password) {
+      this.password = await webdavPassword(this.key, true, this.baseUrl);
+    }
+    if (!this.password) {
+      throw new Error("WebDAV authentication failed: no saved password for this server. Reconnect it in ZotCloud Settings.");
+    }
   }
 
   async authenticate(): Promise<AuthToken> {
+    if (!this.typedIn) this.password = await webdavPassword(this.key, true, this.baseUrl);
     if (!this.baseUrl) {
       throw new Error("WebDAV URL not configured");
     }
@@ -78,10 +252,7 @@ export class WebDAVProvider implements CloudProvider {
     }
 
     // Test connection with PROPFIND on base URL
-    const passHint = this.password.length > 2
-      ? this.password[0] + "***" + this.password[this.password.length - 1]
-      : "***";
-    log(`WebDAV auth: url=${this.baseUrl}, user=${this.username}, pass=${passHint} (len=${this.password.length})`);
+    log(`WebDAV auth: url=${this.baseUrl}`);
     try {
       await this.propfind("/");
       this._authenticated = true;
@@ -101,9 +272,14 @@ export class WebDAVProvider implements CloudProvider {
 
   async disconnect(): Promise<void> {
     this._authenticated = false;
-    this.removePassword();
-    // Also clear pref fallback (removePassword only handles nsILoginManager)
-    try { Zotero.Prefs.clear("extensions.zotcloud.webdav._password"); } catch { /* ok */ }
+    // If pcloud-webdav could not get its own copy, the shared one stays for it.
+    if (slot(this.key) !== SHARED || (await separatePCloud())) {
+      const alsoShared = inherits(this.key) && !savedConnections().includes("webdav");
+      await removeSecret(slot(this.key).secret);
+      if (alsoShared) await removeSecret(SHARED.secret);
+    }
+    this.password = "";
+    this.typedIn = false;
     log("WebDAV disconnected");
   }
 
@@ -114,26 +290,10 @@ export class WebDAVProvider implements CloudProvider {
   async upload(
     remotePath: string,
     data: ArrayBuffer | string,
+    options?: TransferOptions,
   ): Promise<FileMetadata> {
-    const url = this.resolvePath(remotePath);
-    const body =
-      typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
-
-    // Ensure parent directory exists
-    const parentPath = remotePath.substring(0, remotePath.lastIndexOf("/"));
-    if (parentPath) {
-      await this.ensureDirectory(parentPath);
-    }
-
-    const xhr = await this.rawRequest("PUT", url, body, {
-      "Content-Type": "application/octet-stream",
-    });
-
-    if (xhr.status < 200 || xhr.status >= 300) {
-      throw new Error(
-        `WebDAV PUT ${remotePath} failed: ${xhr.status} ${xhr.statusText}`,
-      );
-    }
+    const body = toBytes(data);
+    const xhr = await this.put(remotePath, body, {}, options);
 
     return {
       name: remotePath.split("/").pop() || "",
@@ -145,30 +305,110 @@ export class WebDAVProvider implements CloudProvider {
     };
   }
 
+  /** The browser reads the file from the disk while it sends it. */
+  async uploadFile(remotePath: string, localPath: string, options?: TransferOptions): Promise<void> {
+    await this.put(remotePath, await (File as any).createFromFileName(localPath), {}, options);
+  }
+
+  /** A large answer is kept in a temporary file, not in memory, and copied in pieces. */
+  async downloadFile(remotePath: string, localPath: string, options?: TransferOptions): Promise<void> {
+    await writeBlob((await this.get(remotePath, options, "blob")).response as Blob, localPath);
+  }
+
   async download(remotePath: string, options?: TransferOptions): Promise<ArrayBuffer> {
+    return (await this.get(remotePath, options)).response as ArrayBuffer;
+  }
+
+  async readVersioned(remotePath: string): Promise<VersionedData> {
+    const xhr = await this.get(remotePath);
+    const data = xhr.response as ArrayBuffer;
+    const etag = this.strongETag(xhr);
+    return { data, version: etag ?? await contentVersion(data) };
+  }
+
+  async writeVersioned(
+    remotePath: string,
+    data: ArrayBuffer | string,
+    expected: string | null,
+  ): Promise<string | null> {
+    const current = await readIfPresent(() => this.readVersioned(remotePath));
+    await checkUnchanged(remotePath, expected, current);
+
+    // The server repeats the check atomically, if it honours these headers.
+    const condition: Record<string, string> = {};
+    if (expected === null) condition["If-None-Match"] = "*";
+    else if (current?.version?.startsWith('"')) condition["If-Match"] = current.version;
+
+    const body = toBytes(data);
+    const etag = this.strongETag(await this.put(remotePath, body, condition));
+    if (etag) return etag;
+
+    // No ETag in the answer: take one only from a copy that is really ours.
+    const written = await this.readVersioned(remotePath);
+    return await contentVersion(written.data) === await contentVersion(body) ? written.version : null;
+  }
+
+  private strongETag(xhr: XMLHttpRequest): string | null {
+    const etag = xhr.getResponseHeader("ETag");
+    if (!etag || !etag.startsWith('"')) return null; // weak ones do not work with If-Match
+    this.strongETags = true;
+    return etag;
+  }
+
+  private async get(
+    remotePath: string, options?: TransferOptions, type: XMLHttpRequestResponseType = "arraybuffer",
+  ): Promise<XMLHttpRequest> {
+    const url = this.resolvePath(remotePath);
+    const xhr = await this.rawRequest(
+      "GET", url, undefined, { "Cache-Control": "no-cache" }, type, options,
+    );
+    if (xhr.status === 404) throw new NotFoundError(remotePath);
+    if (xhr.status !== 200) throw this.failure(`GET ${remotePath}`, xhr);
+    return xhr;
+  }
+
+  private async put(
+    remotePath: string,
+    body: Uint8Array | Blob,
+    headers: Record<string, string> = {},
+    options: TransferOptions = {},
+  ): Promise<XMLHttpRequest> {
     const url = this.resolvePath(remotePath);
 
-    const xhr = await this.rawRequest("GET", url, undefined, {}, "arraybuffer", options);
-
-    if (xhr.status === 404) {
-      throw new Error(`File not found: ${remotePath}`);
-    }
-    if (xhr.status !== 200) {
-      throw new Error(
-        `WebDAV GET ${remotePath} failed: ${xhr.status} ${xhr.statusText}`,
-      );
+    // Ensure parent directory exists
+    const parentPath = remotePath.substring(0, remotePath.lastIndexOf("/"));
+    if (parentPath) {
+      await this.ensureDirectory(parentPath);
     }
 
-    return xhr.response as ArrayBuffer;
+    // No fixed time limit: a large file on a slow line takes as long as it takes.
+    const xhr = await this.rawRequest("PUT", url, body, {
+      "Content-Type": "application/octet-stream",
+      ...headers,
+    }, undefined, options);
+
+    if (xhr.status === 412) throw new ConflictError(remotePath);
+    if (![200, 201, 202, 204].includes(xhr.status)) throw this.failure(`PUT ${remotePath}`, xhr);
+    // A login page or portal answers 200 and stores nothing.
+    if (xhr.status === 200 && /^text\/html/i.test(xhr.getResponseHeader("Content-Type") || "")) {
+      throw new Error(`WebDAV PUT ${remotePath} failed: the server answered with a web page`);
+    }
+    return xhr;
+  }
+
+  private failure(what: string, xhr: XMLHttpRequest): Error {
+    return httpError(
+      "WebDAV", what, xhr.status, xhr.statusText, xhr.getResponseHeader?.("Retry-After"),
+    );
   }
 
   async delete(remotePath: string): Promise<void> {
-    const url = this.resolvePath(remotePath);
+    const url = this.resolvePath(deletablePath(remotePath));
     const xhr = await this.rawRequest("DELETE", url);
 
-    // 204 No Content or 200 OK = success, 404 = already gone (fine)
-    if (xhr.status >= 300 && xhr.status !== 404) {
-      throw new Error(`WebDAV DELETE ${remotePath} failed: ${xhr.status}`);
+    // 404 = already gone. 207 reports the members that could NOT be deleted.
+    if (![200, 202, 204, 404].includes(xhr.status)) {
+      throw this.failure(`DELETE ${remotePath}`, xhr);
     }
   }
 
@@ -181,7 +421,7 @@ export class WebDAVProvider implements CloudProvider {
     await this.ensureDirectory(remotePath);
   }
 
-  async move(fromPath: string, toPath: string): Promise<boolean> {
+  async copy(fromPath: string, toPath: string): Promise<boolean> {
     const fromUrl = this.resolvePath(fromPath);
     const toUrl = this.resolvePath(toPath);
 
@@ -191,25 +431,29 @@ export class WebDAVProvider implements CloudProvider {
       await this.ensureDirectory(parentPath);
     }
 
-    const xhr = await this.rawRequest("MOVE", fromUrl, undefined, {
+    const xhr = await this.rawRequest("COPY", fromUrl, undefined, {
       Destination: toUrl,
-      Overwrite: "T",
+      Overwrite: "F",
     });
 
     if (xhr.status >= 200 && xhr.status < 300) {
-      log(`WebDAV MOVE ${fromPath} → ${toPath}`);
+      log(`WebDAV COPY ${fromPath} → ${toPath}`);
       return true;
     }
 
-    logError(`WebDAV MOVE failed: ${xhr.status} ${xhr.statusText}`, new Error(`MOVE ${fromPath}`));
+    logError(`WebDAV COPY failed: ${xhr.status} ${xhr.statusText}`, new Error(`COPY ${fromPath}`));
     return false;
+  }
+
+  async serverTime(path: string): Promise<number | null> {
+    return this.clock.ask(() => this.getFileInfo(path));
   }
 
   async getFileInfo(remotePath: string): Promise<FileMetadata> {
     const xml = await this.propfind(remotePath, "0");
     const results = this.parsePropfindSelf(xml, remotePath);
     if (!results) {
-      throw new Error("File not found: " + remotePath);
+      throw new NotFoundError(remotePath);
     }
     return results;
   }
@@ -218,8 +462,9 @@ export class WebDAVProvider implements CloudProvider {
     try {
       await this.propfind(remotePath, "0");
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if (err instanceof NotFoundError) return false;
+      throw err;
     }
   }
 
@@ -246,101 +491,6 @@ export class WebDAVProvider implements CloudProvider {
     return "chrome://zotcloud/content/icons/webdav.svg";
   }
 
-  // --- Credential Manager ---
-
-  private savePassword(password: string) {
-    // Always save to prefs as reliable fallback
-    Zotero.Prefs.set("extensions.zotcloud.webdav._password", password);
-
-    try {
-      const loginManager = Components.classes[
-        "@mozilla.org/login-manager;1"
-      ].getService(Components.interfaces.nsILoginManager);
-
-      // Remove existing login
-      this.removePassword();
-
-      const loginInfo = Components.classes[
-        "@mozilla.org/login-manager/loginInfo;1"
-      ].createInstance(Components.interfaces.nsILoginInfo);
-
-      loginInfo.init(
-        "chrome://zotcloud",
-        null,
-        "ZotCloud WebDAV",
-        this.username,
-        password,
-        "",
-        "",
-      );
-
-      loginManager.addLogin(loginInfo);
-    } catch (err) {
-      logError("Failed to save password to credential manager (prefs fallback active)", err);
-    }
-  }
-
-  private loadPassword(): string {
-    // Try nsILoginManager first
-    try {
-      const loginManager = Components.classes[
-        "@mozilla.org/login-manager;1"
-      ].getService(Components.interfaces.nsILoginManager);
-
-      const logins = loginManager.findLogins(
-        "chrome://zotcloud",
-        null,
-        "ZotCloud WebDAV",
-      );
-
-      log(`nsILoginManager: found ${logins.length} login(s)`);
-      if (logins.length > 0) {
-        log("Loaded WebDAV password from nsILoginManager");
-        return logins[0].password;
-      }
-    } catch (err) {
-      log("nsILoginManager unavailable: " + String(err));
-    }
-
-    // Fall back to prefs
-    try {
-      const pwd = Zotero.Prefs.get(
-        "extensions.zotcloud.webdav._password",
-      ) as string;
-      if (pwd) {
-        log("Loaded WebDAV password from prefs fallback (length=" + pwd.length + ")");
-        return pwd;
-      }
-      log("No WebDAV password in prefs either");
-    } catch (err) {
-      log("Prefs fallback failed: " + String(err));
-    }
-
-    return "";
-  }
-
-  private removePassword() {
-    // Only remove from nsILoginManager — do NOT touch prefs here.
-    // Pref cleanup happens explicitly in disconnect().
-    try {
-      const loginManager = Components.classes[
-        "@mozilla.org/login-manager;1"
-      ].getService(Components.interfaces.nsILoginManager);
-
-      const logins = loginManager.findLogins(
-        "chrome://zotcloud",
-        null,
-        "ZotCloud WebDAV",
-      );
-
-      for (const login of logins) {
-        loginManager.removeLogin(login);
-      }
-    } catch {
-      // nsILoginManager not available — nothing to remove from it
-    }
-  }
-
   // --- HTTP helpers ---
 
   private static B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -363,7 +513,8 @@ export class WebDAVProvider implements CloudProvider {
   }
 
   private resolvePath(remotePath: string): string {
-    const cleanPath = remotePath.startsWith("/") ? remotePath : "/" + remotePath;
+    // Rejects "." and "..", which would leave the cloud folder.
+    const cleanPath = cleanRemotePath(remotePath);
     // Percent-encode each path segment. Without this, new URL() in rawRequest
     // treats "#" as a fragment delimiter (dropping everything after it) and a
     // stray "%" as a malformed escape — so titles like "Model #1" or "100%"
@@ -443,11 +594,12 @@ export class WebDAVProvider implements CloudProvider {
   private async rawRequest(
     method: string,
     url: string,
-    body?: Uint8Array | string,
+    body?: Uint8Array | Blob | string,
     extraHeaders?: Record<string, string>,
     responseType?: XMLHttpRequestResponseType,
     transfer?: TransferOptions,
   ): Promise<XMLHttpRequest> {
+    await this.ensurePassword();
     // Send credentials in an Authorization: Basic header, NOT embedded in the
     // URL. URL-embedded credentials get written verbatim — password included —
     // into Zotero's own HTTP debug log (http://user:pass@host…). A header keeps
@@ -470,6 +622,7 @@ export class WebDAVProvider implements CloudProvider {
         successCodes: false, // Accept ANY status code — we handle errors ourselves
       });
       log(`${method} ${url} → ${response.status}`);
+      this.clock.note(response.getResponseHeader?.("Date"));
       // Status 0 = network-level failure (connection refused, DNS, timeout)
       if (response.status === 0) {
         throw new Error(
@@ -526,9 +679,9 @@ export class WebDAVProvider implements CloudProvider {
       if (stallTimer !== null) clearTimeout(stallTimer);
       stallTimer = null;
     };
-    const armTimer = () => {
+    const armTimer = (ms = STALL_TIMEOUT_MS) => {
       stopTimer();
-      stallTimer = setTimeout(() => cancelRequest(), STALL_TIMEOUT_MS);
+      stallTimer = setTimeout(() => cancelRequest(), ms);
     };
     return {
       timeout: 0,
@@ -538,6 +691,11 @@ export class WebDAVProvider implements CloudProvider {
           armTimer();
           transfer.onProgress?.(event.loaded, event.lengthComputable ? event.total : 0);
         });
+        xhr.upload?.addEventListener("progress", (event: ProgressEvent) => {
+          armTimer();
+          transfer.onProgress?.(event.loaded, event.lengthComputable ? event.total : 0);
+        });
+        xhr.upload?.addEventListener("load", () => armTimer(SERVER_STORE_TIMEOUT_MS));
         xhr.addEventListener("loadend", () => {
           stopTimer();
           unregister?.();
@@ -571,21 +729,26 @@ export class WebDAVProvider implements CloudProvider {
     // 207 Multi-Status is the standard PROPFIND response,
     // but some servers return 200 OK with the same XML body
     if (xhr.status === 207 || xhr.status === 200) {
+      // Anything else (login page, portal, wrong URL, cut answer) is not a listing.
+      const root = new DOMParser().parseFromString(xhr.responseText, "application/xml").documentElement;
+      if (root?.localName !== "multistatus" || root.namespaceURI !== "DAV:") {
+        throw new Error(`PROPFIND ${remotePath} failed: not a WebDAV server or a damaged answer`);
+      }
       return xhr.responseText;
     }
     if (xhr.status === 404) {
-      throw new Error(`Not found: ${remotePath}`);
+      throw new NotFoundError(remotePath);
     }
     if (xhr.status === 401) {
       throw new Error("Authentication failed — check username and password");
     }
     if (xhr.status === 403) {
-      throw new Error("Access denied — check permissions for this path");
+      throw new PermanentError("Access denied — check permissions for this path");
     }
     if (xhr.status === 405) {
-      throw new Error("WebDAV not enabled on this server (PROPFIND not allowed)");
+      throw new PermanentError("WebDAV not enabled on this server (PROPFIND not allowed)");
     }
-    throw new Error(`PROPFIND ${remotePath} failed: HTTP ${xhr.status} ${xhr.statusText || ""}`.trim());
+    throw this.failure(`PROPFIND ${remotePath}`, xhr);
   }
 
   /** PROPFIND with quota properties */
@@ -615,12 +778,7 @@ export class WebDAVProvider implements CloudProvider {
   /** Create directory, creating parents as needed */
   private async ensureDirectory(remotePath: string): Promise<void> {
     // Check if already exists
-    try {
-      await this.propfind(remotePath, "0");
-      return;
-    } catch {
-      // Doesn't exist
-    }
+    if (await this.exists(remotePath)) return;
 
     // Build parent-first
     const parts = remotePath.split("/").filter(Boolean);
@@ -628,26 +786,13 @@ export class WebDAVProvider implements CloudProvider {
 
     for (const part of parts) {
       currentPath += "/" + part;
+      if (await this.exists(currentPath)) continue;
 
-      // Check existence
-      let exists = false;
-      try {
-        await this.propfind(currentPath, "0");
-        exists = true;
-      } catch {
-        // Doesn't exist
-      }
+      const xhr = await this.rawRequest("MKCOL", this.resolvePath(currentPath));
 
-      if (!exists) {
-        const url = this.resolvePath(currentPath);
-        const xhr = await this.rawRequest("MKCOL", url);
-
-        // 201 Created, 405 Method Not Allowed (already exists), 301 redirect
-        if (xhr.status !== 201 && xhr.status !== 405 && xhr.status !== 301) {
-          throw new Error(
-            `MKCOL ${currentPath} failed: ${xhr.status} ${xhr.statusText}`,
-          );
-        }
+      // 201 Created, 405 Method Not Allowed (already exists), 301 redirect
+      if (xhr.status !== 201 && xhr.status !== 405 && xhr.status !== 301) {
+        throw this.failure(`MKCOL ${currentPath}`, xhr);
       }
     }
   }
@@ -664,13 +809,15 @@ export class WebDAVProvider implements CloudProvider {
     const responses = doc.getElementsByTagNameNS("DAV:", "response");
     const results: FileMetadata[] = [];
 
-    // hrefs come back percent-encoded; compare against the encoded base path,
-    // then decode ONLY the final name. (Decoding the whole href up front and
-    // re-parsing it with new URL() double-encodes names with spaces, and an
-    // unguarded decode throws on a stray "%", aborting the whole listing.)
-    const normalizedBaseEnc = this.resolvePath(basePath).replace(/\/+$/, "");
-    let baseUrlPathEnc = normalizedBaseEnc;
-    try { baseUrlPathEnc = new URL(normalizedBaseEnc).pathname.replace(/\/+$/, ""); } catch { /* keep */ }
+    // hrefs come back percent-encoded, and servers do not all escape alike:
+    // compare segment by segment, decoded. An unguarded decode would throw on a
+    // stray "%" and abort the whole listing.
+    const comparable = (path: string) => path.split("/").filter(Boolean).map((segment) => {
+      try { return decodeURIComponent(segment); } catch { return segment; }
+    }).join("/");
+    const ownUrl = this.resolvePath(basePath);
+    let ownPath = ownUrl;
+    try { ownPath = new URL(ownUrl).pathname; } catch { /* keep */ }
 
     for (let i = 0; i < responses.length; i++) {
       const response = responses[i];
@@ -682,7 +829,7 @@ export class WebDAVProvider implements CloudProvider {
       hrefPathEnc = hrefPathEnc.replace(/\/+$/, "");
 
       // Skip the directory itself
-      if (hrefPathEnc === baseUrlPathEnc) continue;
+      if (comparable(hrefPathEnc) === comparable(ownPath)) continue;
 
       const isDirectory =
         response.getElementsByTagNameNS("DAV:", "collection").length > 0;

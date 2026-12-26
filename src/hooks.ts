@@ -1,5 +1,6 @@
 import { ChangeTracker } from "./modules/core/change-tracker";
 import { StateManager } from "./modules/core/state-manager";
+import { Replica } from "./modules/core/replica";
 import { SyncEngine, ProviderConnectionConfig } from "./modules/core/sync-engine";
 import { initToolbar } from "./modules/ui/toolbar";
 import { initPreferences } from "./modules/ui/preferences";
@@ -7,8 +8,14 @@ import { transferMonitor } from "./modules/core/transfer-monitor";
 import { initProgressWindow, openProgressWindow, closeProgressWindow } from "./modules/ui/progress-window";
 import { CloudProvider } from "./modules/providers/provider";
 import { runMigrations } from "./modules/utils/migration";
-import { WebDAVProvider } from "./modules/providers/webdav";
+import {
+  prepareCredentials,
+  WebDAVProvider,
+  webdavPassword,
+  webdavSettings,
+} from "./modules/providers/webdav";
 import { createProvider, isWebDAVProvider, ProviderType } from "./modules/providers/factory";
+import { disposeCredentials, unlockStore } from "./modules/core/credentials";
 import { log, logError } from "./modules/utils/logger";
 import { errorMessage } from "./modules/utils/transfer";
 import { getPref, settleAttachmentLimit, takeNewlyDefaultedOptions } from "./modules/utils/prefs";
@@ -20,6 +27,7 @@ import { actionOutcome } from "./modules/ui/outcome";
 let changeTracker: ChangeTracker | null = null;
 let stateManager: StateManager | null = null;
 let syncEngine: SyncEngine | null = null;
+let replica: Replica | null = null;
 let shuttingDown = false;
 let prefPaneID: string | null = null;
 /** Every main window that has our menu and toolbar, with the way to remove them. */
@@ -48,11 +56,12 @@ async function onStartup() {
     await stateManager.init();
 
     // Initialize change tracker (Notifier listener)
-    changeTracker = new ChangeTracker(stateManager);
-    changeTracker.register();
+    replica = new Replica(stateManager);
+    changeTracker = new ChangeTracker(replica);
 
     // Initialize sync engine
-    syncEngine = new SyncEngine(stateManager, changeTracker);
+    syncEngine = new SyncEngine(stateManager, replica);
+    changeTracker.register();
 
     // A local edit should schedule a (debounced) sync, not wait up to 5 minutes
     // for the periodic timer.
@@ -72,6 +81,12 @@ async function onStartup() {
     // Before restoring: a new connection made later must not count.
     announceSettings();
 
+    // The Cloud Browser asks for the login here, so it never travels in a URL.
+    (Zotero.ZotCloud as any).getWebDAVLogin = async (key: string) =>
+      ({ ...webdavSettings(key), password: await webdavPassword(key) });
+    // Move secrets left in preferences to the password manager
+    await prepareCredentials()
+      .catch(err => logError("Could not prepare the saved sign-ins", err));
     // Auto-restore provider from saved prefs
     await restoreProvider(syncEngine);
     if (shuttingDown) return;
@@ -204,14 +219,13 @@ async function restoreSingleProvider(
   const providerType = config.type as ProviderType;
 
   if (isWebDAVProvider(providerType)) {
-    const url = Zotero.Prefs.get("extensions.zotcloud.webdav.url") as string;
-    const username = Zotero.Prefs.get("extensions.zotcloud.webdav.username") as string;
+    const { url, username } = webdavSettings(config.key);
     log(`WebDAV restore (${config.key}): url=${url ? "set" : "empty"}, username=${username ? "set" : "empty"}`);
     if (!url || !username) {
       log(`WebDAV config incomplete for ${config.key}, skipping`);
       return;
     }
-    const provider = new WebDAVProvider();
+    const provider = new WebDAVProvider(config.key);
     log(`WebDAV restore: authenticating to ${url}...`);
     await signIn(provider, config.key);
     engine.addProvider(config.key, provider, config.cloudFolder);
@@ -228,6 +242,7 @@ async function restoreSingleProvider(
 function onShutdown() {
   shuttingDown = true;
   syncEngine?.stop();
+  disposeCredentials();
   transferMonitor.dispose();
   closeProgressWindow();
   changeTracker?.unregister();
@@ -241,6 +256,7 @@ function onShutdown() {
   changeTracker = null;
   stateManager = null;
   syncEngine = null;
+  replica = null;
 
   log("Plugin shutdown");
   // The next load must not mistake this stopped instance for itself.
@@ -296,7 +312,9 @@ function setupUI(win: Window) {
     );
     syncItem.id = "zotcloud-menu-sync";
     syncItem.setAttribute("label", tr("zotcloud-menu-sync"));
-    syncItem.addEventListener("command", () => syncEngine?.syncNow({ manual: true }));
+    // A click, so a locked password store may ask for its password
+    syncItem.addEventListener("command", () =>
+      unlockStore().then(() => syncEngine?.syncNow({ manual: true })));
     menuTools.appendChild(syncItem);
 
     // Transfer progress — the only way (with the toolbar button) to open it
@@ -355,24 +373,10 @@ function setupUI(win: Window) {
         const first = connections[0];
         const isWebDAV = first.key.startsWith("webdav") || first.key.startsWith("pcloud-webdav");
         if (isWebDAV) {
-          // WebDAV: pass credentials directly for auto-connect
-          const url = Zotero.Prefs.get("extensions.zotcloud.webdav.url") as string;
-          const user = Zotero.Prefs.get("extensions.zotcloud.webdav.username") as string;
+          // WebDAV: the browser fetches the login itself, see getWebDAVLogin
+          params.set("webdav", first.key);
           const folder = first.cloudFolder;
-          if (url) params.set("url", url);
-          if (user) params.set("user", user);
           if (folder && folder !== "/ZotCloud") params.set("folder", folder);
-          try {
-            const loginManager = Components.classes[
-              "@mozilla.org/login-manager;1"
-            ].getService(Components.interfaces.nsILoginManager);
-            const logins = loginManager.findLogins(
-              "chrome://zotcloud", null, "ZotCloud WebDAV",
-            );
-            if (logins.length > 0) {
-              params.set("pass", logins[0].password);
-            }
-          } catch { /* ignore */ }
         } else {
           // OAuth provider: pass provider key — browser uses syncEngine API
           params.set("provider", first.key);

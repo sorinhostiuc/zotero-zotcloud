@@ -1,4 +1,5 @@
 import { CancelToken, TransferCancelledError } from "../core/transfer-monitor";
+import { ConflictError, NotFoundError, PermanentError, QuotaError, RateLimitError } from "./errors";
 
 export interface TransferOptions {
   token?: CancelToken;
@@ -25,8 +26,10 @@ export function isAuthError(err: unknown): boolean {
     /authentication failed|failed: 401\b|error 401\b/i.test(errorMessage(err));
 }
 
+/** True only when the service definitely said that the path does not exist. */
 export function isNotFoundError(err: unknown): boolean {
-  return /\bnot found\b|failed: 404\b/i.test(errorMessage(err));
+  // The message check is for errors that were stored as text (lastError).
+  return err instanceof NotFoundError || /^File not found: /.test(errorMessage(err));
 }
 
 /** Settle with `promise`, or reject early on cancellation or a stalled connection. */
@@ -79,6 +82,15 @@ export async function readBody(response: Response, options: TransferOptions = {}
   return result.buffer as ArrayBuffer;
 }
 
+/** Copy a blob to a file in pieces. */
+export async function writeBlob(blob: Blob, path: string): Promise<void> {
+  const CHUNK = 8 * 1024 * 1024;
+  for (let offset = 0; offset === 0 || offset < blob.size; offset += CHUNK) {
+    const bytes = new Uint8Array(await blob.slice(offset, offset + CHUNK).arrayBuffer());
+    await IOUtils.write(path, bytes, { mode: offset === 0 ? "overwrite" : "append" });
+  }
+}
+
 /** Wait that ends immediately, with an error, when cancelled. */
 export function cancellableDelay(ms: number, token: CancelToken): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -91,9 +103,54 @@ export function cancellableDelay(ms: number, token: CancelToken): Promise<void> 
   });
 }
 
-const RETRY_DELAYS_MS = [1000, 3000];
+/** Settle with `promise`, or end at once when cancelled. For requests without a time limit of their own. */
+export function cancellable<T>(promise: Promise<T>, token: CancelToken): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let unregister = () => {};
+    promise.then(
+      value => { unregister(); resolve(value); },
+      err => { unregister(); reject(token.cancelled ? new TransferCancelledError() : err); },
+    );
+    unregister = token.onCancel(() => reject(new TransferCancelledError()));
+  });
+}
 
-/** Retry temporary failures; cancellation, sign-in and missing files fail at once. */
+/** No room, or no permission, in the folder where a file has to be written. */
+export class LocalDiskError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "LocalDiskError";
+  }
+}
+
+export type FailureKind =
+  /** The user has to sign in: stop the run. */
+  | "auth"
+  /** Every other file would fail in the same way: stop the run, try again later. */
+  | "blocked"
+  /** Repeating it cannot help: wait for the user or for a new version of the file. */
+  | "permanent"
+  | "temporary";
+
+export function classifyFailure(err: unknown): FailureKind {
+  if (isAuthError(err)) return "auth";
+  if (err instanceof QuotaError || err instanceof LocalDiskError || /failed: 507\b/.test(errorMessage(err))) {
+    return "blocked";
+  }
+  if (err instanceof PermanentError || /failed: (400|403|405|413|415)\b/.test(errorMessage(err))) return "permanent";
+  return "temporary";
+}
+
+/** How long the service asked us to wait, 0 if it did not say. */
+export function retryAfter(err: unknown): number {
+  return err instanceof RateLimitError ? err.retryAfterMs : 0;
+}
+
+const RETRY_DELAYS_MS = [1000, 3000];
+/** A longer Retry-After is left to the queue, which survives a restart. */
+const MAX_WAIT_IN_RUN_MS = 60000;
+
+/** Retry temporary failures; cancellation, sign-in, missing files and definite refusals fail at once. */
 export async function withRetry<T>(
   operation: () => Promise<T>,
   token: CancelToken,
@@ -105,9 +162,13 @@ export async function withRetry<T>(
       return await operation();
     } catch (err) {
       if (token.cancelled) throw new TransferCancelledError();
-      if (attempt >= RETRY_DELAYS_MS.length || isAuthError(err) || isNotFoundError(err)) throw err;
+      const wait = Math.max(RETRY_DELAYS_MS[attempt] * (0.8 + 0.4 * Math.random()), retryAfter(err));
+      if (
+        attempt >= RETRY_DELAYS_MS.length || wait > MAX_WAIT_IN_RUN_MS || classifyFailure(err) !== "temporary" ||
+        isNotFoundError(err) || err instanceof ConflictError || err instanceof TransferCancelledError
+      ) throw err;
       onRetry?.(attempt + 1, err);
-      await cancellableDelay(RETRY_DELAYS_MS[attempt], token);
+      await cancellableDelay(wait, token);
     }
   }
 }

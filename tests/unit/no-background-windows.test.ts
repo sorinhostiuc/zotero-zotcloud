@@ -33,4 +33,10 @@ describe("background work opens no windows", () => {
     const users = files.filter(file => /interactive:\s*true/.test(readFileSync(join(root, file), "utf8")));
     expect(users).toEqual(["modules/ui/preferences.ts"]);
   });
+
+  // It opens the primary password dialog.
+  it("only menu commands and the settings pane unlock the password store", () => {
+    const users = files.filter(file => /unlockStore\(/.test(readFileSync(join(root, file), "utf8")));
+    expect(users.sort()).toEqual(["hooks.ts", "modules/core/credentials.ts", "modules/ui/preferences.ts"]);
+  });
 });

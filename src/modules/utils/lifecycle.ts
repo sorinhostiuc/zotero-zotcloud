@@ -10,7 +10,7 @@ import { TransferCancelledError } from "../core/transfer-monitor";
 /** Every method through which a provider talks to its server. */
 export const PROVIDER_REQUESTS = [
   "authenticate", "refreshToken", "upload", "download", "delete", "list",
-  "mkdir", "move", "getFileInfo", "exists", "getQuota",
+  "mkdir", "move", "copy", "getFileInfo", "exists", "getQuota",
   "readVersioned", "writeVersioned",
   // The private methods a running call makes its next request through. Sealing
   // only the public ones would let an upload already under way carry on.

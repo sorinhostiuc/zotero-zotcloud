@@ -56,10 +56,8 @@ describe.skipIf(!merged)("with upload-first Push", () => {
   });
 
   it("F-09: stop() during Force full sync ends as cancelled, not as an error", async () => {
-    const { Cloud, createClient } = await world();
-    const cloud = new Cloud();
-    const client = await createClient(cloud, "local");
-    for (const key of ["A1", "A2", "A3"]) client.add(key, `content of ${key}`);
+    const { cloud, client } = await pushed();
+    for (const key of ["B1", "B2", "B3"]) client.add(key, `content of ${key}`);
     const log = (globalThis as any).Zotero.log as ReturnType<typeof vi.fn>;
     cloud.fault = ({ op, path }: { op: string; path: string }) => {
       if (op === "PUT" && path.endsWith(".pdf") && !client.engine.stopped) {
