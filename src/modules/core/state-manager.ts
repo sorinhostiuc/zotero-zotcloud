@@ -1,6 +1,7 @@
 import { VectorClock, SyncState } from "./types";
 import { generateUUID } from "../utils/uuid";
 import { log } from "../utils/logger";
+import { getPref } from "../utils/prefs";
 
 /**
  * StateManager handles device identity and vector clock state.
@@ -22,7 +23,7 @@ export class StateManager {
 
   async init() {
     // Load or generate device ID
-    let storedId = Zotero.Prefs.get("extensions.zotcloud.deviceId") as string;
+    let storedId = getPref("deviceId");
     if (!storedId) {
       storedId = generateUUID();
       Zotero.Prefs.set("extensions.zotcloud.deviceId", storedId);
@@ -31,7 +32,7 @@ export class StateManager {
     this.deviceId = storedId;
 
     // Set default device name if empty
-    let deviceName = Zotero.Prefs.get("extensions.zotcloud.deviceName") as string;
+    let deviceName = getPref("deviceName");
     if (!deviceName) {
       deviceName = this.getDefaultDeviceName();
       Zotero.Prefs.set("extensions.zotcloud.deviceName", deviceName);
@@ -139,7 +140,7 @@ export class StateManager {
 
   /** Get the device name */
   getDeviceName(): string {
-    return (Zotero.Prefs.get("extensions.zotcloud.deviceName") as string) || "Unknown";
+    return getPref("deviceName") || "Unknown";
   }
 
   get status(): SyncState["status"] {
@@ -176,7 +177,7 @@ export class StateManager {
 
   /** Get a SyncState snapshot */
   getSyncState(): SyncState {
-    const provider = Zotero.Prefs.get("extensions.zotcloud.provider") as string;
+    const provider = getPref("provider");
     return {
       deviceId: this.deviceId,
       lastSyncTimestamp: this._lastSyncTimestamp,

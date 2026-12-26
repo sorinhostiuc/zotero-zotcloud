@@ -3,6 +3,7 @@ import { StateManager } from "./state-manager";
 import { ChangeLog } from "./change-log";
 import { generateUUID } from "../utils/uuid";
 import { log, logError } from "../utils/logger";
+import { getPref } from "../utils/prefs";
 
 /**
  * ChangeTracker listens to Zotero Notifier events and builds ChangeEvent objects.
@@ -178,12 +179,12 @@ export class ChangeTracker {
 
       // Conditionally skip notes and annotations based on user preferences
       if ((item as any).isAnnotation?.()) {
-        if (!Zotero.Prefs.get("extensions.zotcloud.syncAnnotations")) return null;
+        if (!getPref("syncAnnotations")) return null;
       } else if (item.isNote?.()) {
         if (item.parentKey) {
-          if (!Zotero.Prefs.get("extensions.zotcloud.syncChildNotes")) return null;
+          if (!getPref("syncChildNotes")) return null;
         } else {
-          if (!Zotero.Prefs.get("extensions.zotcloud.syncStandaloneNotes")) return null;
+          if (!getPref("syncStandaloneNotes")) return null;
         }
       }
 
