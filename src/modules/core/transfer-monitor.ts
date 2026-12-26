@@ -62,6 +62,8 @@ export interface JournalEntry {
 export interface TransferNotice {
   text: string;
   count: number;
+  /** Information, not a problem. */
+  info?: boolean;
 }
 
 export interface TransferState {
@@ -167,15 +169,15 @@ export class TransferMonitor {
   // --- Notices: authentication, conflicts, sync errors ---
 
   /** Repeating the same notice only bumps its counter. */
-  notice(key: string, text: string): void {
+  notice(key: string, text: string, info = false): void {
     const existing = this.notices.get(key);
     if (existing && existing.text === text) {
       existing.count++;
       this.changed();
       return;
     }
-    this.notices.set(key, { text, count: 1 });
-    this.record("error", text);
+    this.notices.set(key, info ? { text, count: 1, info } : { text, count: 1 });
+    this.record(info ? "info" : "error", text);
   }
 
   clearNotice(key: string): void {

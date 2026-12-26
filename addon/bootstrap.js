@@ -12,13 +12,16 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
     "@mozilla.org/addons/addon-manager-startup;1"
   ].getService(Components.interfaces.amIAddonManagerStartup);
   var manifestURI = Services.io.newURI(rootURI + "manifest.json");
+  // Strings are in locale/, which Zotero registers with Fluent by itself.
   chromeHandle = aomStartup.registerChrome(manifestURI, [
     ["content", "__addonRef__", rootURI + "chrome/content/"],
-    ["locale", "__addonRef__", "en-US", rootURI + "chrome/locale/en-US/"],
-    ["locale", "__addonRef__", "ro-RO", rootURI + "chrome/locale/ro-RO/"],
   ]);
 
-  Services.scriptloader.loadSubScript(rootURI + "index.js");
+  // Zotero 11 will refuse a jar: URI unless the caller says it is intended.
+  Services.scriptloader.loadSubScriptWithOptions(rootURI + "index.js", {
+    target: this,
+    allowUnsafeURL: true,
+  });
 
   await Zotero.__addonInstance__.hooks.onStartup();
 }
