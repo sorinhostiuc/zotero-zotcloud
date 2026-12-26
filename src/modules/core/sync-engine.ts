@@ -1074,7 +1074,7 @@ export class SyncEngine {
             try {
               attachManifestData = await this.provider.download(attachManifestPath);
             } catch (firstErr) {
-              const entries = await this.provider.list(`${cloudFolder}/attachments`);
+              const entries = await this.listIfPresent(`${cloudFolder}/attachments`);
               const manifestEntry = entries.find((f) => f.name === "_manifest.json" && !f.isDirectory);
               if (!manifestEntry) throw firstErr;
               log(`Attachment manifest via listing href: ${manifestEntry.path}`);
@@ -1771,7 +1771,7 @@ export class SyncEngine {
       if (counter <= ourCounter) continue;
 
       const changelogDir = `${cloudFolder}/changelog/${remoteDeviceId}`;
-      const files = await this.provider.list(changelogDir);
+      const files = await this.listIfPresent(changelogDir);
 
       files.sort((a, b) => a.name.localeCompare(b.name));
 
@@ -2229,7 +2229,7 @@ export class SyncEngine {
 
       // 2. Snapshot retention: keep each device's newest snapshot (its
       //    baseline), but only ever delete OUR OWN older snapshots.
-      const snapshots = await this.provider.list(`${cloudFolder}/snapshots`);
+      const snapshots = await this.listIfPresent(`${cloudFolder}/snapshots`);
       const snapshotFiles = snapshots
         .filter((f) => f.name.endsWith(".json") && !f.name.endsWith(".meta.json") && !f.isDirectory)
         .sort((a, b) => b.name.localeCompare(a.name)); // newest first
@@ -2266,6 +2266,16 @@ export class SyncEngine {
     }
   }
 
+  /** A folder that definitely does not exist holds nothing. */
+  private async listIfPresent(path: string): Promise<FileMetadata[]> {
+    try {
+      return await this.provider!.list(path);
+    } catch (err) {
+      if (isNotFoundError(err)) return [];
+      throw err;
+    }
+  }
+
   /** Map each device to its newest snapshot on the cloud (keyed by meta.deviceId). */
   private async snapshotsByDevice(
     cloudFolder: string,
@@ -2273,7 +2283,7 @@ export class SyncEngine {
     const result = new Map<string, { timestamp: number; path: string }>();
     if (!this.provider) return result;
 
-    const snapshots = await this.provider.list(`${cloudFolder}/snapshots`);
+    const snapshots = await this.listIfPresent(`${cloudFolder}/snapshots`);
     const snapshotFiles = snapshots.filter(
       f => f.name.endsWith(".json") && !f.name.endsWith(".meta.json") && !f.isDirectory,
     );
