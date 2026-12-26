@@ -334,8 +334,12 @@ describe("cleanup and other devices", () => {
   it("an owner that exists in a change log without a file blocks the removal", async () => {
     const a = await due();
     cloud.put(`${FOLDER}/changelog/devA/9999999999998-x.json`, JSON.stringify([
-      { type: "modify", entityType: "item", entityKey: "GONE", timestamp: Date.now(), data: { fields: {} } },
+      { type: "modify", entityType: "item", entityKey: "NOHASH", timestamp: Date.now(), data: { fields: {} } },
     ]));
+    expect((await a.engine.planCloudCleanup()).connections[0].files).toHaveLength(1);
+    const list = cloud.manifest();
+    list.files[sha("same")].itemKeys.push("NOHASH");
+    cloud.put(LIST, JSON.stringify(list));
     expect((await a.engine.planCloudCleanup()).connections[0].files).toEqual([]);
   });
 });
