@@ -153,7 +153,11 @@ describe.skipIf(ENCRYPTED)("a damaged manifest.json in an encrypted folder", () 
     mem.put = store;
 
     // Another computer made a new one after the copy.
-    mem.before = (op, path) => { if (op === "PUT" && path === at) mem.put(at, good); };
+    let copied = false;
+    mem.before = (op, path) => {
+      if (op === "PUT" && path !== at) copied = true;
+      if (copied && op === "LIST") { copied = false; mem.put(at, good); }
+    };
     await expect(engine.rebuildLists("webdav")).rejects.toThrow();
     expect(same(mem.get(at), good)).toBe(true);
   });
@@ -217,6 +221,7 @@ describe.skipIf(ENCRYPTED)("a damaged list of attachments in an encrypted folder
     const a = await withFiles("devA", mem, true);
     for (const key of ["AAAA1111", "AAAA2222"]) { a.add(key, `content ${key}`); await changed(a, key); }
     await a.sync();
+    const original = JSON.parse(new TextDecoder().decode(await a.engine.getConnections()[0].provider.download(`${F}/attachments/_manifest.json`)));
     const b = await withFiles("devB", mem);
     b.add("BBBB1111", "content BBBB1111"); await changed(b, "BBBB1111");
     await b.sync(); // A has not seen this one
@@ -240,6 +245,11 @@ describe.skipIf(ENCRYPTED)("a damaged list of attachments in an encrypted folder
     a.engine.getConnections()[0].attachmentSync.manifests.seen = null;
     expect(await store.get("u/item/AAAA2222")).toMatchObject({ f: { hash: expect.stringMatching(/^\w{64}$/) } });
     const { copies, unlisted } = await a.engine.rebuildLists("webdav");
+    // What was seen comes back as it was, not only as far as its name tells.
+    const now = JSON.parse(new TextDecoder().decode(await gate.download(`${F}/attachments/_manifest.json`)));
+    const seen = Object.entries(original.files).filter(([, e]: any) => e.itemKey === "AAAA1111");
+    expect(seen).toHaveLength(1);
+    for (const [hash, entry] of seen) expect(now.files[hash]).toEqual(entry);
     expect(copies).toEqual([expect.stringMatching(/^attachments\/_manifest\.damaged-\w{8}\.json$/)]);
     expect(same(new Uint8Array(await gate.download(`${F}/${copies[0]}`)), bad)).toBe(true);
     expect(before.filter(p => !mem.files.has(p))).toEqual([]);
