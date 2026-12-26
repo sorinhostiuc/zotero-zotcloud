@@ -3,7 +3,8 @@ import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { log, logError } from "../utils/logger";
 import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
 import {
-  getSecret, migrateSecrets, readSecret, removeSecret, SECRETS, setSecret, settleSecrets, unsavedOrigin,
+  flushPrefs, getSecret, isUnsaved, readSecret, removeSecret, SECRETS, setProviderUpgrade, setSecret,
+  settleSecrets, unsavedOrigin, upgradeSecrets,
 } from "../core/credentials";
 import { transferMonitor } from "../core/transfer-monitor";
 
@@ -123,15 +124,36 @@ async function separatePCloud(): Promise<boolean> {
   return true;
 }
 
+const urlCredentials = () => splitUserInfo(cleanUrl(pref(`${SHARED.prefs}.url`)));
+
+/** A password inside the saved URL goes to the password manager like the others. */
+async function moveUrlPassword(): Promise<void> {
+  const typed = urlCredentials();
+  if (!typed.username && !typed.password) return;
+  if (typed.password) {
+    // A password already saved is newer than the one in the URL.
+    const saved = (await readSecret(SHARED.secret)).value
+      ? !isUnsaved(SHARED.secret)
+      : await setSecret(SHARED.secret, typed.password, typed.username);
+    if (!saved) return;
+  }
+  if (!pref(`${SHARED.prefs}.username`)) Zotero.Prefs.set(`${SHARED.prefs}.username`, typed.username);
+  Zotero.Prefs.set(`${SHARED.prefs}.url`, typed.url);
+  flushPrefs();
+}
+
+setProviderUpgrade({
+  clearText: () => !!urlCredentials().password,
+  run: async () => {
+    await moveUrlPassword();
+    await separatePCloud();
+  },
+});
+
 /** Run once at startup, before connections are restored. */
 export async function prepareCredentials(): Promise<void> {
-  const typed = splitUserInfo(cleanUrl(pref(`${SHARED.prefs}.url`)));
-  if (typed.username || typed.password) {
-    if (!typed.password || (await readSecret(SHARED.secret)).value || (await setSecret(SHARED.secret, typed.password, typed.username))) {
-      if (!pref(`${SHARED.prefs}.username`)) Zotero.Prefs.set(`${SHARED.prefs}.username`, typed.username);
-      Zotero.Prefs.set(`${SHARED.prefs}.url`, typed.url);
-    }
-  }
+  // While the store is locked this keeps the URL's password in memory, to sync with.
+  await moveUrlPassword();
   // Record which server each saved password is for, before anything can change
   // the URL. Earlier versions write the preference together with the URL.
   for (const own of [SHARED, PCLOUD]) {
@@ -140,8 +162,6 @@ export async function prepareCredentials(): Promise<void> {
     if (url && (fresh || !pref(bindingPref(own)))) Zotero.Prefs.set(bindingPref(own), originOf(url));
   }
   await settleSecrets();
-  await separatePCloud();
-  await migrateSecrets();
 }
 
 /**
@@ -200,13 +220,17 @@ export class WebDAVProvider implements CloudProvider {
     const changed = previous !== this.baseUrl || pref(`${own.prefs}.username`) !== this.username;
     const stored = await setSecret(own.secret, this.password, this.username, binding(own, this.baseUrl));
     // An old clear-text password must not be sent to a different server later.
-    if (!stored && changed && own === SHARED) Zotero.Prefs.clear(`${SHARED.prefs}._password`);
+    if (!stored && changed && own === SHARED) {
+      Zotero.Prefs.clear(`${SHARED.prefs}._password`);
+      flushPrefs();
+    }
     Zotero.Prefs.set(`${own.prefs}.url`, this.baseUrl);
     Zotero.Prefs.set(`${own.prefs}.username`, this.username);
   }
 
   /** Load the password if it is still missing; nothing is sent without one. */
   private async ensurePassword(): Promise<void> {
+    if (!this.typedIn) await upgradeSecrets();
     if (!this.typedIn && !this.password) {
       this.password = await webdavPassword(this.key, true, this.baseUrl);
     }
@@ -216,7 +240,10 @@ export class WebDAVProvider implements CloudProvider {
   }
 
   async authenticate(): Promise<AuthToken> {
-    if (!this.typedIn) this.password = await webdavPassword(this.key, true, this.baseUrl);
+    if (!this.typedIn) {
+      await upgradeSecrets();
+      this.password = await webdavPassword(this.key, true, this.baseUrl);
+    }
     if (!this.baseUrl) {
       throw new Error("WebDAV URL not configured");
     }

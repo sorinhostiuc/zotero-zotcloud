@@ -1,3 +1,4 @@
+import { upgradeSecrets } from "./credentials";
 import { ChangeEvent, CloudManifest, FileMetadata } from "./types";
 import { StateManager } from "./state-manager";
 import { ChangeTracker } from "./change-tracker";
@@ -473,6 +474,8 @@ export class SyncEngine {
     log("Sync started");
 
     try {
+      // The store may have been unlocked elsewhere in Zotero since the start.
+      await upgradeSecrets();
       await ChangeLog.init();
 
       // 1. Persist pending in-memory events to SQLite
