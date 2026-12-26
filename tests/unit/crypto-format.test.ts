@@ -122,6 +122,11 @@ describe("altered objects", () => {
   });
 });
 
+it("an object of a later version is refused, even when it is genuine", async () => {
+  const head = Buffer.concat([Buffer.from("5a434c454e430002", "hex"), Buffer.alloc(44, 7)]);
+  await rejected("a", referenceSeal(reference, "a", 0, text("x"), head));
+});
+
 describe("header from the server", () => {
   const changed = (change: (h: any) => void) => {
     const h = JSON.parse(header);
@@ -152,6 +157,9 @@ describe("header from the server", () => {
   });
   it.each(["", "null", "[]", "{", "\"x\"", " ".repeat(5000)])("%j is refused", (bad) => {
     expect(() => parseHeader(bad)).toThrow();
+  });
+  it("an oversized one is not even parsed", () => {
+    expect(() => parseHeader(`${header}${" ".repeat(4097)}`)).toThrow("zotcloud-enc-header-invalid");
   });
   it("a weak header is refused even if made with the right passphrase", async () => {
     const weak = await createHeader(PASS, 1000);

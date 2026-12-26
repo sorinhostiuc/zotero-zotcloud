@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CancelToken, transferMonitor } from "../../src/modules/core/transfer-monitor";
 import {
   continueUnencrypted, createEncryptedFolder, enterPassphrase, folderRecord, inspectFolder, joinEncryptedFolder,
-  passphraseName, usePlainFolder,
+  passphraseName, SeenVersions, usePlainFolder,
 } from "../../src/modules/crypto/folder";
 import { CHUNK, createHeader } from "../../src/modules/crypto/format";
 import { CloudGate, gated } from "../../src/modules/providers/cloud-gate";
@@ -86,6 +86,17 @@ describe("making an encrypted folder", () => {
     expect(two.header).toBe(one.header);
     await gated(cloud.provider(), "webdav", F).upload(`${F}/a`, "one");
     expect(str(await gated(cloud.provider(), "dropbox", F).download(`${F}/a`))).toBe("one");
+  });
+  it("without create-only writes, the header that arrives last is the one used", async () => {
+    const other = (await createHeader(PASS)).text;
+    let sent = false;
+    cloud.before = (op) => {
+      if (op !== "PUT" || sent) return;
+      sent = true;
+      setTimeout(() => cloud.put(HEADER, other), 20); // the other device's request is still under way
+    };
+    await createEncryptedFolder(cloud.provider({ atomic: false }), KEY, F, PASS, PASS, { settleMs: 100 });
+    expect((folderRecord(KEY) as any).header).toBe(other);
   });
   it("the second device with another passphrase is told so and never replaces the header", async () => {
     const other = (await createHeader("cu totul alta fraza de acces")).text;
@@ -213,6 +224,21 @@ describe("a server that lies", () => {
     expect(str(await later.download(`${F}/manifest.json`))).toBe("old");
     expect(later.rollbackSeen).toBe("");
   });
+  it.each([true, false])("an older list is refused when read into a file too (service streams: %s)", async (streams) => {
+    const { gate } = await encrypted(a, { streams });
+    await gate.upload(`${F}/manifest.json`, "old");
+    const old = cloud.get(manifestPath());
+    await gate.upload(`${F}/manifest.json`, "new");
+    cloud.put(manifestPath(), old);
+    await fails(gate.downloadFile!(`${F}/manifest.json`, "/copy"), "zotcloud-enc-rollback");
+    expect(disk.has("/copy")).toBe(false);
+  });
+  it("what was seen is never lowered by a slower request", () => {
+    const seen = new SeenVersions(new Uint8Array(16));
+    seen.raise("manifest.json", 9);
+    seen.raise("manifest.json", 5);
+    expect(new SeenVersions(new Uint8Array(16)).get("manifest.json")).toBe(9);
+  });
   it("an unnumbered object in place of a list counts as older", async () => {
     const { gate } = await encrypted();
     await gate.upload(`${F}/manifest.json`, "new");
@@ -274,6 +300,11 @@ describe("the header", () => {
     cloud.files.delete(HEADER);
     later();
     await fails(gate.upload(`${F}/b`, "x"), "zotcloud-enc-header-missing");
+  });
+  it("is not reported as something foreign", async () => {
+    const { gate } = await encrypted();
+    await gate.list(F);
+    expect(transferMonitor.notice).not.toHaveBeenCalled();
   });
   it("cannot be reached or removed through the gate", async () => {
     const { gate } = await encrypted();
@@ -454,7 +485,7 @@ describe("transfers", () => {
     disk.set("/local", big);
     await gate.uploadFile!(`${F}/big`, "/local");
     const path = `${F}/${referenceName(reference(), "", "big")}`;
-    cloud.put(path, cloud.get(path).slice(0, 52 + CHUNK + 16)); // cut at a chunk
+    cloud.put(path, cloud.get(path).slice(0, 52 + 2 * (CHUNK + 16))); // cut at a chunk, after a good one
     await fails(gate.downloadFile!(`${F}/big`, "/copy"), "zotcloud-enc-damaged");
     expect([...disk.keys()]).toEqual(["/local"]);
   });
