@@ -183,7 +183,8 @@ describe("file operations of the engine", () => {
       { kind: "cleanup", phase: "removing", connection: "webdav", startedAt: 0, data: { created: [] } },
     ]),
     resumeOperation: vi.fn(async () => "Finished"),
-    abandonOperation: vi.fn(async () => {}),
+    planAbandonOperation: vi.fn(async (op: any) => ({ remove: [...op.data.created], kept: [] })),
+    abandonOperation: vi.fn(async (_op: any, plan: any) => ({ removed: plan.remove, kept: [] })),
     planCloudCleanup: vi.fn(),
     executeCloudCleanup: vi.fn(),
   });
@@ -268,11 +269,13 @@ describe("file operations of the engine", () => {
     await tick();
     byId("zotcloud-confirm-accept").click();
     await tick();
-    expect(fake.abandonOperation).toHaveBeenCalledWith(expect.objectContaining({ kind: "push" }));
+    expect(fake.abandonOperation).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "push" }), { remove: ["/Z/half.json"], kept: [] });
     actions("abandon")[1].click(); // a delete: forgetting it removes nothing
     await tick();
     expect(byId("zotcloud-confirm")).toBeNull();
-    expect(fake.abandonOperation).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "delete" }));
+    expect(fake.abandonOperation).toHaveBeenLastCalledWith(
+      expect.objectContaining({ kind: "delete" }), { remove: [], kept: [] });
   });
 
   it("shows nothing when the engine has no such calls", async () => {
