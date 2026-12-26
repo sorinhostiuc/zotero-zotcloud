@@ -2,7 +2,7 @@ import { AuthToken } from "../core/types";
 import { log, logError } from "../utils/logger";
 import { generateUUID } from "../utils/uuid";
 import { AuthRequiredError } from "../utils/transfer";
-import { getSecret, removeSecret, setSecret } from "../core/credentials";
+import { getSecret, removeSecret, setSecret, upgradeSecrets } from "../core/credentials";
 
 /**
  * Shared OAuth 2.0 helper for cloud providers.
@@ -485,6 +485,7 @@ export async function storeTokens(
 
 /** Load stored OAuth tokens */
 export async function loadTokens(providerName: string): Promise<AuthToken | null> {
+  await upgradeSecrets();
   const stored = await getSecret(`ZotCloud ${providerName}`);
   if (!stored) return null;
   try {
