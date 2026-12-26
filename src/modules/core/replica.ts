@@ -5,7 +5,7 @@ import {
   libraryIDOf, OBJECT_KEY, identityOf, parseRef, readObject, readWritten, refId, sameValue, writeObject,
 } from "./entity";
 import {
-  BASELINE, baselineState, conflictsOf, decide, edit, EntityState, hasOurEdits, isGone, localChanges, merge, mergeLegacy, newState,
+  alignGroupCopies, BASELINE, baselineState, conflictsOf, decide, edit, EntityState, hasOurEdits, isGone, isUntouched, localChanges, merge, mergeLegacy, newState,
   oursGone, parseStamp, sharedForm, stampFor, withLibrary,
 } from "./conflict-resolver";
 import { ChangeLog } from "./change-log";
@@ -77,7 +77,11 @@ export function mergeIncoming(
       if (state && !joining) continue;
       state = state ? merge(state, baselineState(item.fields)) : baselineState(item.fields);
       baseline = item;
-    } else if (item.kind === "state") state = state ? merge(state, item.state) : item.state;
+    } else if (item.kind === "state") {
+      if (!state) state = item.state;
+      else if (ref.lib !== "u" && device) state = merge(...alignGroupCopies(state, item.state, replaced));
+      else state = merge(state, item.state);
+    }
     else {
       // The snapshot already contains older edits. A deletion it does not know
       // about still counts if nothing happened to the item afterwards.
@@ -321,23 +325,26 @@ export class Replica {
   // --- Local edits ---
 
   /**
-   * Visit every synced object of My Library, leaving time for the interface.
+   * Visit every synced object of My Library and of the groups that can be
+   * edited here, leaving time for the interface.
    * Throws if one could not be read: the caller must not go on as if the rest
    * were the whole library.
    */
   private async forEachObject(visit: (id: string, obj: any, current: Fields) => void): Promise<void> {
-    const libraryID = Zotero.Libraries.userLibraryID;
-    await loadLibrary(libraryID);
     const Z = Zotero as any;
-    const groups: Array<[EntityType, any[]]> = [
-      ["collection", Zotero.Collections.getByLibrary(libraryID, true, true)],
-      ["search", Z.Searches?.getByLibrary?.(libraryID) || []],
-      ["item", await Zotero.Items.getAll(libraryID, false, true)],
-    ];
-    let count = 0;
+    const groups: Array<{ libraryID: number; editable: boolean }> = Z.Groups?.getAll?.() || [];
     const unreadable: string[] = [];
-    for (const [type, objects] of groups) {
-      for (const obj of objects) {
+    let count = 0;
+    for (const libraryID of [Zotero.Libraries.userLibraryID, ...groups.filter(g => g.editable).map(g => g.libraryID)]) {
+      const lib = libOf(libraryID);
+      if (!lib) continue;
+      await loadLibrary(libraryID);
+      const objects: Array<[EntityType, any]> = [
+        ...Zotero.Collections.getByLibrary(libraryID, true, true).map((obj: any): [EntityType, any] => ["collection", obj]),
+        ...(Z.Searches?.getByLibrary?.(libraryID) || []).map((obj: any): [EntityType, any] => ["search", obj]),
+        ...(await Zotero.Items.getAll(libraryID, false, true)).map((obj: any): [EntityType, any] => ["item", obj]),
+      ];
+      for (const [type, obj] of objects) {
         let current: Fields | undefined;
         try {
           current = readObject(type, obj);
@@ -350,7 +357,7 @@ export class Replica {
             unreadable.push(`${type} ${obj?.key}: ${errorMessage(err)}`);
           }
         }
-        if (current) visit(refId({ lib: "u", type, key: obj.key }), obj, current);
+        if (current) visit(refId({ lib, type, key: obj.key }), obj, current);
         if (++count % BATCH === 0) await this.store.flush();
         await breathe();
       }
@@ -363,7 +370,8 @@ export class Replica {
 
   /**
    * Compare the whole library with the sync state. Objects without a state
-   * become part of it as they are; differences are recorded as edits.
+   * become part of it as they are; differences are recorded as edits. What is
+   * in a group is not sent, only what somebody changes there.
    * An object missing here is never taken for a deletion.
    */
   async scanLibrary(): Promise<void> {
@@ -374,7 +382,7 @@ export class Replica {
         const state = states.get(id);
         if (!state) {
           this.store.put(id, baselineState(current));
-          this.store.enqueue(id, this.targets);
+          if (parseRef(id).lib === "u") this.store.enqueue(id, this.targets);
           return;
         }
         const changes = localChanges(state, current);
@@ -835,7 +843,7 @@ export class Replica {
       for (const [id, state] of states) {
         await breathe();
         const ref = parseRef(id);
-        if (!isSyncable(ref.type, state.f)) continue;
+        if (!isSyncable(ref.type, state.f) || ref.lib !== "u" && isUntouched(state)) continue;
         if (!this.cloudHas(ref, state, cloud.get(id) || [])) {
           this.store.enqueue(id, [conn]);
           count++;
