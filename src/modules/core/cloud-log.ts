@@ -316,7 +316,10 @@ export class CloudLog {
       if (!(err instanceof DamagedFileError)) incomplete = true;
     };
     const files: string[] = [];
-    const logs = await this.logFiles(remote, manifest, all);
+    // After a loss of the database (see Replica.open) this device's own files are
+    // news to it as well; one may be missing from the first listing.
+    const own = all || !!await this.store.getMeta(`own:${remote.key}`);
+    const logs = await this.logFiles(remote, manifest, own);
     const snapshots = (await this.list(remote, `${remote.folder}/snapshots`))
       .filter(f => !f.isDirectory && /^\d+\.json$/.test(f.name))
       .sort((a, b) => fileTime(b.name) - fileTime(a.name)); // newest first
@@ -357,7 +360,7 @@ export class CloudLog {
       }
       const owner = String(meta?.deviceId || "");
       if (!owner) continue;
-      if (owners.has(owner) || (!all && owner === this.me)) { files.push(name); continue; }
+      if (owners.has(owner) || (!own && owner === this.me)) { files.push(name); continue; }
       owners.add(owner);
       const covered = !all && !!meta.batches && !!meta.previous && applied.has(snapshotMark(meta.previous)) &&
         meta.batches.every(batch => applied.has(`log/${owner}/${batch}`));
@@ -593,6 +596,9 @@ export class CloudLog {
         const name = `${await this.nextFileTime(remote)}-${Math.random().toString(36).slice(2, 8)}.${extension}`;
         await remote.provider.upload(`${dir}/${name}`, JSON.stringify(events));
         await this.store.published(remote.key, part);
+        if (await this.store.getMeta(`own:${remote.key}`)) {
+          await this.store.markApplied(remote.key, [mark({ device: this.me, name, path: "" })]);
+        }
         sent += part.length;
         log(`Published ${name} (${part.length} changes)`);
       }

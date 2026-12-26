@@ -6,7 +6,7 @@ import {
 } from "./entity";
 import {
   alignGroupCopies, BASELINE, baselineState, conflictsOf, decide, edit, EntityState, hasOurEdits, isGone, isUntouched, localChanges, markEditedSince, merge, mergeLegacy, newState,
-  oursGone, parseStamp, sharedForm, stampFor, withLibrary,
+  oursGone, ownerOf, parseStamp, replacedBaselines, sharedForm, stampFor, withLibrary,
 } from "./conflict-resolver";
 import { ChangeLog } from "./change-log";
 import { loadLibraries, loadLibrary } from "./library-data";
@@ -178,7 +178,10 @@ export class Replica {
         // any more what is unsent, so no connection counts as joined and the
         // next sync compares the library with the whole cloud.
         log("zotcloud.sqlite is missing, comparing everything with the cloud");
-        for (const conn of this.targets) await this.store.setMeta(`rebuild:${conn}`, true);
+        for (const conn of this.targets) {
+          await this.store.setMeta(`rebuild:${conn}`, true);
+          await this.store.setMeta(`own:${conn}`, true);
+        }
         if (this.targets.size) transferMonitor.notice("rebuilt", tr("zotcloud-notice-rebuilt"), true);
       } else if (this.targets.size) {
         const interrupted = await this.store.getMeta<number>("firstStart");
@@ -640,7 +643,11 @@ export class Replica {
     }
     if (options.rebuild && obj && state) {
       const seen = mergeIncoming(undefined, incoming.filter(item => this.hadSeen(item)), ref, "");
-      if (seen) state = markEditedSince(state, seen, mergeIncoming(undefined, incoming, ref, "")!, this.me, this.stateManager.nextSeq());
+      const marked = seen && markEditedSince(state, seen, mergeIncoming(undefined, incoming, ref, "")!, this.me, this.stateManager.nextSeq());
+      if (marked) {
+        state = marked;
+        edited = true;
+      }
     }
     // Only for a deletion that would take effect now, not one seen before.
     if (hidden && state && !state.f.deleted && mergeIncoming(state, incoming, ref, this.me, options.joining)?.f.deleted) {
@@ -656,7 +663,11 @@ export class Replica {
     this.stateManager.raiseSeq(next.v[this.me] || 0); // after restoring an old profile
     if (options.cloudWins) next = await this.preferCloud(ref, before, next, incoming);
     const changed = !before || sharedForm(before) !== sharedForm(next);
-    if (!changed && !edited && known && incoming.length && (obj || next.f.deleted) && !options.cloudWins) {
+    // The other device holds a first value that was replaced here long ago. It
+    // cannot know that, and would ask the user.
+    const settled = !!before && !options.cloudWins &&
+      incoming.some(item => item.kind === "state" && replacedBaselines(before, item.state, next!));
+    if (!changed && !edited && !settled && known && incoming.length && (obj || next.f.deleted) && !options.cloudWins) {
       if (conn && queued.has(id) && this.isWhatTheCloudHas(ref, next, incoming)) await this.store.dequeue(id, conn);
       // Another device still shows a conflict that is settled here.
       const theirs = options.peers && conn && !conflictsOf(next) ? incoming.filter(item => item.kind === "state") : [];
@@ -710,14 +721,14 @@ export class Replica {
     }
 
     this.store.put(id, next, waiting);
-    if (changed || edited) {
+    if (changed || edited || settled) {
       this.store.enqueue(id, [...this.targets].filter(target => target !== conn));
       // An old device's edit next to ours can be judged differently elsewhere,
       // depending on what came first. Exchanging the results ends that.
       const revived = options.legacyPeers && changed && next.f.erased && !isGone(next);
       const judged = options.peers && changed && (incoming.some(item => item.kind === "event") ? hasOurEdits(next)
         : !!next.c && !this.isWhatTheCloudHas(ref, next, incoming));
-      if (conn && (edited || judged || revived || options.cloudWins && changed || options.legacyPeers && this.differsForOldPeers(ref, next, incoming))) {
+      if (conn && (edited || settled || judged || revived || options.cloudWins && changed || options.legacyPeers && this.differsForOldPeers(ref, next, incoming))) {
         this.store.enqueue(id, [conn]);
       } else if (conn && queued.has(id) && this.isWhatTheCloudHas(ref, next, incoming)) await this.store.dequeue(id, conn);
     }
@@ -735,7 +746,7 @@ export class Replica {
     if (device === this.me || reached(device, Number(clock[device]) || 0)) return true;
     // Written again later, for example in a new snapshot: is there a newer edit in it?
     const edits = item.kind === "state" ? Object.entries(item.state.v) : [];
-    return edits.length > 0 && edits.every(([id, number]) => id === this.me || reached(id, number));
+    return edits.length > 0 && edits.every(([id, number]) => ownerOf(id) === this.me || reached(ownerOf(id), number));
   }
 
   /** Keep a value edited with a newer version that an old device replaced. */
@@ -932,6 +943,7 @@ export class Replica {
   // --- Conflicts ---
 
   private side(deviceId: string, stamp: string): ConflictSide {
+    deviceId = ownerOf(deviceId);
     const names = this.deviceNames;
     const { seq } = parseStamp(stamp);
     return {

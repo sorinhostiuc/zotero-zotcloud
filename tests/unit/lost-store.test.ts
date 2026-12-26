@@ -110,6 +110,20 @@ describe("zotcloud.sqlite is lost", () => {
     expect(a.item(items[3].key).saved.fields.title).toBe("fourth");
   });
 
+  it("a library from an old backup does not overwrite what this computer had sent since", async () => {
+    const { a, b, items } = await pair();
+    await change(a, items[0], i => i.setField("title", "sent before the restore"));
+    await change(b, b.item(items[1].key), i => i.setField("title", "from B"));
+    await all(a, b); await sync(a);
+    await a.stop();
+    for (const i of [0, 1]) items[i].saved.fields.title = `T${i}`;
+    a.syncDB = new DatabaseSync(":memory:");
+    await a.start();
+    await all(a, b);
+    expect([0, 1].map(i => b.item(items[i].key).saved.fields.title)).toEqual(["sent before the restore", "from B"]);
+    expect((await conflicts(a)).sort()).toEqual([0, 1].map(i => [items[i].key, ["f:title"]]));
+  });
+
   it("Force right after the loss compares as well", async () => {
     const { a, b, items } = await pair();
     await change(a, items[0], i => i.setField("title", "offline edit"));
