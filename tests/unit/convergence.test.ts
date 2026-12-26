@@ -1,0 +1,349 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Client, Cloud, connect, Lost, restoreClock, sync, time } from "../world/world";
+
+/**
+ * Random work on several computers, with everything that goes wrong in between:
+ * offline periods, wrong clocks, requests that fail before or after they took
+ * effect, power cuts, listings that lag behind, files delivered again, and
+ * edits made while remote data is being applied. Then: all computers agree,
+ * and every value anybody entered is still somewhere, unless a person who saw
+ * it replaced it.
+ */
+
+// CONVERGENCE_SEEDS=2000 npx vitest run convergence
+const SEEDS = Number(process.env.CONVERGENCE_SEEDS) || 40;
+const FIRST = Number(process.env.CONVERGENCE_FIRST) || 1;
+
+function random(seed: number): () => number {
+  let a = seed * 0x9e3779b9;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const TEXT_FIELDS = ["title", "date", "extra", "abstractNote"];
+
+class Run {
+  rand: () => number;
+  cloud = new Cloud();
+  clients: Client[] = [];
+  connected = new Set<Client>();
+  /** Every value entered, and those a user replaced or removed knowingly. */
+  entered = new Map<string, string>();
+  replaced = new Set<string>();
+  history: string[] = [];
+  private value = 0;
+
+  constructor(readonly seed: number, readonly size: number) {
+    this.rand = random(seed);
+  }
+
+  chance = (p: number) => this.rand() < p;
+  int = (n: number) => Math.floor(this.rand() * n);
+  pick = <T>(list: T[]): T | undefined => list[this.int(list.length)];
+
+  enter(what: string): string {
+    const value = `v${++this.value}`;
+    this.entered.set(value, what);
+    return value;
+  }
+
+  replace(...values: any[]): void {
+    for (const value of values) if (/^v\d+$/.test(value)) this.replaced.add(value);
+  }
+
+  valuesOf(d: any): string[] {
+    return [...Object.values(d.fields || {}), d.note, d.name, ...(d.tags || []).map((t: any) => t.tag),
+      ...(d.creators || []).map((c: any) => c.lastName), d.ann?.Comment] as string[];
+  }
+
+  /** One thing the user of `client` does. */
+  async act(client: Client): Promise<void> {
+    client.use();
+    time.now += this.int(5000);
+    const Z = client.zotero;
+    const items = [...client.items.values()];
+    const live = items.filter(i => !i.deleted);
+    const regular = live.filter(i => i.isRegularItem());
+    const collections = [...client.collections.values()].filter(c => !c.deleted);
+    const item = this.pick(live);
+    const say = (text: string) => this.history.push(`${client.name}: ${text}`);
+    const action = this.int(13);
+
+    if (action === 0 || !regular.length) {
+      const created = new Z.Item(this.chance(0.5) ? "book" : "journalArticle");
+      created.setField("title", this.enter("title"));
+      const collection = this.pick(collections);
+      if (collection && this.chance(0.5)) created.setCollections([collection.id]);
+      await created.saveTx();
+      say(`new ${created.key} ${created.getField("title")}`);
+    } else if (action === 1) {
+      const parent = this.pick(regular)!;
+      const note = new Z.Item("note");
+      note.parentKey = parent.key;
+      note.setNote(this.enter("note"));
+      await note.saveTx();
+      say(`note ${note.key} ${note.getNote()} under ${parent.key}`);
+    } else if (action === 2) {
+      const collection = new Z.Collection();
+      collection.name = this.enter("collection");
+      const parent = this.pick(collections);
+      if (parent && this.chance(0.4)) collection.parentKey = parent.key;
+      await collection.saveTx();
+      say(`collection ${collection.key}`);
+    } else if (action === 3) {
+      const collection = this.pick(collections);
+      if (!collection) return;
+      if (this.chance(0.5)) {
+        this.replace(collection.name);
+        collection.name = this.enter("collection name");
+      } else {
+        const parent = this.pick(collections)!;
+        for (let at = parent; at; at = client.collection(at.parentKey)) if (at === collection) return;
+        collection.parentKey = parent.key;
+      }
+      await collection.saveTx();
+      say(`collection ${collection.key} is ${collection.name} in ${collection.parentKey}`);
+    } else if (action === 4) {
+      const target = this.pick(regular)!;
+      if (this.chance(0.6)) target.setTags([...target.getTags(), { tag: this.enter("tag") }]);
+      else {
+        const gone = this.pick(target.getTags() as any[]);
+        if (!gone) return;
+        this.replace(gone.tag);
+        target.setTags(target.getTags().filter((t: any) => t.tag !== gone.tag));
+      }
+      await target.saveTx();
+      say(`tags of ${target.key}: ${target.getTags().map((t: any) => t.tag)}`);
+    } else if (action === 5) {
+      const target = this.pick(regular)!;
+      target.setCollections(collections.filter(() => this.chance(0.4)).map(c => c.id));
+      await target.saveTx();
+      say(`collections of ${target.key}: ${target.getCollections()}`);
+    } else if (action === 6) {
+      const target = this.pick(regular)!;
+      this.replace(...target.getCreators().map((c: any) => c.lastName));
+      target.setCreators(this.chance(0.2) ? [] : [{ lastName: this.enter("creator"), fieldMode: this.int(2), creatorType: "author" }]);
+      await target.saveTx();
+      say(`creators of ${target.key}`);
+    } else if (action === 7 && this.chance(0.7)) {
+      item.deleted = true;
+      await item.saveTx();
+      say(`trash ${item.key}`);
+    } else if (action === 8) {
+      const target = this.pick(items.filter(i => i.deleted));
+      if (!target) return;
+      if (this.chance(0.7)) {
+        target.deleted = false;
+        await target.saveTx();
+        say(`restore ${target.key}`);
+      } else {
+        for (const one of [target, ...items.filter(i => i.parentKey === target.key)]) this.replace(...this.valuesOf(one.d));
+        say(`erase ${target.key}`);
+        await target.eraseTx();
+      }
+    } else if (action === 9 && this.chance(0.5)) {
+      const target = this.pick(collections);
+      if (!target) return;
+      target.deleted = true;
+      await target.saveTx();
+      say(`trash collection ${target.key}`);
+    } else if (item.isNote()) {
+      this.replace(item.getNote());
+      item.setNote(this.enter("note"));
+      await item.saveTx();
+      say(`note ${item.key} = ${item.getNote()}`);
+    } else {
+      const field = this.pick(TEXT_FIELDS)!;
+      this.replace(item.getField(field));
+      item.setField(field, this.chance(0.1) ? "" : this.enter(field));
+      await item.saveTx();
+      say(`${item.key}.${field} = ${item.getField(field)}`);
+    }
+  }
+
+  /** Run something that can be cut off at any moment. */
+  async risky(client: Client, action: () => Promise<unknown>): Promise<void> {
+    const calm = this.chance(0.4);
+    const kind = this.int(4);
+    const meanwhile: Promise<unknown>[] = [];
+    if (!calm) {
+      if (kind === 0) client.onRequest = () => { if (this.chance(0.1)) throw new Error("503"); };
+      if (kind === 1) client.onDone = () => { if (this.chance(0.1)) throw new Error("connection reset"); };
+      if (kind === 2) client.crashIn = this.int(400);
+      if (kind === 3) client.hidden = path => /changelog\/|snapshots\//.test(path) && path.endsWith(".json") && this.chance(0.3);
+    }
+    if (this.chance(0.3)) {
+      const before = client.onRequest;
+      client.onRequest = async (method, path) => {
+        // Not awaited: the user does not wait for the sync.
+        if (this.chance(0.1)) meanwhile.push(this.act(client).catch(() => {}));
+        await before(method, path);
+      };
+    }
+    try {
+      await action();
+    } catch (err) {
+      if (!(err instanceof Lost) && !/503|reset|power off/.test(String(err))) throw err;
+    }
+    await Promise.all(meanwhile);
+    client.onRequest = () => {};
+    client.onDone = () => {};
+    client.hidden = () => false;
+    if (client.crashIn < 0 || kind === 2) {
+      this.history.push(`${client.name}: power cut`);
+      await client.start();
+    }
+  }
+
+  async step(): Promise<void> {
+    const client = this.pick(this.clients)!;
+    client.use();
+    const dice = this.rand();
+    if (dice < 0.62) return this.act(client);
+    if (dice < 0.95) {
+      this.history.push(`${client.name}: sync`);
+      if (this.connected.has(client)) return this.risky(client, () => sync(client));
+      this.connected.add(client);
+      return this.risky(client, () => connect(client));
+    }
+    if (dice < 0.98) {
+      await client.stop();
+      return client.start();
+    }
+    // The same files come again.
+    try {
+      for (const { rowid } of client.syncDB.prepare("SELECT rowid FROM applied ORDER BY rowid").all() as any[]) {
+        if (this.chance(0.5)) client.syncDB.prepare("DELETE FROM applied WHERE rowid = ?").run(rowid);
+      }
+    } catch { /* no table yet */ }
+  }
+
+  async settle(): Promise<void> {
+    for (let round = 0; round < 12; round++) {
+      const from = this.cloud.log.length;
+      for (const client of this.clients) {
+        if (!this.connected.has(client)) {
+          this.connected.add(client);
+          await connect(client);
+        }
+        expect(await sync(client), `${client.name}: ${JSON.stringify(client.app.transferMonitor.getState().notices)}`).toBe(true);
+      }
+      if (!this.cloud.log.slice(from).some(line => / PUT /.test(line))) return;
+    }
+    throw new Error("The computers never stop sending changes to each other");
+  }
+
+  async conflicts(client: Client, resolved = false): Promise<any[]> {
+    client.use();
+    return client.app.replica.store.conflicts(resolved ? "resolved" : "open");
+  }
+
+  /** Equal, except for values that are listed as conflicts on every computer. */
+  async compare(): Promise<void> {
+    const [first, ...others] = this.clients;
+    const fieldsOf = async (client: Client) => Object.fromEntries(
+      (await this.conflicts(client)).map(c => [c.entity, c.fields.map((f: any) => f.name).sort()]).sort());
+    const open = await fieldsOf(first);
+    for (const client of others) expect(await fieldsOf(client)).toEqual(open);
+    const disputed = new Set(Object.keys(open).map(id => id.split("/")[2]));
+    const reduced = (client: Client) => {
+      const { items, collections } = client.view();
+      // A collection whose parent is not there is shown at the top; an item is not shown.
+      const skip = (key: string, map: Record<string, any>, alone = false): boolean =>
+        disputed.has(key) || (!alone && !!map[key]?.parent && (!map[map[key].parent] || skip(map[key].parent, map)));
+      return {
+        items: Object.fromEntries(Object.entries(items).filter(([key]) => !skip(key, items))
+          .map(([key, i]) => [key, { ...i, collections: i.collections.filter((c: string) => !disputed.has(c) && collections[c]) }])),
+        collections: Object.fromEntries(Object.entries(collections).filter(([key]) => !skip(key, collections, true))
+          .map(([key, c]) => [key, { ...c, parent: collections[c.parent] && !disputed.has(c.parent) ? c.parent : "" }])),
+      };
+    };
+    for (const client of others) expect(reduced(client)).toEqual(reduced(first));
+  }
+
+  /** Entities whose versions differ between computers, for the error message. */
+  async differences(): Promise<string> {
+    const states: Array<Map<string, any>> = [];
+    for (const client of this.clients) {
+      client.use();
+      const store = client.app.replica.store;
+      states.push(await store.getMany(await store.allIds()));
+    }
+    const lines: string[] = [];
+    for (const id of new Set(states.flatMap(map => [...map.keys()]))) {
+      const { sharedForm } = this.clients[0].app;
+      const forms = states.map(map => JSON.stringify(map.get(id)));
+      if (process.env.CONVERGENCE_KEY && id.endsWith(process.env.CONVERGENCE_KEY)) {
+        for (const c of this.clients) lines.push(`${c.name} library ${JSON.stringify((c.items.get(id) ?? [...c.items.values(), ...c.collections.values()].find(o => id.endsWith(o.key)) as any)?.saved)}`);
+        lines.push(id, ...forms);
+      } else if (new Set(states.map(map => map.has(id) && sharedForm(map.get(id)))).size > 1) lines.push(id, ...forms.map((form, i) => `  ${this.clients[i].name} ${form}`));
+    }
+    return lines.join("\n");
+  }
+
+  async nothingLost(): Promise<void> {
+    const present = new Set<string>();
+    for (const client of this.clients) {
+      for (const object of [...client.items.values(), ...client.collections.values()]) {
+        for (const value of this.valuesOf(object.saved)) present.add(value);
+      }
+      for (const conflict of [...await this.conflicts(client), ...await this.conflicts(client, true)]) {
+        for (const value of JSON.stringify([conflict.localVersion, conflict.remoteVersion, conflict.fields]).match(/v\d+/g) || []) present.add(value);
+      }
+    }
+    const lost = [...this.entered].filter(([value]) => !present.has(value) && !this.replaced.has(value));
+    expect(lost).toEqual([]);
+  }
+
+  async go(): Promise<void> {
+    for (let i = 0; i < this.size; i++) {
+      const client = new Client("ABC"[i], this.cloud);
+      client.skew = this.pick([0, 0, 3600_000, -86400_000, 90 * 86400_000])!;
+      await client.start();
+      this.clients.push(client);
+    }
+    for (let i = 0; i < 70; i++) await this.step();
+    // The user's own eraseTx() is counted by the world too; the add-on never erases.
+    await this.settle();
+    await this.compare();
+    await this.nothingLost();
+
+    // Decide everything on one computer.
+    const decider = this.pick(this.clients)!;
+    for (let round = 0; ; round++) {
+      const open = await this.conflicts(decider);
+      if (!open.length) break;
+      expect(round).toBeLessThan(5);
+      decider.use();
+      for (const conflict of (await decider.app.engine.listConflicts()).sort((a, b) => a.entity < b.entity ? -1 : 1)) {
+        // Deciding about a collection can settle its subcollections too.
+        if (!(await decider.app.engine.listConflicts()).some((c: any) => c.id === conflict.id)) continue;
+        const choice = conflict.canKeepBoth && this.chance(0.3) ? "both" : this.chance(0.5) ? "local" : "remote";
+        await decider.app.engine.resolveConflict(conflict.id, choice);
+      }
+      await this.settle();
+    }
+    for (const client of this.clients) expect(await this.conflicts(client)).toEqual([]);
+    await this.compare();
+    await this.nothingLost();
+  }
+}
+
+afterEach(() => { restoreClock(); vi.restoreAllMocks(); });
+
+describe.each([2, 3])("%i computers", size => {
+  it.each(Array.from({ length: SEEDS }, (_, i) => FIRST + i))("converge without losing anything (seed %i)", async seed => {
+    const run = new Run(seed, size);
+    vi.spyOn(Math, "random").mockImplementation(random(-seed)); // every run of a seed is the same
+    try {
+      await run.go();
+    } catch (err: any) {
+      err.message += `\n--- seed ${seed}, ${size} computers ---\n${run.history.slice(-(Number(process.env.CONVERGENCE_HISTORY) || 60)).join("\n")}\n${await run.differences()}`;
+      throw err;
+    }
+  });
+});
