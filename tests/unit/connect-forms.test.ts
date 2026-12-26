@@ -31,7 +31,7 @@ beforeEach(() => {
       return { status: 207, responseText: "<multistatus xmlns='DAV:'/>" };
     },
   };
-  (globalThis as any).Services.prompt = { confirm: () => { confirmations++; return confirmAnswer; } };
+  (globalThis as any).Services.prompt = { confirmEx: () => { confirmations++; return confirmAnswer ? 0 : 1; } };
 });
 
 afterEach(() => vi.unstubAllGlobals());

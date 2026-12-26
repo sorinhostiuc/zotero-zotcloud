@@ -1,4 +1,5 @@
 import { tr } from "../utils/l10n";
+import { localize } from "../utils/localize";
 
 /**
  * Translation and keyboard access for the Cloud Browser, applied to the page
@@ -61,9 +62,8 @@ function lookup(text: string): string | null {
   const bare = text.trim();
   const arrow = / [\u25B2\u25BC]$/.exec(bare)?.[0] || ""; // sorted column
   const id = STRINGS[arrow ? bare.slice(0, -arrow.length) : bare];
-  if (!id) return null;
-  const value = tr(id);
-  return value === id ? null : text.replace(bare, value + arrow);
+  const value = id ? tr(id) : localize(bare);
+  return value === (id || bare) ? null : text.replace(bare, value + (id ? arrow : ""));
 }
 
 function translate(node: any): void {

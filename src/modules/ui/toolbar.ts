@@ -1,6 +1,7 @@
 import { StateManager } from "../core/state-manager";
 import { SyncEngine } from "../core/sync-engine";
 import { transferMonitor } from "../core/transfer-monitor";
+import { localize } from "../utils/localize";
 import { tr } from "../utils/l10n";
 import { logError } from "../utils/logger";
 import { openProgressWindow } from "./progress-window";
@@ -175,7 +176,7 @@ function updateBadge(win: Window, container: HTMLElement): void {
   // Problems stay visible here instead of interrupting with a dialog.
   const problems = transfers.failures.length + transfers.notices.filter(n => !n.info).length;
   const notes = transfers.notices.filter(n => n.info).length;
-  const noticeText = transfers.notices.map(notice => notice.text).join("\n");
+  const noticeText = transfers.notices.map(notice => localize(notice.text)).join("\n");
   let title: string;
   if (transfers.paused) {
     label = tr("zotcloud-status-paused");

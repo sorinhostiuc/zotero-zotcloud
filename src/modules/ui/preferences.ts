@@ -23,6 +23,7 @@ import { confirmPlan, ConfirmPlan } from "./confirm-plan";
 import { encryptionForm, encryptionStatus } from "./encryption-settings";
 import { appendFileActions, prepareDelete, preparePush } from "./file-actions";
 import { actionOutcome } from "./outcome";
+import { localize } from "../utils/localize";
 
 /** Connections being set up, across settings windows: blocks a double Connect. */
 const connecting = new Set<string>();
@@ -30,9 +31,11 @@ const connecting = new Set<string>();
 let firstSyncError = "";
 
 const HTTP_HINT = "This server address uses http://, so your password and library travel unencrypted. Use https:// if the server offers it.";
+const HTTP_HINT_ENCRYPTED = "This server address uses http://. The content is encrypted, but the server password is still sent unprotected. Use https:// if the server offers it.";
+const httpWarning = (encrypted: boolean) => localize(encrypted ? HTTP_HINT_ENCRYPTED : HTTP_HINT);
 
-function httpHint(doc: Document, url: string): HTMLElement {
-  const hint = el(doc, "div", "font-size:11px;color:#8a5300;margin-bottom:8px;line-height:1.4;", HTTP_HINT);
+function httpHint(doc: Document, url: string, encrypted = false): HTMLElement {
+  const hint = el(doc, "div", "font-size:11px;color:#8a5300;margin-bottom:8px;line-height:1.4;", httpWarning(encrypted));
   hint.className = "zotcloud-http-hint";
   hint.style.display = /^http:/i.test(url.trim()) ? "" : "none";
   return hint;
@@ -72,6 +75,7 @@ export function initPreferences(doc: Document): void {
   appendSection(root, doc, tr("zotcloud-settings-this-device"), buildDeviceSection(doc, stateManager, syncEngine));
   appendSection(root, doc, tr("zotcloud-settings-connected-devices"), buildDeviceList(doc, syncEngine));
   appendDangerSection(root, doc, syncEngine, stateManager);
+  localizeForm(root);
   labelInputs(root);
 }
 
@@ -103,7 +107,7 @@ function buildPlan(
     title: tr(`zotcloud-confirm-${kind}-title`),
     action: tr(`zotcloud-confirm-${kind}-action`),
     targets: connections.map(c => ({
-      provider: getProviderLabel(c.key as ProviderType) || c.provider.getName(),
+      provider: localize(getProviderLabel(c.key as ProviderType) || c.provider.getName()),
       folder: c.cloudFolder,
     })),
     summary: tr(`zotcloud-confirm-${kind}-summary`) +
@@ -307,7 +311,7 @@ function buildProviderSection(doc: Document, syncEngine: SyncEngine): HTMLElemen
     info.appendChild(el(doc, "div", "font-size:11px;color:#185fa5;", statusText + lastSync));
     info.appendChild(el(doc, "div", "font-size:10px;color:#6b6b6b;", conn.cloudFolder));
     if (isWebDAVProvider(conn.key as ProviderType)) {
-      info.appendChild(httpHint(doc, webdavSettings(conn.key).url));
+      info.appendChild(httpHint(doc, webdavSettings(conn.key).url, conn.provider.encrypted));
     }
 
     info.appendChild(encryptionStatus(doc, conn, {
@@ -541,6 +545,10 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
   form.appendChild(folderInput);
   const encryption = encryptionForm(doc, { ticked: !!encryptedFolder });
   form.appendChild(encryption.element);
+  const encryptBox = encryption.element.querySelector("#zotcloud-encrypt-folder") as HTMLInputElement | null;
+  const updateHint = () => { hint.textContent = httpWarning(!!encryptBox?.checked); };
+  encryptBox?.addEventListener("change", updateHint);
+  updateHint();
 
   // Import from Zotero button (only for plain WebDAV, not presets)
   if (!preset) {
@@ -620,8 +628,12 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
     const provider = new WebDAVProvider(providerType);
     provider.configure(currentUrl, userInput.value, passInput.value);
     // Asked only here: a click by the user, never background work
-    if (/^http:/i.test(provider.getUrl()) && !Services.prompt.confirm(
-      doc.defaultView as any, "ZotCloud", HTTP_HINT + "\n\nConnect anyway?")) {
+    // Own button names: Zotero's OK and Cancel stay in English in some locales
+    const prompt = Services.prompt as any;
+    if (/^http:/i.test(provider.getUrl()) && prompt.confirmEx(
+      doc.defaultView as any, "ZotCloud", `${httpWarning(!!encryptBox?.checked)}\n\n${localize("Connect anyway?")}`,
+      prompt.BUTTON_POS_0 * prompt.BUTTON_TITLE_IS_STRING + prompt.BUTTON_POS_1 * prompt.BUTTON_TITLE_IS_STRING,
+      tr("zotcloud-provider-connect"), tr("zotcloud-confirm-cancel"), null, null, {}) !== 0) {
       statusDiv.textContent = "Not connected.";
       statusDiv.style.color = "#6b6b6b";
       return;
@@ -652,6 +664,7 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
       initPreferences(doc);
     } catch (err) {
       await undo?.().catch(error => logError("Could not put back the former encryption settings", error));
+      updateHint(); // an encrypted folder found while connecting ticks the box
       statusDiv.textContent = "Failed: " + (err instanceof Error ? err.message : String(err));
       statusDiv.style.color = "#a32d2d";
     } finally {
@@ -1054,7 +1067,7 @@ function buildFileOrganizationSection(doc: Document): HTMLElement {
         : tr("zotcloud-reorganize-nothing");
       reorgStatus.style.color = "#0f6e56";
     } catch (err) {
-      reorgStatus.textContent = tr("zotcloud-failed-with", { error: err instanceof Error ? err.message : String(err) });
+      reorgStatus.textContent = tr("zotcloud-failed-with", { error: localize(err instanceof Error ? err.message : String(err)) });
       reorgStatus.style.color = "#a32d2d";
     } finally {
       reorgBtn.removeAttribute("disabled");
@@ -1351,7 +1364,7 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
     } catch (err) {
       btn.textContent = tr("zotcloud-action-failed");
       syncStatus.style.color = "#a32d2d";
-      syncStatus.textContent = "\u2717 " + ((err as { message?: string })?.message || String(err));
+      syncStatus.textContent = "\u2717 " + localize((err as { message?: string })?.message || String(err));
       logError(label + " failed", err);
     } finally {
       setTimeout(() => { btn.textContent = label; btn.disabled = false; }, 2000);
@@ -1377,7 +1390,7 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
         run = await preparePush(doc, syncEngine, buildPlan("push", connections()));
       } catch (err) {
         syncStatus.style.color = "#a32d2d";
-        syncStatus.textContent = "\u2717 " + ((err as { message?: string })?.message || String(err));
+        syncStatus.textContent = "\u2717 " + localize((err as { message?: string })?.message || String(err));
         return;
       } finally {
         pushBtn.disabled = false;
@@ -1443,7 +1456,7 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
       deleteBtn.textContent = tr("zotcloud-actions-deleted");
       setTimeout(() => { deleteBtn.textContent = deleteLabel; deleteBtn.disabled = false; }, 2000);
     } catch (err) {
-      failed((err as { message?: string })?.message || String(err));
+      failed(localize((err as { message?: string })?.message || String(err)));
       logError("Delete cloud data failed", err);
     }
   };

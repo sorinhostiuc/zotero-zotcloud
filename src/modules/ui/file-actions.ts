@@ -8,6 +8,7 @@
  * done again instead, from a fresh plan with its own list and confirmation.
  */
 import { logError } from "../utils/logger";
+import { localize } from "../utils/localize";
 import { tr } from "../utils/l10n";
 import { ConfirmPlan, confirmPlan } from "./confirm-plan";
 
@@ -54,7 +55,7 @@ interface FileEngine {
   abandonOperation?(op: Operation, plan: AbandonPlan): Promise<{ removed: string[]; kept: string[] }>;
 }
 
-const message = (err: unknown) => (err as { message?: string })?.message || String(err);
+const message = (err: unknown) => localize((err as { message?: string })?.message || String(err));
 
 /**
  * Ask before a Push. Returns the push to run, or null if the user gave up.
@@ -223,7 +224,7 @@ export function appendFileActions(
         row.appendChild(box);
         const reason = [
           tr(`zotcloud-missing-reason-${file.reason}`),
-          file.error,
+          localize(file.error || ""),
           file.inCloud ? "" : tr("zotcloud-missing-not-in-cloud"),
         ].filter(Boolean).join("; ");
         row.appendChild(make("span", "", `${file.title} (${file.fileName}): ${reason}`));
