@@ -158,7 +158,7 @@ zotcloud-confirm-pull-summary = The cloud state is applied to your local library
 zotcloud-confirm-pull-irreversible = This cannot be undone: local changes to items that also exist in the cloud are overwritten.
 zotcloud-confirm-delete-title = Delete cloud data?
 zotcloud-confirm-delete-action = Delete cloud data
-zotcloud-confirm-delete-summary = Everything in the folder above is erased: library data, attachments and any other file stored there. Your local library is not touched.
+zotcloud-confirm-delete-summary = The files listed below are erased from the folder above. Files that ZotCloud did not create stay, and your local library is not touched.
 zotcloud-confirm-delete-irreversible = This cannot be undone. Files that were never downloaded to this computer are lost.
 zotcloud-confirm-disconnect-title = Disconnect this provider?
 zotcloud-confirm-disconnect-action = Disconnect
@@ -235,3 +235,14 @@ zotcloud-conflict-apply-all = Apply to all similar conflicts
 zotcloud-conflict-resolve = Resolve
 zotcloud-conflict-skip = Skip
 zotcloud-conflict-resolve-all = Resolve All
+zotcloud-plan-checking = Checking the cloud...
+zotcloud-plan-items-replaced = Items that exist only in the cloud and will be replaced
+zotcloud-plan-files-kept = Files that exist only in the cloud and are kept
+zotcloud-plan-removed = Files that will be erased
+zotcloud-plan-foreign = Files not created by ZotCloud, which stay
+zotcloud-missing-files = { $count ->
+        [one] { $count } file is in the cloud but not on this computer. Pull Cloud → Local downloads it.
+       *[other] { $count } files are in the cloud but not on this computer. Pull Cloud → Local downloads them.
+    }
+zotcloud-interrupted-operation = An operation on the cloud data was interrupted ({ $connections }). Nothing was lost; run it again to finish it.
+zotcloud-reorganize-failed = { $failed } file(s) could not be moved and stay where they were; { $moved } moved

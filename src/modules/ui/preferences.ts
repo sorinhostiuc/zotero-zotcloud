@@ -1,4 +1,5 @@
 import { SyncEngine, ProviderConnection } from "../core/sync-engine";
+import type { PushPlan, RemovalPlan } from "../core/cloud-plan";
 import { StateManager } from "../core/state-manager";
 import { AttachmentSync, ItemMetadata } from "../core/attachment-sync";
 import {
@@ -57,13 +58,13 @@ function currentCloudFolder(syncEngine?: SyncEngine): string {
 }
 
 /**
- * What the confirmation dialog says. INTEGRATION POINT for lot FILES: once
- * planPush() and planCloudCleanup() exist, "push" and "delete" must put their
- * exact lists (names of the files) in `groups` instead of this general text.
+ * What the confirmation dialog says. For "push" and "delete" the groups are the
+ * exact lists of the plan that is then executed.
  */
 function buildPlan(
   kind: "push" | "pull" | "delete" | "disconnect",
   connections: ProviderConnection[],
+  groups: ConfirmPlan["groups"] = [],
 ): ConfirmPlan {
   return {
     title: tr(`zotcloud-confirm-${kind}-title`),
@@ -73,9 +74,23 @@ function buildPlan(
       folder: c.cloudFolder,
     })),
     summary: tr(`zotcloud-confirm-${kind}-summary`),
-    groups: [],
+    groups: groups.filter(group => group.names.length > 0),
     irreversible: tr(`zotcloud-confirm-${kind}-irreversible`),
   };
+}
+
+function pushGroups(plan: PushPlan): ConfirmPlan["groups"] {
+  return [
+    { title: tr("zotcloud-plan-items-replaced"), names: plan.replaces.itemsOnlyInCloud },
+    { title: tr("zotcloud-plan-files-kept"), names: plan.attachmentsOnlyInCloud.map(f => f.name) },
+  ];
+}
+
+function deleteGroups(plan: RemovalPlan): ConfirmPlan["groups"] {
+  return [
+    { title: tr("zotcloud-plan-removed"), names: plan.connections.flatMap(c => c.remove) },
+    { title: tr("zotcloud-plan-foreign"), names: plan.connections.flatMap(c => c.foreign) },
+  ];
 }
 
 // --- Helpers ---
@@ -1274,7 +1289,7 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
 
   const connections = () => syncEngine.getConnections().filter(c => c.enabled);
   /** Nothing to confirm without a connection: the action itself explains. */
-  const confirmed = async (kind: "push" | "pull") =>
+  const confirmed = async (kind: "pull") =>
     connections().length === 0 || confirmPlan(doc, buildPlan(kind, connections()));
 
   // Push to cloud button
@@ -1282,8 +1297,25 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
   const pushBtn = styledButton(doc, push, true);
   pushBtn.id = "zotcloud-push";
   pushBtn.addEventListener("click", async () => {
-    if (!await confirmed("push")) return;
-    await runSyncAction(pushBtn, push, tr("zotcloud-actions-pushing"), () => syncEngine.pushToCloud());
+    let plan: PushPlan | null = null;
+    pushBtn.disabled = true;
+    syncStatus.style.color = "#6b6b6b";
+    syncStatus.textContent = tr("zotcloud-plan-checking");
+    try {
+      plan = await syncEngine.planPush();
+      if (plan.blockers.length) throw new Error(plan.blockers.join("\n"));
+      syncStatus.textContent = "";
+      if (!await confirmPlan(doc, buildPlan("push", connections(), pushGroups(plan)))) return;
+    } catch (err) {
+      syncStatus.style.color = "#a32d2d";
+      syncStatus.textContent = "\u2717 " + ((err as { message?: string })?.message || String(err));
+      return;
+    } finally {
+      pushBtn.disabled = false;
+    }
+    const approved = plan;
+    await runSyncAction(pushBtn, push, tr("zotcloud-actions-pushing"),
+      () => syncEngine.pushToCloud({ plan: approved }));
   });
 
   // Pull from cloud button
@@ -1320,16 +1352,24 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
   const deleteBtn = dangerButton(doc, deleteLabel, async () => {
     const all = syncEngine.getConnections();
     if (all.length === 0) return;
-    if (!await confirmPlan(doc, buildPlan("delete", all))) return;
     deleteBtn.disabled = true;
-    deleteBtn.textContent = tr("zotcloud-actions-deleting");
+    syncStatus.textContent = "";
     try {
-      await syncEngine.deleteAllCloudData();
+      const plan = await syncEngine.planDeleteCloudData();
+      if (plan.blockers.length) throw new Error(plan.blockers.join("\n"));
+      if (!await confirmPlan(doc, buildPlan("delete", all, deleteGroups(plan)))) {
+        deleteBtn.disabled = false;
+        return;
+      }
+      deleteBtn.textContent = tr("zotcloud-actions-deleting");
+      await syncEngine.deleteAllCloudData(plan);
       deleteBtn.textContent = tr("zotcloud-actions-deleted");
       setTimeout(() => { deleteBtn.textContent = deleteLabel; deleteBtn.disabled = false; }, 2000);
     } catch (err) {
       deleteBtn.textContent = tr("zotcloud-action-failed");
       deleteBtn.disabled = false;
+      syncStatus.style.color = "#a32d2d";
+      syncStatus.textContent = "\u2717 " + ((err as { message?: string })?.message || String(err));
       logError("Delete cloud data failed", err);
     }
   });
