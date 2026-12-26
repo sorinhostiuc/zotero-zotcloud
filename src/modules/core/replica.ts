@@ -517,7 +517,7 @@ export class Replica {
   }
 
   private async applyOne(
-    conn: string | null, id: string, incoming: Incoming[], options: ApplyOptions, queued: Set<string>,
+    conn: string | null, id: string, incoming: Incoming[], options: ApplyOptions, queued: Set<string>, kept?: string,
   ): Promise<string | null> {
     const ref = parseRef(id);
     const libraryID = libraryIDOf(ref.lib);
@@ -565,7 +565,18 @@ export class Replica {
       return null;
     }
 
-    this.keepReplaced(ref, before || next, next, replaced);
+    const losing = JSON.stringify(replaced);
+    if (losing !== "{}" && losing !== kept) {
+      // On disk before the library changes: after a crash in between nothing
+      // would tell any more that this value was there. Then look again.
+      this.keepReplaced(ref, before || next, next, replaced);
+      if (edited) {
+        this.store.put(id, before!);
+        this.store.enqueue(id, this.targets);
+      }
+      await this.store.flush();
+      return this.applyOne(conn, id, incoming, options, queued, losing);
+    }
 
     let error: string | null = null;
     const target = next.f;
@@ -619,7 +630,6 @@ export class Replica {
   /** Keep a value edited with a newer version that an old device replaced. */
   private keepReplaced(ref: EntityRef, before: EntityState, next: EntityState, replaced: Fields): void {
     const names = Object.keys(replaced);
-    if (!names.length) return;
     const stamp = stampFor(next, names[0]);
     this.store.saveConflict({
       ...this.record(ref, before, names.map(name => this.field(name, replaced[name], next.f[name])), { ...next.f }),
