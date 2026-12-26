@@ -4,7 +4,11 @@ import {
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { log, logError } from "../utils/logger";
 import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
-import { ConflictError, httpError, NotFoundError } from "../utils/errors";
+import { ConflictError, httpError, NotFoundError, PermanentError } from "../utils/errors";
+import { cleanRemotePath, deletablePath } from "../utils/remote-path";
+
+/** After the last byte is sent the server may still be writing a large file. */
+const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
 
 /**
  * WebDAV provider implementation.
@@ -200,13 +204,18 @@ export class WebDAVProvider implements CloudProvider {
       await this.ensureDirectory(parentPath);
     }
 
+    // No fixed time limit: a large file on a slow line takes as long as it takes.
     const xhr = await this.rawRequest("PUT", url, body, {
       "Content-Type": "application/octet-stream",
       ...headers,
-    });
+    }, undefined, {});
 
     if (xhr.status === 412) throw new ConflictError(remotePath);
-    if (xhr.status < 200 || xhr.status >= 300) throw this.failure(`PUT ${remotePath}`, xhr);
+    if (![200, 201, 202, 204].includes(xhr.status)) throw this.failure(`PUT ${remotePath}`, xhr);
+    // A login page or portal answers 200 and stores nothing.
+    if (xhr.status === 200 && /^text\/html/i.test(xhr.getResponseHeader("Content-Type") || "")) {
+      throw new Error(`WebDAV PUT ${remotePath} failed: the server answered with a web page`);
+    }
     return xhr;
   }
 
@@ -217,12 +226,12 @@ export class WebDAVProvider implements CloudProvider {
   }
 
   async delete(remotePath: string): Promise<void> {
-    const url = this.resolvePath(remotePath);
+    const url = this.resolvePath(deletablePath(remotePath));
     const xhr = await this.rawRequest("DELETE", url);
 
-    // 204 No Content or 200 OK = success, 404 = already gone (fine)
-    if (xhr.status >= 300 && xhr.status !== 404) {
-      throw new Error(`WebDAV DELETE ${remotePath} failed: ${xhr.status}`);
+    // 404 = already gone. 207 reports the members that could NOT be deleted.
+    if (![200, 202, 204, 404].includes(xhr.status)) {
+      throw this.failure(`DELETE ${remotePath}`, xhr);
     }
   }
 
@@ -272,8 +281,9 @@ export class WebDAVProvider implements CloudProvider {
     try {
       await this.propfind(remotePath, "0");
       return true;
-    } catch {
-      return false;
+    } catch (err) {
+      if (err instanceof NotFoundError) return false;
+      throw err;
     }
   }
 
@@ -417,7 +427,8 @@ export class WebDAVProvider implements CloudProvider {
   }
 
   private resolvePath(remotePath: string): string {
-    const cleanPath = remotePath.startsWith("/") ? remotePath : "/" + remotePath;
+    // Rejects "." and "..", which would leave the cloud folder.
+    const cleanPath = cleanRemotePath(remotePath);
     // Percent-encode each path segment. Without this, new URL() in rawRequest
     // treats "#" as a fragment delimiter (dropping everything after it) and a
     // stray "%" as a malformed escape — so titles like "Model #1" or "100%"
@@ -580,9 +591,9 @@ export class WebDAVProvider implements CloudProvider {
       if (stallTimer !== null) clearTimeout(stallTimer);
       stallTimer = null;
     };
-    const armTimer = () => {
+    const armTimer = (ms = STALL_TIMEOUT_MS) => {
       stopTimer();
-      stallTimer = setTimeout(() => cancelRequest(), STALL_TIMEOUT_MS);
+      stallTimer = setTimeout(() => cancelRequest(), ms);
     };
     return {
       timeout: 0,
@@ -592,6 +603,8 @@ export class WebDAVProvider implements CloudProvider {
           armTimer();
           transfer.onProgress?.(event.loaded, event.lengthComputable ? event.total : 0);
         });
+        xhr.upload?.addEventListener("progress", () => armTimer());
+        xhr.upload?.addEventListener("load", () => armTimer(SERVER_STORE_TIMEOUT_MS));
         xhr.addEventListener("loadend", () => {
           stopTimer();
           unregister?.();
@@ -625,6 +638,11 @@ export class WebDAVProvider implements CloudProvider {
     // 207 Multi-Status is the standard PROPFIND response,
     // but some servers return 200 OK with the same XML body
     if (xhr.status === 207 || xhr.status === 200) {
+      // Anything else (login page, portal, wrong URL, cut answer) is not a listing.
+      const root = new DOMParser().parseFromString(xhr.responseText, "application/xml").documentElement;
+      if (root?.localName !== "multistatus" || root.namespaceURI !== "DAV:") {
+        throw new Error(`PROPFIND ${remotePath} failed: not a WebDAV server or a damaged answer`);
+      }
       return xhr.responseText;
     }
     if (xhr.status === 404) {
@@ -634,12 +652,12 @@ export class WebDAVProvider implements CloudProvider {
       throw new Error("Authentication failed — check username and password");
     }
     if (xhr.status === 403) {
-      throw new Error("Access denied — check permissions for this path");
+      throw new PermanentError("Access denied — check permissions for this path");
     }
     if (xhr.status === 405) {
-      throw new Error("WebDAV not enabled on this server (PROPFIND not allowed)");
+      throw new PermanentError("WebDAV not enabled on this server (PROPFIND not allowed)");
     }
-    throw new Error(`PROPFIND ${remotePath} failed: HTTP ${xhr.status} ${xhr.statusText || ""}`.trim());
+    throw this.failure(`PROPFIND ${remotePath}`, xhr);
   }
 
   /** PROPFIND with quota properties */
@@ -669,12 +687,7 @@ export class WebDAVProvider implements CloudProvider {
   /** Create directory, creating parents as needed */
   private async ensureDirectory(remotePath: string): Promise<void> {
     // Check if already exists
-    try {
-      await this.propfind(remotePath, "0");
-      return;
-    } catch {
-      // Doesn't exist
-    }
+    if (await this.exists(remotePath)) return;
 
     // Build parent-first
     const parts = remotePath.split("/").filter(Boolean);
@@ -682,26 +695,13 @@ export class WebDAVProvider implements CloudProvider {
 
     for (const part of parts) {
       currentPath += "/" + part;
+      if (await this.exists(currentPath)) continue;
 
-      // Check existence
-      let exists = false;
-      try {
-        await this.propfind(currentPath, "0");
-        exists = true;
-      } catch {
-        // Doesn't exist
-      }
+      const xhr = await this.rawRequest("MKCOL", this.resolvePath(currentPath));
 
-      if (!exists) {
-        const url = this.resolvePath(currentPath);
-        const xhr = await this.rawRequest("MKCOL", url);
-
-        // 201 Created, 405 Method Not Allowed (already exists), 301 redirect
-        if (xhr.status !== 201 && xhr.status !== 405 && xhr.status !== 301) {
-          throw new Error(
-            `MKCOL ${currentPath} failed: ${xhr.status} ${xhr.statusText}`,
-          );
-        }
+      // 201 Created, 405 Method Not Allowed (already exists), 301 redirect
+      if (xhr.status !== 201 && xhr.status !== 405 && xhr.status !== 301) {
+        throw this.failure(`MKCOL ${currentPath}`, xhr);
       }
     }
   }
@@ -718,13 +718,15 @@ export class WebDAVProvider implements CloudProvider {
     const responses = doc.getElementsByTagNameNS("DAV:", "response");
     const results: FileMetadata[] = [];
 
-    // hrefs come back percent-encoded; compare against the encoded base path,
-    // then decode ONLY the final name. (Decoding the whole href up front and
-    // re-parsing it with new URL() double-encodes names with spaces, and an
-    // unguarded decode throws on a stray "%", aborting the whole listing.)
-    const normalizedBaseEnc = this.resolvePath(basePath).replace(/\/+$/, "");
-    let baseUrlPathEnc = normalizedBaseEnc;
-    try { baseUrlPathEnc = new URL(normalizedBaseEnc).pathname.replace(/\/+$/, ""); } catch { /* keep */ }
+    // hrefs come back percent-encoded, and servers do not all escape alike:
+    // compare segment by segment, decoded. An unguarded decode would throw on a
+    // stray "%" and abort the whole listing.
+    const comparable = (path: string) => path.split("/").filter(Boolean).map((segment) => {
+      try { return decodeURIComponent(segment); } catch { return segment; }
+    }).join("/");
+    const ownUrl = this.resolvePath(basePath);
+    let ownPath = ownUrl;
+    try { ownPath = new URL(ownUrl).pathname; } catch { /* keep */ }
 
     for (let i = 0; i < responses.length; i++) {
       const response = responses[i];
@@ -736,7 +738,7 @@ export class WebDAVProvider implements CloudProvider {
       hrefPathEnc = hrefPathEnc.replace(/\/+$/, "");
 
       // Skip the directory itself
-      if (hrefPathEnc === baseUrlPathEnc) continue;
+      if (comparable(hrefPathEnc) === comparable(ownPath)) continue;
 
       const isDirectory =
         response.getElementsByTagNameNS("DAV:", "collection").length > 0;
