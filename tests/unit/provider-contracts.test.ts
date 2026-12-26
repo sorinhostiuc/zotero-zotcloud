@@ -7,6 +7,7 @@ import { cleanRemotePath, normalizeCloudFolder, safeRelative } from "../../src/m
 import { WebDAVProvider } from "../../src/modules/providers/webdav";
 import { DropboxProvider } from "../../src/modules/providers/dropbox";
 import { GoogleDriveProvider } from "../../src/modules/providers/google-drive";
+import { fakeDrive } from "./fake-cloud";
 
 const text = (b: ArrayBuffer) => new TextDecoder().decode(new Uint8Array(b));
 const buffer = (s: string) => new TextEncoder().encode(s).buffer as ArrayBuffer;
@@ -160,21 +161,18 @@ describe("versioned writes (Dropbox, by rev)", () => {
 
 describe("versioned writes (compare before write)", () => {
   it("refuses to overwrite content that changed (Google Drive)", async () => {
+    const drive = fakeDrive();
+    vi.stubGlobal("fetch", drive.fetch);
     const provider = new GoogleDriveProvider();
-    let stored: string | null = "old";
-    provider.download = async () => {
-      if (stored === null) throw new NotFoundError("/Z/m.json");
-      return buffer(stored);
-    };
-    provider.upload = vi.fn(async (_p, data) => { stored = String(data); return {} as any; });
+    (provider as any).token = { accessToken: "t", expiresAt: Date.now() + 3600e3 };
+    await provider.upload("/Z/m.json", "old");
     const { version } = await provider.readVersioned("/Z/m.json");
-    stored = "changed elsewhere";
+    await provider.upload("/Z/m.json", "changed elsewhere");
     await expect(provider.writeVersioned("/Z/m.json", "mine", version)).rejects.toBeInstanceOf(ConflictError);
     await expect(provider.writeVersioned("/Z/m.json", "mine", null)).rejects.toBeInstanceOf(ConflictError);
-    expect(provider.upload).not.toHaveBeenCalled();
-    stored = null;
-    await provider.writeVersioned("/Z/m.json", "mine", null);
-    expect(stored).toBe("mine");
+    expect(text(await provider.download("/Z/m.json"))).toBe("changed elsewhere");
+    await provider.writeVersioned("/Z/n.json", "mine", null);
+    expect(text(await provider.download("/Z/n.json"))).toBe("mine");
     expect(provider.atomicVersions).toBe(false);
   });
 });

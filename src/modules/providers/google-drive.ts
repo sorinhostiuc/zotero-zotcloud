@@ -1,5 +1,6 @@
 import {
-  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, VersionedData,
+  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadDeadline,
+  VersionedData,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
@@ -12,15 +13,18 @@ import {
 } from "./oauth-helper";
 import { log, logError } from "../utils/logger";
 import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
-import { NotFoundError } from "../utils/errors";
-import { cleanRemotePath } from "../utils/remote-path";
+import {
+  ConflictError, httpError, NotFoundError, parseRetryAfter, QuotaError, RateLimitError,
+} from "../utils/errors";
+import { cleanRemotePath, deletablePath } from "../utils/remote-path";
 
 /**
  * Google Drive provider.
  * Uses Google Drive API v3 (REST) with OAuth 2.0.
  *
  * File layout: Uses a dedicated "ZotCloud" folder in user's Drive root.
- * Upload: Multipart for <5MB, resumable for larger files.
+ * Upload: one request up to 5 MB, resumable (in chunks) above that.
+ * Delete: moves to the Drive trash, where the user can still restore it.
  * Rate limits: 12,000 requests/day, 1,000 requests/100s/user.
  */
 
@@ -28,10 +32,17 @@ const API_BASE = "https://www.googleapis.com/drive/v3";
 const UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3";
 const FOLDER_TYPE = "application/vnd.google-apps.folder";
 
+/** Inside '...' of a search query, backslash and quote are escaped. */
+function escapeQuery(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+}
+
 export class GoogleDriveProvider implements CloudProvider {
   private token: AuthToken | null = null;
   private folderCache = new Map<string, string>(); // folder path → id; files are never cached
   private creatingFolders = new Map<string, Promise<string | null>>();
+  private simpleLimit = 5 * 1024 * 1024;
+  private chunkSize = 8 * 1024 * 1024; // resumable chunks: multiples of 256 KB
   readonly atomicVersions = false; // v3 has no conditional writes
 
   private readonly oauthConfig: OAuthConfig = {
@@ -130,16 +141,27 @@ export class GoogleDriveProvider implements CloudProvider {
     remotePath: string,
     data: ArrayBuffer | string,
   ): Promise<FileMetadata> {
+    const path = cleanRemotePath(remotePath);
+    return this.toFileMetadata((await this.store(path, toBytes(data))).file, path);
+  }
+
+  private async store(path: string, body: Uint8Array): Promise<{
+    file: any; parentId: string; name: string; created: boolean;
+  }> {
     await this.ensureAuth();
 
-    const parentPath = remotePath.substring(0, remotePath.lastIndexOf("/"));
-    const fileName = remotePath.split("/").pop() || "";
-    const parentId = await this.ensureFolderPath(parentPath);
+    const name = path.split("/").pop() || "";
+    const parentId = await this.ensureFolderPath(path.substring(0, path.lastIndexOf("/")) || "/");
 
     // Check if file already exists
-    const existingId: string | undefined = (await this.findChild(fileName, parentId))?.id;
-    const body =
-      typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
+    const existingId: string | undefined = (await this.findChild(name, parentId))?.id;
+    const done = (file: any) => ({ file, parentId, name, created: !existingId });
+    const metadata = JSON.stringify(existingId ? {} : { name, parents: [parentId] });
+
+    if (body.byteLength > this.simpleLimit) {
+      return done(await this.uploadResumable(existingId, metadata, body));
+    }
+    const deadline = (r: Promise<Response>) => uploadDeadline(r, body.byteLength);
 
     if (existingId) {
       // Update existing file
@@ -148,35 +170,62 @@ export class GoogleDriveProvider implements CloudProvider {
         "PATCH",
         body,
         { "Content-Type": "application/octet-stream" },
+        deadline,
       );
-      const result = await response.json();
-      return this.toFileMetadata(result, remotePath);
+      return done(await response.json());
     }
 
     // Create new file (multipart upload)
-    const metadata = JSON.stringify({
-      name: fileName,
-      parents: [parentId],
-    });
-
     const boundary = "zotcloud_boundary_" + Date.now();
-    const multipartBody = this.buildMultipartBody(
-      boundary,
-      metadata,
-      body,
-    );
-
     const response = await this.apiRequest(
       `${UPLOAD_BASE}/files?uploadType=multipart`,
       "POST",
-      multipartBody,
+      this.buildMultipartBody(boundary, metadata, body),
+      { "Content-Type": `multipart/related; boundary=${boundary}` },
+      deadline,
+    );
+    return done(await response.json());
+  }
+
+  /** Nothing changes in Drive until the last chunk has arrived. */
+  private async uploadResumable(
+    existingId: string | undefined,
+    metadata: string,
+    body: Uint8Array,
+  ): Promise<any> {
+    const total = body.byteLength;
+    const start = await this.apiRequest(
+      `${UPLOAD_BASE}/files${existingId ? "/" + existingId : ""}?uploadType=resumable`,
+      existingId ? "PATCH" : "POST",
+      metadata,
       {
-        "Content-Type": `multipart/related; boundary=${boundary}`,
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": "application/octet-stream",
+        "X-Upload-Content-Length": String(total),
       },
     );
+    const session = start.headers.get("Location");
+    if (!session || new URL(session).origin !== new URL(UPLOAD_BASE).origin) {
+      throw new Error("Google Drive did not open an upload session");
+    }
 
-    const result = await response.json();
-    return this.toFileMetadata(result, remotePath);
+    let offset = 0;
+    for (;;) {
+      const chunk = body.subarray(offset, offset + this.chunkSize);
+      const response = await this.apiRequest(
+        session,
+        "PUT",
+        chunk,
+        { "Content-Range": `bytes ${offset}-${offset + chunk.byteLength - 1}/${total}` },
+        r => uploadDeadline(r, chunk.byteLength),
+      );
+      if (response.status !== 308) return response.json();
+      // 308: continue after the last byte Drive says it has.
+      const range = /-(\d+)$/.exec(response.headers.get("Range") || "");
+      const next = range ? Number(range[1]) + 1 : 0;
+      if (next <= offset || next >= total) throw new Error("Google Drive upload made no progress");
+      offset = next;
+    }
   }
 
   async download(remotePath: string, options?: TransferOptions): Promise<ArrayBuffer> {
@@ -190,7 +239,7 @@ export class GoogleDriveProvider implements CloudProvider {
       "GET",
       undefined,
       undefined,
-      options,
+      r => guard(r, options?.token),
     );
 
     return readBody(response, options);
@@ -206,18 +255,48 @@ export class GoogleDriveProvider implements CloudProvider {
     data: ArrayBuffer | string,
     expected: string | null,
   ): Promise<string | null> {
-    await checkUnchanged(remotePath, expected, await readIfPresent(() => this.readVersioned(remotePath)));
-    await this.upload(remotePath, data);
+    const path = cleanRemotePath(remotePath);
+    await checkUnchanged(remotePath, expected, await readIfPresent(() => this.readVersioned(path)));
+    const { file, parentId, name, created } = await this.store(path, toBytes(data));
+    if (expected === null && created) {
+      // Drive allows two files with one name. The oldest is the real one.
+      const winner = await this.findChild(name, parentId);
+      if (winner && winner.id !== file.id) {
+        await this.trash(file.id);
+        throw new ConflictError(remotePath);
+      }
+    }
     return contentVersion(data);
   }
 
   async delete(remotePath: string): Promise<void> {
     await this.ensureAuth();
+    const parts = deletablePath(remotePath).split("/").filter(Boolean);
+    const name = parts.pop()!;
+    const parentId = await this.folderId(parts, false);
+    if (!parentId) return; // Already gone
 
-    const fileId = await this.resolveFileId(remotePath);
-    if (!fileId) return; // Already gone
+    const matches = await this.search(
+      `name = '${escapeQuery(name)}' and '${parentId}' in parents and trashed = false`,
+      "id,mimeType",
+    );
+    // Every file of that name, or the next one would take its place.
+    const files = matches.filter(f => f.mimeType !== FOLDER_TYPE);
+    for (const match of files.length ? files : matches.slice(0, 1)) await this.trash(match.id);
+    this.folderCache.clear();
+  }
 
-    await this.apiRequest(`${API_BASE}/files/${fileId}`, "DELETE");
+  private async trash(fileId: string): Promise<void> {
+    try {
+      await this.apiRequest(
+        `${API_BASE}/files/${fileId}`,
+        "PATCH",
+        JSON.stringify({ trashed: true }),
+        { "Content-Type": "application/json" },
+      );
+    } catch (err) {
+      if (!(err instanceof NotFoundError)) throw err;
+    }
   }
 
   async list(remotePath: string): Promise<FileMetadata[]> {
@@ -337,17 +416,14 @@ export class GoogleDriveProvider implements CloudProvider {
     method: string,
     body?: any,
     extraHeaders?: Record<string, string>,
-    transfer?: TransferOptions,
+    limit: (request: Promise<Response>) => Promise<Response> = r => guard(r),
   ): Promise<Response> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.token!.accessToken}`,
       ...extraHeaders,
     };
 
-    const send = () => {
-      const request = fetch(url, { method, headers, body });
-      return transfer ? guard(request, transfer.token) : request;
-    };
+    const send = () => limit(fetch(url, { method, headers, body }));
     let response = await send();
 
     if (response.status === 401) {
@@ -357,15 +433,26 @@ export class GoogleDriveProvider implements CloudProvider {
       response = await send();
     }
 
-    if (response.status === 404 && method !== "DELETE") {
-      throw new NotFoundError(url.split("?")[0]);
-    }
-    if (!response.ok && method !== "DELETE") {
-      const errorText = await response.text();
-      throw new Error(`Google Drive API error ${response.status}: ${errorText}`);
+    // 308 is how a resumable upload says "send the next chunk".
+    if (!response.ok && response.status !== 308) {
+      throw await this.apiError(url.split("?")[0], response);
     }
 
     return response;
+  }
+
+  private async apiError(url: string, response: Response): Promise<Error> {
+    const text = await response.text();
+    let reason = "";
+    try { reason = JSON.parse(text).error?.errors?.[0]?.reason || ""; } catch { /* not JSON */ }
+    const retryAfter = response.headers.get("Retry-After");
+
+    if (response.status === 404) return new NotFoundError(url);
+    if (/^(userRateLimitExceeded|rateLimitExceeded|dailyLimitExceeded)$/.test(reason)) {
+      return new RateLimitError(`Google Drive rate limit (${reason})`, parseRetryAfter(retryAfter));
+    }
+    if (reason === "storageQuotaExceeded") return new QuotaError("Google Drive is full");
+    return httpError("Google Drive", "request", response.status, text, retryAfter);
   }
 
   /** Resolve a path like /ZotCloud/changelog/xxx to a Google Drive file ID */
@@ -400,9 +487,8 @@ export class GoogleDriveProvider implements CloudProvider {
 
   /** The oldest file or folder with this name in a folder. */
   private async findChild(name: string, parentId: string): Promise<any | null> {
-    const escaped = name.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
     const files = await this.search(
-      `name = '${escaped}' and '${parentId}' in parents and trashed = false`,
+      `name = '${escapeQuery(name)}' and '${parentId}' in parents and trashed = false`,
       "id,mimeType",
       true,
     );

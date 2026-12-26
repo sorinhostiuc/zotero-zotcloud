@@ -48,7 +48,7 @@ export function fakeDrive() {
       const session = sessions.get(url.pathname)!;
       const range = /bytes (\d+)-(\d+)\/(\d+)/.exec(call.headers["Content-Range"])!;
       if (Number(range[1]) !== session.data.length) return json({}, 400);
-      session.data.push(...call.body);
+      for (const b of call.body) session.data.push(b);
       if (session.data.length < session.total) {
         return new Response(null, { status: 308, headers: { Range: `bytes=0-${session.data.length - 1}` } });
       }

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GoogleDriveProvider } from "../../src/modules/providers/google-drive";
-import { NotFoundError } from "../../src/modules/utils/errors";
-import { fakeDrive, str } from "./fake-cloud";
+import { ConflictError, NotFoundError } from "../../src/modules/utils/errors";
+import { fakeDrive, json, str } from "./fake-cloud";
 
 let drive: ReturnType<typeof fakeDrive>;
 let provider: GoogleDriveProvider;
@@ -76,5 +76,71 @@ describe("Drive lookups and listings", () => {
   it("parallel uploads create each folder once", async () => {
     await Promise.all(["a", "b", "c"].map(n => provider.upload(`/Z/attachments/${n}.pdf`, n)));
     expect(drive.files.filter(f => f.folder)).toHaveLength(2);
+  });
+});
+
+describe("Drive uploads, delete and errors", () => {
+  const error = (status: number, reason: string, headers: Record<string, string> = {}) =>
+    json({ error: { code: status, message: reason, errors: [{ reason }] } }, status, headers);
+
+  it("uploads above 5 MB are resumable, in chunks, for new and existing files", async () => {
+    (provider as any).chunkSize = 1024 * 1024;
+    for (const letter of ["a", "b"]) {
+      const data = letter.repeat(5 * 1024 * 1024 + 7);
+      drive.calls.length = 0;
+      await provider.upload("/Z/big.bin", data);
+      expect(drive.calls.filter(c => c.url.includes("/session/"))).toHaveLength(6);
+      expect(drive.calls.some(c => c.url.includes("uploadType=resumable"))).toBe(true);
+      expect(await text("/Z/big.bin")).toBe(data);
+      expect(drive.files.filter(f => f.name === "big.bin")).toHaveLength(1);
+    }
+  });
+
+  it("delete moves every file of that name to the trash", async () => {
+    await provider.upload("/Z/a", "1");
+    drive.add("a", drive.files.find(f => f.name === "Z")!.id, false, "2");
+    await provider.delete("/Z/a");
+    await provider.delete("/Z/a");
+    expect(drive.live()).toEqual(["/Z"]);
+    expect(drive.files.filter(f => f.name === "a")).toHaveLength(2);
+    expect(drive.calls.some(c => c.method === "DELETE")).toBe(false);
+  });
+
+  it("D-17: a refused delete is an error", async () => {
+    await provider.upload("/Z/a", "1");
+    drive.state.fail = c => (c.method === "PATCH" || c.method === "DELETE" ? error(500, "backendError") : null);
+    await expect(provider.delete("/Z/a")).rejects.toThrow("500");
+    await expect(provider.delete("/")).rejects.toThrow("root");
+  });
+
+  it("D-24: rate limits, quota and sign-in have their own errors", async () => {
+    await provider.upload("/Z/a", "1");
+    const cases: Array<[number, string, string]> = [
+      [403, "userRateLimitExceeded", "RateLimitError"], [403, "rateLimitExceeded", "RateLimitError"],
+      [429, "tooMany", "RateLimitError"], [503, "backendError", "RateLimitError"],
+      [403, "storageQuotaExceeded", "QuotaError"], [403, "forbidden", "PermanentError"],
+    ];
+    for (const [status, reason, name] of cases) {
+      drive.state.fail = () => error(status, reason, { "Retry-After": "9" });
+      await expect(provider.download("/Z/a"), reason).rejects.toMatchObject({ name });
+    }
+  });
+
+  it("B-16: rejects dot segments", async () => {
+    await expect(provider.download("/Z/../x")).rejects.toThrow("not allowed");
+    expect(drive.calls).toHaveLength(0);
+  });
+
+  it("writeVersioned(null) that loses a race removes its own copy", async () => {
+    await provider.mkdir("/Z");
+    const z = drive.files[0].id;
+    drive.state.fail = c => {
+      if (c.url.includes("uploadType=multipart")) drive.add("m.json", z, false, "theirs");
+      return null;
+    };
+    await expect(provider.writeVersioned("/Z/m.json", "mine", null)).rejects.toBeInstanceOf(ConflictError);
+    drive.state.fail = null;
+    expect(await text("/Z/m.json")).toBe("theirs");
+    expect(drive.files.filter(f => !f.trashed && f.name === "m.json")).toHaveLength(1);
   });
 });
