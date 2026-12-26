@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { change, Client, Cloud, connect, newItem, restoreClock, sync } from "../world/world";
+import { change, Client, Cloud, connect, newItem, restoreClock, sync, time } from "../world/world";
 
 afterEach(restoreClock);
 const F = "/ZotCloud";
@@ -68,6 +68,47 @@ describe("two connections (contract 9)", () => {
     expect(await sync(client)).toBe(true);
     const sent = two.names(`${F}/changelog/dev-A`).flatMap(name => two.json(`${F}/changelog/dev-A/${name}`));
     expect(sent.map((e: any) => e.entityKey)).toContain(item.key);
+  });
+});
+
+describe("change files of the same millisecond", () => {
+  for (const [add, remove] of [["7-aaa", "7-zzz"], ["7-zzz", "7-aaa"]]) {
+    it(`of an old version: a deletion comes after the addition (${add}, ${remove})`, async () => {
+      const cloud = new Cloud();
+      const a = new Client("A", cloud);
+      await a.start(); await connect(a);
+      const event = JSON.parse(batch("FROMX000", 7))[0];
+      cloud.put(`${F}/changelog/x/${add}.json`, JSON.stringify([event]));
+      cloud.put(`${F}/changelog/x/${remove}.json`, JSON.stringify([{ ...event, id: "e8", vectorClock: { x: 8 }, type: "delete", data: {} }]));
+      await sync(a);
+      expect(a.view().items).toEqual({});
+    });
+  }
+
+  it("this version names its files in the order it wrote them, whatever the clock does", async () => {
+    const cloud = new Cloud();
+    const a = new Client("A", cloud);
+    await a.start(); await connect(a);
+    // An old version uses the folder too, so a push writes change files.
+    const manifest = cloud.json(`${F}/manifest.json`);
+    cloud.put(`${F}/manifest.json`, JSON.stringify({ ...manifest, devices: { ...manifest.devices, old: { name: "Old" } } }));
+    time.still = true;
+    const written = () => cloud.log.filter(line => /PUT .*\/(changelog|snapshots)\/.*\.json$/.test(line) && !line.includes(".meta."))
+      .map(line => Number(/\/(\d+)[^/]*$/.exec(line)![1]));
+    const item = await newItem(a, "book", i => i.setField("title", "T"));
+    await sync(a);
+    await a.app.engine.pushToCloud();
+    await change(a, item, i => i.setField("title", "after"));
+    await sync(a);
+    a.skew = -3600_000;
+    await change(a, item, i => i.setField("title", "the clock went back"));
+    await sync(a);
+    const times = written();
+    expect(times.length).toBeGreaterThanOrEqual(5);
+    // In a push the snapshot is prepared first and uploaded last.
+    expect(new Set(times).size).toBe(times.length);
+    const logs = cloud.log.filter(line => /PUT .*\/changelog\//.test(line)).map(line => Number(/\/(\d+)[^/]*$/.exec(line)![1]));
+    expect(logs).toEqual([...logs].sort((x, y) => x - y));
   });
 });
 

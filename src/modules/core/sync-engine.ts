@@ -856,6 +856,7 @@ export class SyncEngine {
       content: {
         deviceId: this.stateManager.deviceId,
         uploadFiles: async () => (await this.uploadLibraryFiles(true)).failed,
+        fileTime: () => this.cloudLog.nextFileTime(remote),
         events: async () => {
           snapshot = await this.cloudLog.prepareSnapshot(remote);
           const manifest = await this.cloudLog.readManifest(remote) || { devices: {}, vectorClock: {} } as CloudManifest;

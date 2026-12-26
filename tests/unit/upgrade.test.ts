@@ -57,6 +57,30 @@ for (const tag of OLD_VERSIONS) describe.skipIf(!oldVersion(tag))(`upgrade from 
     return { cloud, a, b, items };
   };
 
+  it("applies a change of the same millisecond as one that was applied before", async () => {
+    const event = (counter: number, type: string, title: string) => JSON.stringify([{
+      id: `e${counter}`, deviceId: "x", timestamp: 100, vectorClock: { x: counter }, type,
+      entityType: "item", entityKey: "FROMX000", libraryID: 1, data: { fields: { itemType: "book", title }, creators: [], tags: [], collections: [] },
+    }]);
+    const cloud = new Cloud();
+    const a = new Client("A", cloud, oldVersion(tag)!);
+    await a.start();
+    await connect(a);
+    const manifest = "/ZotCloud/manifest.json";
+    const publish = (counter: number, name: string, data: string) => {
+      cloud.put(`/ZotCloud/changelog/x/${name}`, data);
+      const now = cloud.json(manifest);
+      cloud.put(manifest, JSON.stringify({ ...now, devices: { ...now.devices, x: { name: "X" } }, vectorClock: { ...now.vectorClock, x: counter } }));
+    };
+    publish(1, "1790009999999-zzz.json", event(1, "add", "first"));
+    await sync(a);
+    expect(a.item("FROMX000").saved.fields.title).toBe("first");
+    publish(2, "1790009999999-aaa.json", event(2, "modify", "second"));
+    await upgrade(a);
+    await sync(a);
+    expect(a.item("FROMX000").saved.fields.title).toBe("second");
+  });
+
   it("changes nothing: no conflicts, no replay, no upload, nothing erased", async () => {
     const { cloud, a, b } = await history();
     const before = a.view();

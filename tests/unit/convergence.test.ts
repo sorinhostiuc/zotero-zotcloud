@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { Client, Cloud, connect, Lost, restoreClock, sync, time } from "../world/world";
+import { Client, Cloud, connect, Lost, restoreClock, sync, pass, time } from "../world/world";
 import { OLD_VERSIONS, oldVersion } from "../world/legacy";
 
 /**
@@ -90,7 +90,7 @@ export class Run {
   private async work(client: Client): Promise<void> {
     client.use();
     this.acting = client;
-    time.now += this.int(5000);
+    pass(this.int(5000));
     const Z = client.zotero;
     const items = [...client.items.values()];
     const live = items.filter(i => !i.deleted);
@@ -234,6 +234,8 @@ export class Run {
   async step(): Promise<void> {
     const client = this.pick(this.old ? [...this.clients, this.old] : this.clients)!;
     client.use();
+    // Now and then, several files are written within one millisecond.
+    if (this.chance(time.still ? 0.2 : 0.05)) time.still = !time.still;
     const dice = this.rand();
     if (dice < 0.62) return this.act(client);
     if (dice < 0.95) {
@@ -255,6 +257,7 @@ export class Run {
   }
 
   async settle(): Promise<void> {
+    time.still = false;
     for (let round = 0; round < 12; round++) {
       const from = this.cloud.log.length;
       if (this.old) await (this.connected.has(this.old) ? sync(this.old) : connect(this.old)).catch(() => {});

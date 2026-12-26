@@ -362,7 +362,8 @@ const realNow = Date.now.bind(Date);
 /** WORLD_SOURCE=v0.1.11 runs the tests against that version, to see them fail there. */
 const BEFORE = process.env.WORLD_SOURCE ? oldVersion(process.env.WORLD_SOURCE)! : "";
 
-export const time = { now: 1_790_000_000_000 };
+export const time = { now: 1_790_000_000_000, /** Everything happens in the same millisecond. */ still: false };
+export const pass = (ms: number): void => { if (!time.still) time.now += ms; };
 /** The clock the add-on of the running client sees. */
 let current: Client | null = null;
 
@@ -602,14 +603,14 @@ export async function connect(client: Client, key = "webdav", cloud = client.clo
 /** One sync. Returns false when it failed. */
 export async function sync(client: Client): Promise<boolean> {
   client.use();
-  time.now += 1000;
+  pass(1000);
   await client.app.engine.syncNow({ manual: true });
   return client.app.state.status !== "error";
 }
 
 export async function newItem(client: Client, type: string, set: (item: any) => void = () => {}): Promise<any> {
   client.use();
-  time.now += 10;
+  pass(10);
   const item = new client.zotero.Item(type);
   set(item);
   await item.saveTx();
@@ -618,7 +619,7 @@ export async function newItem(client: Client, type: string, set: (item: any) => 
 
 export async function newCollection(client: Client, name: string, parentKey = ""): Promise<any> {
   client.use();
-  time.now += 10;
+  pass(10);
   const collection = new client.zotero.Collection();
   collection.name = name;
   collection.parentKey = parentKey;
@@ -628,11 +629,12 @@ export async function newCollection(client: Client, name: string, parentKey = ""
 
 export async function change(client: Client, object: any, set: (object: any) => void): Promise<void> {
   client.use();
-  time.now += 10;
+  pass(10);
   set(object);
   await object.saveTx();
 }
 
 export function restoreClock(): void {
   Date.now = realNow;
+  time.still = false;
 }

@@ -395,6 +395,10 @@ export class CloudLog {
       }
       return true;
     });
+    // Old versions name a file by the millisecond and a random part. Their
+    // counters tell the order of two files of the same millisecond.
+    const first = (file: LogFile) => Number(cache.get(file.path)?.[0]?.vectorClock?.[file.device]) || 0;
+    wanted.sort((a, b) => fileTime(a.name) - fileTime(b.name) || (a.device === b.device ? first(a) - first(b) : 0));
     for (const file of wanted) {
       if (failed.has(file)) continue;
       files.push(mark(file));
@@ -458,13 +462,15 @@ export class CloudLog {
       const seen = upgrade.clock[device];
       if (seen === undefined) continue;
       const newest = manifest.vectorClock[device];
-      let reached = newest !== undefined && newest <= seen;
+      // Files before this time are older than one that was applied.
+      let reached = newest !== undefined && newest <= seen ? Infinity : 0;
       for (const file of files) {
-        if (!reached) {
+        if (fileTime(file.name) >= reached) {
           const events = await this.readEvents(remote, file.path, cache);
-          reached = events.every(event => (Number(event.vectorClock?.[device]) || 0) <= seen);
-        }
-        if (reached) done.push(mark(file));
+          if (!events.every(event => (Number(event.vectorClock?.[device]) || 0) <= seen)) continue;
+          reached = fileTime(file.name);
+        } else if (!reached) continue;
+        done.push(mark(file));
       }
     }
     for (const snapshot of snapshots) {
@@ -519,7 +525,7 @@ export class CloudLog {
   }
 
   /** File names grow even when the clock is set back; 0.1.11 relies on it. */
-  private async nextFileTime(remote: Remote): Promise<number> {
+  async nextFileTime(remote: Remote): Promise<number> {
     const time = Math.max(Date.now(), (await this.store.getMeta<number>(`lastBatch:${remote.key}`) || 0) + 1);
     await this.store.setMeta(`lastBatch:${remote.key}`, time);
     return time;

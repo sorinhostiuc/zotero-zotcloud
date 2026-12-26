@@ -806,6 +806,8 @@ export async function executeRemoval(
 export interface PushContent {
   /** Upload and verify all attachment files. Returns the names of those that failed. */
   uploadFiles(): Promise<string[]>;
+  /** Time for the name of a change file: later than all others of this device. */
+  fileTime(): Promise<number>;
   /** For devices that do not read snapshots. */
   events(): Promise<ChangeEvent[]>;
   snapshot(): Promise<{ data: string; deleted: string | null; meta: { timestamp: number } }>;
@@ -850,7 +852,7 @@ export async function executePush(
     };
     const events = await content.events();
     for (let i = 0; i < events.length; i += BATCH_SIZE) {
-      const name = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const name = `${await content.fileTime()}-${Math.random().toString(36).slice(2, 8)}`;
       await create(`${folder}/changelog/${content.deviceId}/${name}.json`, JSON.stringify(events.slice(i, i + BATCH_SIZE)));
     }
     // The main file comes last: others must never see half a snapshot.
