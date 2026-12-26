@@ -835,6 +835,9 @@ export class SyncEngine {
     return this.runExclusive(async () => {
       await this.prepare();
       for (const conn of this.connections) if (conn.enabled) await this.cloudLog.readManifest(this.remoteOf(conn)); // repairs a cut-off one
+      await this.replica.scanLibrary();
+      plan.blockers.push(...this.replica.unreadBlocker());
+      if (plan.blockers.length) return plan;
       const here = await localHashes(await Zotero.Items.getAll(Zotero.Libraries.userLibraryID));
       for (const target of this.targets()) {
         const part = await planPushTarget(target, here);
@@ -882,6 +885,9 @@ export class SyncEngine {
   /** This library, as a push sends it. `done` is for after the push: other devices can see it now. */
   private async pushContent(conn: ProviderConnection): Promise<{ content: PushContent; done: () => Promise<void> }> {
     await this.replica.scanLibrary();
+    // What is left out would be missing in the cloud afterwards.
+    const [blocker] = this.replica.unreadBlocker();
+    if (blocker) throw new Error(blocker);
     const remote = this.remoteOf(conn);
     let snapshot: PreparedSnapshot | undefined;
     return {
