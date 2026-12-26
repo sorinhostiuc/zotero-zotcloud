@@ -144,3 +144,81 @@ describe("Drive uploads, delete and errors", () => {
     expect(drive.files.filter(f => !f.trashed && f.name === "m.json")).toHaveLength(1);
   });
 });
+
+describe("Drive folders with the same name (G-02)", () => {
+  /** Z/a twice: the older one holds one.pdf, the newer one holds two.pdf and sub/three.pdf. */
+  const twins = () => {
+    const z = drive.add("Z", "root", true);
+    const older = drive.add("a", z.id, true);
+    const newer = drive.add("a", z.id, true);
+    drive.add("one.pdf", older.id, false, "1");
+    drive.add("two.pdf", newer.id, false, "2");
+    drive.add("three.pdf", drive.add("sub", newer.id, true).id, false, "3");
+    return { z, older, newer };
+  };
+
+  it("reads and lists all of them, oldest first", async () => {
+    const { older, newer } = twins();
+    drive.add("one.pdf", newer.id, false, "stale");
+    expect((await provider.list("/Z/a")).map(f => f.name).sort()).toEqual(["one.pdf", "sub", "two.pdf"]);
+    expect(await text("/Z/a/one.pdf")).toBe("1");
+    expect(await text("/Z/a/two.pdf")).toBe("2");
+    expect(await text("/Z/a/sub/three.pdf")).toBe("3");
+    expect(await provider.exists("/Z/a/two.pdf")).toBe(true);
+    expect(older.trashed || newer.trashed).toBe(false);
+  });
+
+  it("does not report not-found from a cache that predates the second folder", async () => {
+    await provider.upload("/Z/a/one.pdf", "1");
+    const z = drive.files.find(f => f.name === "Z")!;
+    drive.add("two.pdf", drive.add("a", z.id, true).id, false, "2");
+    expect(await text("/Z/a/two.pdf")).toBe("2");
+  });
+
+  it("writes to the oldest and creates no third folder", async () => {
+    const { older } = twins();
+    await provider.upload("/Z/a/new.pdf", "n");
+    expect(drive.files.find(f => f.name === "new.pdf")!.parent).toBe(older.id);
+    await provider.mkdir("/Z/a/sub");
+    expect(drive.files.filter(f => f.folder)).toHaveLength(4);
+  });
+
+  it("removes a file from all of them, and refuses to remove one of two folders", async () => {
+    const { newer } = twins();
+    drive.add("one.pdf", newer.id, false, "stale");
+    await provider.delete("/Z/a/one.pdf");
+    expect(await provider.exists("/Z/a/one.pdf")).toBe(false);
+    await expect(provider.delete("/Z/a")).rejects.toThrow("2 folders");
+    expect((await provider.list("/Z/a")).map(f => f.name).sort()).toEqual(["sub", "two.pdf"]);
+  });
+});
+
+describe("Drive guards (G-06)", () => {
+  it("does not accept an incomplete search", async () => {
+    await provider.upload("/Z/a", "1");
+    drive.state.fail = c => (c.url.includes("?q=") ? json({ files: [], incompleteSearch: true }) : null);
+    await expect(provider.list("/Z")).rejects.toThrow("incomplete");
+    await expect(provider.download("/Z/a")).rejects.toThrow("incomplete");
+  });
+
+  it("does not send a file to an upload session on another host", async () => {
+    (provider as any).simpleLimit = 1;
+    drive.state.fail = c => (c.url.includes("uploadType=resumable")
+      ? new Response(null, { headers: { Location: "https://evil.example/session" } }) : null);
+    await expect(provider.upload("/Z/a", "123")).rejects.toThrow("upload session");
+    expect(drive.calls.some(c => c.url.includes("evil.example"))).toBe(false);
+  });
+
+  it("stops a resumable upload that makes no progress", async () => {
+    (provider as any).simpleLimit = 1;
+    (provider as any).chunkSize = 2;
+    let chunks = 0;
+    drive.state.fail = c => {
+      if (!c.url.includes("/session/")) return null;
+      // Ends even if the guard is missing.
+      return ++chunks > 5 ? json({}, 400) : new Response(null, { status: 308 });
+    };
+    await expect(provider.upload("/Z/a", "123456")).rejects.toThrow("no progress");
+    expect(chunks).toBe(1);
+  });
+});

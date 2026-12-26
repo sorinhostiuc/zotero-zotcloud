@@ -3,20 +3,58 @@ import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
 import { ConflictError, NotFoundError } from "../utils/errors";
 import { computeHash } from "../crypto/hashing";
 
+/** After the last byte is sent the server may still be storing a large file. */
+const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
+
 /**
- * fetch() reports no upload progress and uploads had no limit at all: give up
- * only when the speed would be below 16 KB/s.
+ * An upload with progress and a real abort, neither of which fetch() offers
+ * here. It gives up only when nothing moves, and the request is aborted before
+ * the caller sees the error, so a retry never overlaps it.
  */
-export function uploadDeadline<T>(request: Promise<T>, bytes: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(
-      () => reject(new Error("Upload timed out: no answer from the server")),
-      STALL_TIMEOUT_MS + bytes / 16,
-    );
-    request.then(
-      value => { clearTimeout(timer); resolve(value); },
-      err => { clearTimeout(timer); reject(err); },
-    );
+export function uploadRequest(
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: Uint8Array | string },
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let timer: ReturnType<typeof setTimeout>;
+    const fail = (reason: string) => {
+      clearTimeout(timer);
+      reject(new Error(`Upload failed: ${reason}`));
+    };
+    const arm = (ms = STALL_TIMEOUT_MS) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        // Rejection is delivered later, so the request is closed by then.
+        fail(`stalled, no progress for ${ms / 1000}s`);
+        xhr.abort();
+      }, ms);
+    };
+
+    xhr.open(init.method, url, true);
+    (xhr as any).mozBackgroundRequest = true; // never a password prompt
+    for (const [name, value] of Object.entries(init.headers)) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = () => arm();
+    xhr.upload.onload = () => arm(SERVER_STORE_TIMEOUT_MS);
+    xhr.onprogress = () => arm();
+    xhr.onerror = () => fail("Network error");
+    xhr.onabort = () => fail("aborted");
+    xhr.onload = () => {
+      clearTimeout(timer);
+      // The parts of a fetch() Response that the providers use.
+      const text = xhr.responseText;
+      const response = {
+        status: xhr.status,
+        ok: xhr.status >= 200 && xhr.status < 300,
+        headers: { get: (name: string) => xhr.getResponseHeader(name) },
+        text: async () => text,
+        json: async () => JSON.parse(text),
+        clone: () => response,
+      };
+      resolve(response as unknown as Response);
+    };
+    arm();
+    xhr.send(init.body as XMLHttpRequestBodyInit);
   });
 }
 

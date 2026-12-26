@@ -7,7 +7,7 @@ import { cleanRemotePath, normalizeCloudFolder, safeRelative } from "../../src/m
 import { WebDAVProvider } from "../../src/modules/providers/webdav";
 import { DropboxProvider } from "../../src/modules/providers/dropbox";
 import { GoogleDriveProvider } from "../../src/modules/providers/google-drive";
-import { fakeDrive } from "./fake-cloud";
+import { fakeDrive, stubXHR } from "./fake-cloud";
 
 const text = (b: ArrayBuffer) => new TextDecoder().decode(new Uint8Array(b));
 const buffer = (s: string) => new TextEncoder().encode(s).buffer as ArrayBuffer;
@@ -136,7 +136,7 @@ describe("versioned writes (WebDAV)", () => {
 describe("versioned writes (Dropbox, by rev)", () => {
   it("uses add for a new file and update with the rev that was read", async () => {
     const modes: any[] = [];
-    vi.stubGlobal("fetch", vi.fn(async (url: string, init: any) => {
+    const handle = vi.fn(async (url: string, init: any) => {
       const arg = JSON.parse(init.headers["Dropbox-API-Arg"]);
       if (url.endsWith("/files/download")) {
         return new Response("data", { headers: { "Dropbox-API-Result": JSON.stringify({ rev: "r1" }) } });
@@ -146,7 +146,9 @@ describe("versioned writes (Dropbox, by rev)", () => {
         return new Response('{"error_summary":"path/conflict/file/.."}', { status: 409 });
       }
       return new Response(JSON.stringify({ rev: "r2" }));
-    }));
+    });
+    vi.stubGlobal("fetch", handle);
+    stubXHR(handle);
     const provider = new DropboxProvider();
     (provider as any).token = { accessToken: "t", expiresAt: Date.now() + 3600e3 };
     expect((await provider.readVersioned("/Z/m.json")).version).toBe("r1");
