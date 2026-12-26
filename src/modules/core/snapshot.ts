@@ -1,6 +1,7 @@
 import { ChangeEvent } from "./types";
 import { log, logError } from "../utils/logger";
 import { generateUUID } from "../utils/uuid";
+import { getPref } from "../utils/prefs";
 
 /**
  * Snapshot: full library export for fast bootstrap of new devices.
@@ -54,9 +55,9 @@ export class Snapshot {
     // Export all items
     const items = activeLibraryItems(await Zotero.Items.getAll(libraryID));
     let itemCount = 0;
-    const syncStandaloneNotes = Zotero.Prefs.get("extensions.zotcloud.syncStandaloneNotes");
-    const syncChildNotes = Zotero.Prefs.get("extensions.zotcloud.syncChildNotes");
-    const syncAnnotations = Zotero.Prefs.get("extensions.zotcloud.syncAnnotations");
+    const syncStandaloneNotes = getPref("syncStandaloneNotes");
+    const syncChildNotes = getPref("syncChildNotes");
+    const syncAnnotations = getPref("syncAnnotations");
 
     for (const item of items) {
       if (item.isFeedItem) continue;

@@ -1,0 +1,243 @@
+zotcloud-menu-sync = ZotCloud - Sincronizează acum
+zotcloud-menu-progress = ZotCloud - Progresul transferurilor
+zotcloud-menu-force-sync = ZotCloud - Forțează sincronizarea completă
+zotcloud-menu-browser = ZotCloud - Explorator cloud
+zotcloud-menu-settings = Setări ZotCloud...
+zotcloud-status-synced = ZotCloud sincronizat
+zotcloud-status-syncing = Se sincronizează...
+zotcloud-status-progress = Se sincronizează { $done }/{ $total }
+zotcloud-status-not-connected = ZotCloud neconectat
+zotcloud-status-error = Eroare de sincronizare
+zotcloud-status-conflicts = { $count ->
+        [one] { $count } conflict
+        [few] { $count } conflicte
+       *[other] { $count } de conflicte
+    }
+zotcloud-status-paused = ZotCloud în pauză
+zotcloud-status-paused-short = Pauză
+zotcloud-status-problems = { $count ->
+        [one] { $count } problemă
+        [few] { $count } probleme
+       *[other] { $count } de probleme
+    }
+zotcloud-status-notices = { $count ->
+        [one] { $count } notificare
+        [few] { $count } notificări
+       *[other] { $count } de notificări
+    }
+zotcloud-status-last-sync = Ultima sincronizare: { $time }
+zotcloud-status-disconnected-short = Neconectat
+zotcloud-title-paused = Sincronizarea automată este în pauză. Clic pentru reluare și sincronizare.
+zotcloud-title-sync = Clic pentru sincronizare
+zotcloud-title-not-connected = Niciun serviciu cloud nu este conectat. Deschideți Setări ZotCloud pentru a adăuga unul.
+zotcloud-toolbar-details = ZotCloud: progresul transferurilor, jurnal și erori
+zotcloud-meta-via = { $time } prin { $provider }
+zotcloud-meta-provider = prin { $provider }
+zotcloud-meta-never = Încă nesincronizat
+zotcloud-time-now = chiar acum
+zotcloud-time-minutes = acum { $count } min
+zotcloud-time-hours = acum { $count } h
+zotcloud-time-days = acum { $count } zile
+zotcloud-progress-title = Transferuri ZotCloud
+zotcloud-progress-cancel = Anulează
+zotcloud-progress-sync = Sincronizează acum
+zotcloud-progress-resume = Reia
+zotcloud-progress-retry = Reîncearcă eșuările
+zotcloud-progress-active = În curs
+zotcloud-progress-notices = Notificări
+zotcloud-progress-problems = Probleme
+zotcloud-progress-journal = Jurnal
+zotcloud-progress-paused = În pauză: sincronizarea automată este oprită până la reluare
+zotcloud-progress-idle = Niciun transfer în curs
+zotcloud-progress-cannot-cancel = Acest pas trebuie terminat pentru ca datele din cloud să rămână complete
+zotcloud-run-upload = Se încarcă atașamentele
+zotcloud-run-download = Se descarcă atașamentele
+zotcloud-run-reorganize = Se reorganizează atașamentele
+zotcloud-force-failed = Sincronizarea completă forțată a eșuat: { $error }
+zotcloud-outcome-failed-files = { $count ->
+        [one] { $count } fișier a eșuat, vedeți Progresul transferurilor
+        [few] { $count } fișiere au eșuat, vedeți Progresul transferurilor
+       *[other] { $count } de fișiere au eșuat, vedeți Progresul transferurilor
+    }
+zotcloud-error-busy = O sincronizare este deja în curs. Așteptați să se termine.
+zotcloud-notice-defaults = Activate acum în mod implicit: { $options }. Puteți schimba în Setări ZotCloud.
+zotcloud-notice-not-encrypted = Criptarea nu este încă disponibilă: datele încărcate de ZotCloud NU sunt criptate.
+zotcloud-option-syncAttachments = sincronizarea atașamentelor
+zotcloud-option-syncStandaloneNotes = notele independente
+zotcloud-option-syncChildNotes = notele atașate
+zotcloud-option-syncAnnotations = adnotările PDF
+zotcloud-option-syncOnStartup = sincronizarea la pornire
+zotcloud-option-maxAttachmentSize = limita de 100 MB pentru atașamente
+zotcloud-settings-title = Setări ZotCloud
+zotcloud-settings-providers = Servicii cloud
+zotcloud-settings-sync-options = Opțiuni de sincronizare
+zotcloud-settings-file-organization = Organizarea fișierelor
+zotcloud-settings-this-device = Acest dispozitiv
+zotcloud-settings-connected-devices = Dispozitive conectate
+zotcloud-settings-sync-interval = Interval de sincronizare
+zotcloud-settings-max-attachment = Dimensiunea maximă a atașamentelor
+zotcloud-settings-sync-attachments = Sincronizează atașamentele (PDF-uri, capturi)
+zotcloud-settings-sync-standalone-notes = Sincronizează notele independente
+zotcloud-settings-sync-child-notes = Sincronizează notele atașate înregistrărilor
+zotcloud-settings-sync-annotations = Sincronizează adnotările PDF (evidențieri, comentarii)
+zotcloud-settings-sync-on-startup = Sincronizează la pornire
+zotcloud-settings-sync-on-change = Sincronizează la modificări (cu întârziere de 30 s)
+zotcloud-settings-encrypt = Criptează datele înainte de încărcare (AES-256)
+zotcloud-encryption-unavailable = Criptarea nu este încă disponibilă, deci nu poate fi activată. Datele încărcate de ZotCloud sunt stocate necriptat.
+zotcloud-interval-minutes = { $count ->
+        [one] 1 minut
+        [few] { $count } minute
+       *[other] { $count } de minute
+    }
+zotcloud-interval-hour = 1 oră
+zotcloud-interval-manual = Doar manual
+zotcloud-size-unlimited = Fără limită
+zotcloud-settings-organize-by = Organizează fișierele după
+zotcloud-settings-organize-none = Fără (un singur dosar)
+zotcloud-settings-organize-author = Autor
+zotcloud-settings-organize-year = An
+zotcloud-settings-organize-itemtype = Tipul înregistrării
+zotcloud-settings-organize-journal = Revistă
+zotcloud-settings-organize-author-year = Autor / An
+zotcloud-settings-organize-year-author = An / Autor
+zotcloud-settings-filename-pattern = Șablon pentru numele fișierului
+zotcloud-settings-filename-separator = Separator între câmpuri
+zotcloud-separator-space = Spațiu ( )
+zotcloud-separator-underscore = Liniuță jos (_)
+zotcloud-separator-hyphen = Cratimă (-)
+zotcloud-separator-dot = Punct (.)
+zotcloud-settings-starred-folder = Dosar pentru lucrările marcate (gol = dezactivat)
+zotcloud-settings-trashed-folder = Dosar pentru elementele din coș (gol = dezactivat)
+zotcloud-settings-tags = Câmpuri: { $tags }
+zotcloud-settings-preview = Previzualizare:
+zotcloud-reorganize = Reorganizează fișierele existente
+zotcloud-reorganize-busy = Se reorganizează...
+zotcloud-reorganize-no-provider = Niciun serviciu cloud conectat.
+zotcloud-reorganize-done = { $count ->
+        [one] Gata: { $count } fișier mutat.
+        [few] Gata: { $count } fișiere mutate.
+       *[other] Gata: { $count } de fișiere mutate.
+    }
+zotcloud-reorganize-nothing = Toate fișierele sunt deja la locul lor.
+zotcloud-reorganize-failed = Fișiere care nu au putut fi mutate: { $failed } (mutate: { $moved }). Vedeți consola de erori.
+zotcloud-failed-with = Eșec: { $error }
+zotcloud-settings-cloud-folder = Calea dosarului din cloud
+zotcloud-settings-cloud-folder-hint = Se aplică serviciilor conectate de acum înainte. Cele deja conectate își păstrează dosarul.
+zotcloud-settings-device-name = Numele dispozitivului
+zotcloud-settings-device-id = ID dispozitiv: { $id }
+zotcloud-device-this = acest dispozitiv
+zotcloud-device-online = Activ acum
+zotcloud-device-last-seen = Văzut ultima dată: { $time }
+zotcloud-provider-connected = Conectat
+zotcloud-provider-disabled = Dezactivat
+zotcloud-provider-connect = Conectează
+zotcloud-provider-disconnect = Deconectează
+zotcloud-provider-add-another = Adaugă alt serviciu...
+zotcloud-provider-select = Alegeți serviciul...
+zotcloud-actions-title = Acțiuni de sincronizare
+zotcloud-actions-help = Folosiți-le când sincronizarea s-a decalat. Trimiterea suprascrie cloudul cu biblioteca locală. Aducerea suprascrie datele locale cu cele din cloud.
+zotcloud-actions-push = Trimite local → Cloud
+zotcloud-actions-pushing = Se trimite...
+zotcloud-actions-pull = Adu Cloud → Local
+zotcloud-actions-pulling = Se aduce...
+zotcloud-actions-force = Forțează sincronizarea completă (în ambele sensuri)
+zotcloud-actions-deleting = Se șterge...
+zotcloud-actions-deleted = Șters!
+zotcloud-action-done = Gata!
+zotcloud-action-failed = Eșec
+zotcloud-settings-danger-zone = Zonă periculoasă
+zotcloud-settings-delete-cloud = Șterge datele din cloud
+zotcloud-settings-export-log = Exportă jurnalul de depanare
+zotcloud-export-title = Salvează jurnalul de depanare
+zotcloud-export-saved = Salvat în { $path }
+zotcloud-export-copied = Fișierul nu a putut fi salvat; jurnalul a fost copiat în clipboard.
+zotcloud-export-failed = Jurnalul de depanare nu a putut fi exportat.
+zotcloud-confirm-cancel = Anulează
+zotcloud-confirm-target = { $provider }: dosarul { $folder }
+zotcloud-confirm-push-title = Trimiteți biblioteca locală în cloud?
+zotcloud-confirm-push-action = Trimite local → Cloud
+zotcloud-confirm-push-summary = Datele ZotCloud din dosarul de mai sus sunt înlocuite cu biblioteca de pe acest calculator.
+zotcloud-confirm-push-irreversible = Acțiunea nu poate fi anulată: ce există doar în cloud, inclusiv modificările de pe alte dispozitive, se poate pierde.
+zotcloud-confirm-pull-title = Aduceți copia din cloud în această bibliotecă?
+zotcloud-confirm-pull-action = Adu Cloud → Local
+zotcloud-confirm-pull-summary = Starea din cloud se aplică bibliotecii locale. Elementele care există doar aici sunt păstrate.
+zotcloud-confirm-pull-irreversible = Acțiunea nu poate fi anulată: modificările locale ale elementelor existente și în cloud sunt suprascrise.
+zotcloud-confirm-delete-title = Ștergeți datele din cloud?
+zotcloud-confirm-delete-action = Șterge datele din cloud
+zotcloud-confirm-delete-summary = Tot ce se află în dosarul de mai sus este șters: datele bibliotecii, atașamentele și orice alt fișier aflat acolo. Biblioteca locală nu este atinsă.
+zotcloud-confirm-delete-irreversible = Acțiunea nu poate fi anulată. Fișierele care nu au fost descărcate pe acest calculator se pierd.
+zotcloud-confirm-disconnect-title = Deconectați acest serviciu?
+zotcloud-confirm-disconnect-action = Deconectează
+zotcloud-confirm-disconnect-summary = ZotCloud nu mai sincronizează cu el și uită datele de autentificare. Nu se șterge nimic, nici din cloud, nici din bibliotecă.
+zotcloud-confirm-disconnect-irreversible = Pentru a sincroniza din nou va trebui să vă autentificați din nou.
+zotcloud-form-server-url = Adresa serverului
+zotcloud-form-username = Utilizator
+zotcloud-form-password = Parolă
+zotcloud-form-import = Importă din Zotero
+zotcloud-form-test = Testează conexiunea
+zotcloud-form-testing = Se testează...
+zotcloud-form-connecting = Se conectează...
+zotcloud-form-success = Conexiune reușită!
+zotcloud-form-need-url = Introduceți o adresă WebDAV.
+zotcloud-form-initial-sync = Se face prima sincronizare...
+zotcloud-form-preset-hint = Folosește datele obișnuite ale contului — nu sunt necesare chei API.
+zotcloud-form-imported = Datele au fost importate din setările de sincronizare Zotero.
+zotcloud-form-not-imported = Zotero nu are sincronizare WebDAV configurată sau parola nu a fost găsită.
+zotcloud-form-client-id = Client ID / cheia aplicației
+zotcloud-form-client-secret = Client Secret
+zotcloud-form-need-client-id = Client ID este obligatoriu.
+zotcloud-form-authenticate = Autentifică și conectează
+zotcloud-form-console = Deschide consola pentru dezvoltatori
+zotcloud-form-opening = Se deschide browserul pentru autorizare...
+zotcloud-browser-title = Explorator ZotCloud
+zotcloud-browser-provider = Serviciu
+zotcloud-browser-refresh = Reîmprospătează
+zotcloud-browser-user = Utilizator
+zotcloud-browser-pass = Parolă
+zotcloud-browser-folder = Dosar
+zotcloud-browser-user-placeholder = utilizator
+zotcloud-browser-pass-placeholder = parolă
+zotcloud-browser-overview = Prezentare
+zotcloud-browser-library = Bibliotecă
+zotcloud-browser-attachments = Atașamente
+zotcloud-browser-changelog = Istoric
+zotcloud-browser-raw = Date brute
+zotcloud-browser-empty = Conectați un serviciu cloud pentru a vedea datele sincronizate.
+zotcloud-browser-references = Referințe
+zotcloud-browser-from-snapshot = Din ultima copie
+zotcloud-browser-files = Fișiere atașate
+zotcloud-browser-collections = Colecții
+zotcloud-browser-devices = Dispozitive
+zotcloud-browser-modified = Ultima modificare
+zotcloud-browser-no-manifest = Niciun manifest pe server. Ați sincronizat cel puțin o dată?
+zotcloud-browser-no-snapshot = Nicio copie găsită. Rulați întâi o sincronizare.
+zotcloud-browser-no-attachments = Niciun manifest de atașamente.
+zotcloud-browser-no-changelog = Nicio intrare în istoric.
+zotcloud-browser-search-references = Caută referințe...
+zotcloud-browser-search-files = Caută fișiere...
+zotcloud-browser-all-types = Toate tipurile
+zotcloud-browser-col-title = Titlu
+zotcloud-browser-col-authors = Autori
+zotcloud-browser-col-type = Tip
+zotcloud-browser-col-filename = Nume fișier
+zotcloud-browser-col-path = Cale în cloud
+zotcloud-browser-col-size = Dimensiune
+zotcloud-browser-col-key = Cheie
+zotcloud-browser-col-hash = Hash
+zotcloud-browser-col-uploaded = Încărcat
+zotcloud-browser-col-download = Descarcă
+zotcloud-browser-first = Prima
+zotcloud-browser-last = Ultima
+zotcloud-browser-download-failed = Descărcarea a eșuat: { $error }
+# Conflict dialog (not opened yet)
+zotcloud-conflict-title = Conflict: { $itemTitle }
+zotcloud-conflict-field = Câmp: { $fieldName }
+zotcloud-conflict-local = Local: { $value }
+zotcloud-conflict-remote = Din cloud: { $value }
+zotcloud-conflict-keep-local = Păstrează local
+zotcloud-conflict-keep-remote = Păstrează din cloud
+zotcloud-conflict-keep-both = Păstrează ambele
+zotcloud-conflict-apply-all = Aplică tuturor conflictelor similare
+zotcloud-conflict-resolve = Rezolvă
+zotcloud-conflict-skip = Sari peste
+zotcloud-conflict-resolve-all = Rezolvă tot

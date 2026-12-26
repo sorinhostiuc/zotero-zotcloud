@@ -158,15 +158,27 @@ describe("cancel never leaves the cloud incomplete", () => {
     expect(world.localFiles()).toContain("PEER1");
   });
 
-  it("plugin shutdown during Push local → Cloud", async () => {
+  // DESIGN contract 14: after stop() no request leaves the engine, even here.
+  // With the delete-first push this leaves the cloud incomplete until the next
+  // push; the upload-first push (contract 8) removes that window.
+  it("plugin shutdown during Push local → Cloud sends nothing more and is not a success", async () => {
     for (const key of ["A1", "A2", "A3"]) world.addItem(key, key);
     const upload = world.provider.upload;
+    let stopped = false;
+    const after: string[] = [];
     world.provider.upload = async (p: string, data: any) => {
+      if (stopped) after.push(p);
       await upload(p, data);
-      if (p.endsWith(".pdf")) { world.engine.stop(); world.monitor.dispose(); }
+      if (p.endsWith(".pdf") && !stopped) {
+        stopped = true;
+        world.engine.stop();
+        world.monitor.dispose();
+      }
     };
-    await world.engine.pushToCloud();
-    expect(world.missingFromCloud()).toEqual([]);
+    await expect(world.engine.pushToCloud()).rejects.toThrow();
+    expect(after).toEqual([]);
+    expect(world.engine.stopped).toBe(true);
+    expect(world.localFiles()).toEqual(["A1", "A2", "A3"]);
   });
 });
 

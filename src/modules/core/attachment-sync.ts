@@ -4,6 +4,8 @@ import { computeFileHash, computeHash } from "../crypto/hashing";
 import { CancelToken, TransferCancelledError, transferMonitor } from "./transfer-monitor";
 import { errorMessage, isAuthError, runPool, withRetry } from "../utils/transfer";
 import { log, logError } from "../utils/logger";
+import { getPref } from "../utils/prefs";
+import { tr } from "../utils/l10n";
 
 /**
  * AttachmentSync handles upload/download of attachment files (PDFs, snapshots, etc.)
@@ -199,9 +201,7 @@ export class AttachmentSync {
   async uploadAttachment(item: any, token = new CancelToken()): Promise<string | null> {
     if (!item.isAttachment()) return null;
 
-    const syncAttachments = Zotero.Prefs.get(
-      "extensions.zotcloud.syncAttachments",
-    );
+    const syncAttachments = getPref("syncAttachments");
     if (!syncAttachments) return null;
 
     const filePath = await this.getAttachmentPath(item);
@@ -216,9 +216,7 @@ export class AttachmentSync {
 
     // Check file size against max
     const stat = await IOUtils.stat(filePath);
-    const maxSize =
-      (Zotero.Prefs.get("extensions.zotcloud.maxAttachmentSize") as number) ||
-      0;
+    const maxSize = getPref("maxAttachmentSize") || 0; // 0 = no limit
     if (maxSize > 0 && stat.size > maxSize) {
       log(
         `Skipping attachment ${item.key}: ${stat.size} bytes exceeds max ${maxSize}`,
@@ -541,6 +539,7 @@ export class AttachmentSync {
 
     const libraryID = Zotero.Libraries.userLibraryID;
     let movedCount = 0;
+    let failedCount = 0;
     transferMonitor.beginRun(
       "Reorganizing attachments", Object.keys(this.manifest.files).length, false,
     );
@@ -570,6 +569,8 @@ export class AttachmentSync {
         entry.cloudPath = newCloudPath;
         movedCount++;
         log(`Reorganized: ${oldCloudPath} → ${newCloudPath}`);
+      } else {
+        failedCount++;
       }
     }
 
@@ -578,7 +579,10 @@ export class AttachmentSync {
     }
 
     transferMonitor.endRun();
-    log(`Reorganization complete: ${movedCount} files moved`);
+    log(`Reorganization complete: ${movedCount} files moved, ${failedCount} failed`);
+    if (failedCount > 0) {
+      throw new Error(tr("zotcloud-reorganize-failed", { failed: failedCount, moved: movedCount }));
+    }
     return movedCount;
   }
 
@@ -613,11 +617,11 @@ export class AttachmentSync {
    */
   resolveCloudPath(item: any): string {
     const ext = this.getAttachmentExtension(item);
-    const organization = (Zotero.Prefs.get("extensions.zotcloud.folderOrganization") as string || "none") as FolderOrganization;
-    const pattern = (Zotero.Prefs.get("extensions.zotcloud.filenamePattern") as string) || "{firstauthor} {year} - {title}";
-    const separator = (Zotero.Prefs.get("extensions.zotcloud.filenameSeparator") as string) || " ";
-    const starredFolder = (Zotero.Prefs.get("extensions.zotcloud.starredFolder") as string) || "";
-    const trashedFolder = (Zotero.Prefs.get("extensions.zotcloud.trashedFolder") as string) || "";
+    const organization = (getPref("folderOrganization") || "none") as FolderOrganization;
+    const pattern = getPref("filenamePattern") || "{firstauthor} {year} - {title}";
+    const separator = getPref("filenameSeparator") || " ";
+    const starredFolder = getPref("starredFolder") || "";
+    const trashedFolder = getPref("trashedFolder") || "";
 
     // Get the parent item (attachment's parent holds the metadata)
     const parentItem = this.getParentItem(item);

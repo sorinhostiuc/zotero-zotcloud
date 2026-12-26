@@ -11,6 +11,11 @@ import {
 } from "../providers/factory";
 import { WebDAVProvider } from "../providers/webdav";
 import { log, logError } from "../utils/logger";
+import { getPref } from "../utils/prefs";
+import { localizeForm, tr } from "../utils/l10n";
+import { transferMonitor } from "../core/transfer-monitor";
+import { confirmPlan, ConfirmPlan } from "./confirm-plan";
+import { actionOutcome } from "./outcome";
 
 /**
  * Preference pane controller.
@@ -27,12 +32,50 @@ export function initPreferences(doc: Document): void {
   // Clear
   while (root.firstChild) root.removeChild(root.firstChild);
 
-  appendSection(root, doc, "Cloud providers", buildProviderSection(doc, syncEngine));
-  appendSection(root, doc, "Sync options", buildSyncOptions(doc));
-  appendSection(root, doc, "File organization", buildFileOrganizationSection(doc));
-  appendSection(root, doc, "This device", buildDeviceSection(doc, stateManager));
-  appendSection(root, doc, "Connected devices", buildDeviceList(doc, syncEngine));
+  appendSection(root, doc, tr("zotcloud-settings-providers"), buildProviderSection(doc, syncEngine));
+  appendSection(root, doc, tr("zotcloud-settings-sync-options"), buildSyncOptions(doc, syncEngine));
+  appendSection(root, doc, tr("zotcloud-settings-file-organization"), buildFileOrganizationSection(doc));
+  appendSection(root, doc, tr("zotcloud-settings-this-device"), buildDeviceSection(doc, stateManager, syncEngine));
+  appendSection(root, doc, tr("zotcloud-settings-connected-devices"), buildDeviceList(doc, syncEngine));
   appendDangerSection(root, doc, syncEngine, stateManager);
+  labelInputs(root);
+}
+
+/** Tie each text field to the caption above it, for screen readers. */
+function labelInputs(root: HTMLElement): void {
+  root.querySelectorAll(".zotcloud-field-label").forEach((caption) => {
+    const control = caption.nextElementSibling;
+    if (control?.tagName.toLowerCase() === "input") {
+      control.setAttribute("aria-label", caption.textContent || "");
+    }
+  });
+}
+
+/** Where a connection keeps its data; new connections use the preference. */
+function currentCloudFolder(syncEngine?: SyncEngine): string {
+  return syncEngine?.getConnections()[0]?.cloudFolder || getPref("cloudFolderPath") || "/ZotCloud";
+}
+
+/**
+ * What the confirmation dialog says. INTEGRATION POINT for lot FILES: once
+ * planPush() and planCloudCleanup() exist, "push" and "delete" must put their
+ * exact lists (names of the files) in `groups` instead of this general text.
+ */
+function buildPlan(
+  kind: "push" | "pull" | "delete" | "disconnect",
+  connections: ProviderConnection[],
+): ConfirmPlan {
+  return {
+    title: tr(`zotcloud-confirm-${kind}-title`),
+    action: tr(`zotcloud-confirm-${kind}-action`),
+    targets: connections.map(c => ({
+      provider: getProviderLabel(c.key as ProviderType) || c.provider.getName(),
+      folder: c.cloudFolder,
+    })),
+    summary: tr(`zotcloud-confirm-${kind}-summary`),
+    groups: [],
+    irreversible: tr(`zotcloud-confirm-${kind}-irreversible`),
+  };
 }
 
 // --- Helpers ---
@@ -45,7 +88,9 @@ function el(doc: Document, tag: string, style?: string, text?: string): HTMLElem
 }
 
 function fieldLabel(doc: Document, text: string): HTMLElement {
-  return el(doc, "div", "font-size:11px;color:#6b6b6b;margin-bottom:4px;", text);
+  const label = el(doc, "div", "font-size:11px;color:#6b6b6b;margin-bottom:4px;", text);
+  label.className = "zotcloud-field-label";
+  return label;
 }
 
 function textInput(doc: Document, value: string, style?: string): HTMLInputElement {
@@ -77,7 +122,7 @@ function createCustomDropdown(
   );
 
   // Chevron
-  const chevron = el(doc, "span", "position:absolute;right:10px;top:50%;transform:translateY(-50%);font-size:8px;color:#999;pointer-events:none;", "\u25BC");
+  const chevron = el(doc, "span", "position:absolute;right:10px;top:50%;transform:translateY(-50%);font-size:8px;color:#6b6b6b;pointer-events:none;", "\u25BC");
   toggle.appendChild(chevron);
 
   const menu = el(doc, "div",
@@ -86,6 +131,11 @@ function createCustomDropdown(
   );
 
   let currentValue = selectedValue;
+  toggle.setAttribute("tabindex", "0");
+  toggle.setAttribute("role", "combobox");
+  toggle.setAttribute("aria-haspopup", "listbox");
+  toggle.setAttribute("aria-expanded", "false");
+  menu.setAttribute("role", "listbox");
 
   function updateLabel(): void {
     const sel = options.find(o => o.value === currentValue) || options[0];
@@ -94,6 +144,11 @@ function createCustomDropdown(
     toggle.insertBefore(doc.createTextNode(sel ? sel.label : ""), chevron);
   }
   updateLabel();
+
+  const open = (show: boolean) => {
+    menu.style.display = show ? "block" : "none";
+    toggle.setAttribute("aria-expanded", String(show));
+  };
 
   for (const opt of options) {
     const item = el(doc, "div",
@@ -111,7 +166,8 @@ function createCustomDropdown(
       e.stopPropagation();
       currentValue = opt.value;
       updateLabel();
-      menu.style.display = "none";
+      open(false);
+      toggle.focus();
       // Reset all item styles
       for (let i = 0; i < menu.children.length; i++) {
         const child = menu.children[i] as HTMLElement;
@@ -122,8 +178,13 @@ function createCustomDropdown(
       item.style.background = "#e6f1fb";
       item.style.color = "#185fa5";
       item.style.fontWeight = "500";
+      for (const other of Array.from(menu.children)) other.setAttribute("aria-selected", "false");
+      item.setAttribute("aria-selected", "true");
       onChange(opt.value);
     });
+    item.setAttribute("tabindex", "-1");
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", String(opt.value === currentValue));
     menu.appendChild(item);
   }
 
@@ -133,11 +194,35 @@ function createCustomDropdown(
     doc.querySelectorAll(".zotcloud-dropdown > div:last-child").forEach((m) => {
       if (m !== menu) (m as HTMLElement).style.display = "none";
     });
-    menu.style.display = menu.style.display === "block" ? "none" : "block";
+    open(menu.style.display !== "block");
+  });
+
+  wrapper.addEventListener("keydown", (e: KeyboardEvent) => {
+    const items = Array.from(menu.children) as HTMLElement[];
+    const at = items.indexOf(e.target as HTMLElement);
+    const shown = menu.style.display === "block";
+    const focusAt = (index: number) => items[Math.max(0, Math.min(items.length - 1, index))]?.focus();
+    if (e.key === "Escape" && shown) {
+      open(false);
+      toggle.focus();
+    } else if (e.key === "Enter" || e.key === " ") {
+      if (at >= 0) items[at].click();
+      else {
+        open(!shown);
+        if (!shown) focusAt(options.findIndex(o => o.value === currentValue));
+      }
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (!shown) {
+        open(true);
+        focusAt(options.findIndex(o => o.value === currentValue));
+      } else focusAt(at + (e.key === "ArrowDown" ? 1 : -1));
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
   });
 
   // Close on outside click
-  doc.addEventListener("click", () => { menu.style.display = "none"; });
+  doc.addEventListener("click", () => open(false));
 
   wrapper.appendChild(toggle);
   wrapper.appendChild(menu);
@@ -177,22 +262,23 @@ function buildProviderSection(doc: Document, syncEngine: SyncEngine): HTMLElemen
     const info = el(doc, "div", "flex:1;");
     const label = getProviderLabel(conn.key as ProviderType) || conn.provider.getName();
     info.appendChild(el(doc, "div", "font-weight:500;", label));
-    const statusText = conn.enabled ? "Connected" : "Disabled";
+    const statusText = conn.enabled ? tr("zotcloud-provider-connected") : tr("zotcloud-provider-disabled");
     const lastSync = conn.lastSyncedTimestamp > 0
-      ? ` · Last sync: ${new Date(conn.lastSyncedTimestamp).toLocaleTimeString()}`
+      ? ` · ${tr("zotcloud-status-last-sync", { time: new Date(conn.lastSyncedTimestamp).toLocaleTimeString() })}`
       : "";
     info.appendChild(el(doc, "div", "font-size:11px;color:#185fa5;", statusText + lastSync));
-    info.appendChild(el(doc, "div", "font-size:10px;color:#999;", conn.cloudFolder));
+    info.appendChild(el(doc, "div", "font-size:10px;color:#6b6b6b;", conn.cloudFolder));
 
     const disconnectBtn = doc.createElement("button") as HTMLButtonElement;
-    disconnectBtn.textContent = "Disconnect";
+    disconnectBtn.textContent = tr("zotcloud-provider-disconnect");
     disconnectBtn.style.cssText = "color:#a32d2d;border:1px solid #a32d2d;font-size:11px;padding:3px 8px;border-radius:4px;background:transparent;cursor:pointer;";
     disconnectBtn.addEventListener("click", async () => {
+      if (!await confirmPlan(doc, buildPlan("disconnect", [conn]))) return;
       await conn.provider.disconnect();
       syncEngine.removeProvider(conn.key);
       // Stop periodic sync if no providers remain
       if (syncEngine.getConnections().length === 0) {
-        syncEngine.stop();
+        syncEngine.stopPeriodicSync();
         Zotero.Prefs.set("extensions.zotcloud.provider", "");
       }
       initPreferences(doc);
@@ -212,12 +298,12 @@ function buildProviderSection(doc: Document, syncEngine: SyncEngine): HTMLElemen
 
   let selectedProvider = "";
   const providerOptions = [
-    { value: "", label: connections.length > 0 ? "Add another provider..." : "Select provider..." },
+    { value: "", label: connections.length > 0 ? tr("zotcloud-provider-add-another") : tr("zotcloud-provider-select") },
     ...availableProviders.map(t => ({ value: t, label: getProviderLabel(t) })),
   ];
   const providerDropdown = createCustomDropdown(doc, providerOptions, "", (val) => { selectedProvider = val; }, "flex:1;");
 
-  const connectBtn = styledButton(doc, "Connect", true);
+  const connectBtn = styledButton(doc, tr("zotcloud-provider-connect"), true);
   connectBtn.addEventListener("click", async () => {
     const type = selectedProvider as ProviderType;
     if (!type) return;
@@ -455,6 +541,7 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
   form.appendChild(statusDiv);
 
   container.appendChild(form);
+  localizeForm(form);
 
   /** Read the current URL from the input — covers both preset dropdown and manual text entry */
   function getCurrentUrl(): string {
@@ -639,6 +726,7 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
   form.appendChild(statusDiv);
 
   container.appendChild(form);
+  localizeForm(form);
 
   connectBtn.addEventListener("click", async () => {
     const clientId = clientIdInput.value.trim();
@@ -681,38 +769,39 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
   });
 }
 
-function buildSyncOptions(doc: Document): HTMLElement {
+function buildSyncOptions(doc: Document, syncEngine: SyncEngine): HTMLElement {
   const container = el(doc, "div");
   const grid = el(doc, "div");
   grid.className = "zotcloud-grid";
 
   // Sync interval
   const intervalDiv = el(doc, "div");
-  intervalDiv.appendChild(fieldLabel(doc, "Sync interval"));
+  intervalDiv.appendChild(fieldLabel(doc, tr("zotcloud-settings-sync-interval")));
   const intervals = [
-    { label: "1 minute", value: "60000" },
-    { label: "5 minutes", value: "300000" },
-    { label: "15 minutes", value: "900000" },
-    { label: "30 minutes", value: "1800000" },
-    { label: "1 hour", value: "3600000" },
-    { label: "Manual only", value: "0" },
+    { label: tr("zotcloud-interval-minutes", { count: 1 }), value: "60000" },
+    { label: tr("zotcloud-interval-minutes", { count: 5 }), value: "300000" },
+    { label: tr("zotcloud-interval-minutes", { count: 15 }), value: "900000" },
+    { label: tr("zotcloud-interval-minutes", { count: 30 }), value: "1800000" },
+    { label: tr("zotcloud-interval-hour"), value: "3600000" },
+    { label: tr("zotcloud-interval-manual"), value: "0" },
   ];
-  const currentInterval = String(Zotero.Prefs.get("extensions.zotcloud.syncInterval") || "300000");
+  const currentInterval = String(getPref("syncInterval"));
   intervalDiv.appendChild(createCustomDropdown(doc, intervals, currentInterval, (val) => {
     Zotero.Prefs.set("extensions.zotcloud.syncInterval", parseInt(val, 10));
+    if (syncEngine.getConnections().length > 0) syncEngine.startPeriodicSync();
   }));
 
   // Max attachment size
   const maxSizeDiv = el(doc, "div");
-  maxSizeDiv.appendChild(fieldLabel(doc, "Max attachment size"));
+  maxSizeDiv.appendChild(fieldLabel(doc, tr("zotcloud-settings-max-attachment")));
   const sizes = [
     { label: "10 MB", value: "10485760" },
     { label: "50 MB", value: "52428800" },
     { label: "100 MB", value: "104857600" },
     { label: "500 MB", value: "524288000" },
-    { label: "No limit", value: "0" },
+    { label: tr("zotcloud-size-unlimited"), value: "0" },
   ];
-  const currentSize = String(Zotero.Prefs.get("extensions.zotcloud.maxAttachmentSize") || "104857600");
+  const currentSize = String(getPref("maxAttachmentSize"));
   maxSizeDiv.appendChild(createCustomDropdown(doc, sizes, currentSize, (val) => {
     Zotero.Prefs.set("extensions.zotcloud.maxAttachmentSize", parseInt(val, 10));
   }));
@@ -723,24 +812,37 @@ function buildSyncOptions(doc: Document): HTMLElement {
 
   // Checkboxes
   const checkboxes = [
-    { pref: "syncAttachments", label: "Sync attachments (PDFs, snapshots)" },
-    { pref: "syncStandaloneNotes", label: "Sync standalone notes" },
-    { pref: "syncChildNotes", label: "Sync child notes (attached to items)" },
-    { pref: "syncAnnotations", label: "Sync PDF annotations (highlights, comments)" },
-    { pref: "syncOnStartup", label: "Sync on startup" },
-    { pref: "syncOnChange", label: "Sync on item change (debounced, 30s)" },
-    { pref: "encryptData", label: "Encrypt data before upload (AES-256)" },
+    { pref: "syncAttachments", label: tr("zotcloud-settings-sync-attachments") },
+    { pref: "syncStandaloneNotes", label: tr("zotcloud-settings-sync-standalone-notes") },
+    { pref: "syncChildNotes", label: tr("zotcloud-settings-sync-child-notes") },
+    { pref: "syncAnnotations", label: tr("zotcloud-settings-sync-annotations") },
+    { pref: "syncOnStartup", label: tr("zotcloud-settings-sync-on-startup") },
+    { pref: "syncOnChange", label: tr("zotcloud-settings-sync-on-change") },
+    { pref: "encryptData", label: tr("zotcloud-settings-encrypt") },
   ];
 
   const cbGroup = el(doc, "div");
   cbGroup.className = "zotcloud-checkbox-group";
+  // Encryption is not implemented yet: say so instead of showing a ticked box.
+  const encryptionNote = el(doc, "div", "font-size:11px;color:#a32d2d;");
+  encryptionNote.id = "zotcloud-encryption-note";
+  encryptionNote.setAttribute("role", "alert");
+  if (getPref("encryptData")) encryptionNote.textContent = tr("zotcloud-encryption-unavailable");
 
   for (const cb of checkboxes) {
     const label = doc.createElement("label");
     const input = doc.createElement("input") as HTMLInputElement;
     input.type = "checkbox";
-    input.checked = !!Zotero.Prefs.get(`extensions.zotcloud.${cb.pref}`);
+    input.id = `zotcloud-option-${cb.pref}`;
+    input.checked = cb.pref !== "encryptData" && !!getPref(cb.pref);
     input.addEventListener("change", () => {
+      if (cb.pref === "encryptData") {
+        input.checked = false;
+        Zotero.Prefs.set("extensions.zotcloud.encryptData", false);
+        transferMonitor.clearNotice("encryption");
+        encryptionNote.textContent = tr("zotcloud-encryption-unavailable");
+        return;
+      }
       Zotero.Prefs.set(`extensions.zotcloud.${cb.pref}`, input.checked);
     });
     label.appendChild(input);
@@ -748,6 +850,7 @@ function buildSyncOptions(doc: Document): HTMLElement {
     cbGroup.appendChild(label);
   }
 
+  cbGroup.appendChild(encryptionNote);
   container.appendChild(cbGroup);
   return container;
 }
@@ -761,15 +864,15 @@ function buildFileOrganizationSection(doc: Document): HTMLElement {
 
   // Folder organization
   const orgDiv = el(doc, "div");
-  orgDiv.appendChild(fieldLabel(doc, "Organize files by"));
+  orgDiv.appendChild(fieldLabel(doc, tr("zotcloud-settings-organize-by")));
   const orgOptions = [
-    { label: "None (flat folder)", value: "none" },
-    { label: "Author", value: "author" },
-    { label: "Year", value: "year" },
-    { label: "Item Type", value: "itemtype" },
-    { label: "Journal", value: "journal" },
-    { label: "Author / Year", value: "author-year" },
-    { label: "Year / Author", value: "year-author" },
+    { label: tr("zotcloud-settings-organize-none"), value: "none" },
+    { label: tr("zotcloud-settings-organize-author"), value: "author" },
+    { label: tr("zotcloud-settings-organize-year"), value: "year" },
+    { label: tr("zotcloud-settings-organize-itemtype"), value: "itemtype" },
+    { label: tr("zotcloud-settings-organize-journal"), value: "journal" },
+    { label: tr("zotcloud-settings-organize-author-year"), value: "author-year" },
+    { label: tr("zotcloud-settings-organize-year-author"), value: "year-author" },
   ];
   const currentOrg = (Zotero.Prefs.get("extensions.zotcloud.folderOrganization") as string) || "none";
   let orgValue = currentOrg;
@@ -778,12 +881,12 @@ function buildFileOrganizationSection(doc: Document): HTMLElement {
 
   // Separator dropdown
   const sepDiv = el(doc, "div");
-  sepDiv.appendChild(fieldLabel(doc, "Separator between tags"));
+  sepDiv.appendChild(fieldLabel(doc, tr("zotcloud-settings-filename-separator")));
   const sepOptions = [
-    { label: "Space ( )", value: " " },
-    { label: "Underscore (_)", value: "_" },
-    { label: "Hyphen (-)", value: "-" },
-    { label: "Dot (.)", value: "." },
+    { label: tr("zotcloud-separator-space"), value: " " },
+    { label: tr("zotcloud-separator-underscore"), value: "_" },
+    { label: tr("zotcloud-separator-hyphen"), value: "-" },
+    { label: tr("zotcloud-separator-dot"), value: "." },
   ];
   const currentSep = (Zotero.Prefs.get("extensions.zotcloud.filenameSeparator") as string) || " ";
   let sepValue = currentSep;
@@ -796,7 +899,7 @@ function buildFileOrganizationSection(doc: Document): HTMLElement {
 
   // --- Row 2: Filename pattern ---
   const patternDiv = el(doc, "div", "margin-top:8px;");
-  patternDiv.appendChild(fieldLabel(doc, "Filename pattern"));
+  patternDiv.appendChild(fieldLabel(doc, tr("zotcloud-settings-filename-pattern")));
   const patternInput = textInput(
     doc,
     (Zotero.Prefs.get("extensions.zotcloud.filenamePattern") as string) || "{firstauthor} {year} - {title}",
@@ -805,8 +908,8 @@ function buildFileOrganizationSection(doc: Document): HTMLElement {
   patternDiv.appendChild(patternInput);
 
   // Tag reference
-  const tagRef = el(doc, "div", "font-size:10px;color:#999;margin-top:4px;line-height:1.5;",
-    "Tags: {authors} {firstauthor} {lastauthor} {year} {title} {titleshort} {journal} {filename} {itemtype}");
+  const tagRef = el(doc, "div", "font-size:10px;color:#6b6b6b;margin-top:4px;line-height:1.5;",
+    tr("zotcloud-settings-tags", { tags: "{authors} {firstauthor} {lastauthor} {year} {title} {titleshort} {journal} {filename} {itemtype}" }));
   patternDiv.appendChild(tagRef);
   container.appendChild(patternDiv);
 
@@ -815,7 +918,7 @@ function buildFileOrganizationSection(doc: Document): HTMLElement {
   specialRow.className = "zotcloud-grid";
 
   const starDiv = el(doc, "div");
-  starDiv.appendChild(fieldLabel(doc, "Starred papers folder (empty = disabled)"));
+  starDiv.appendChild(fieldLabel(doc, tr("zotcloud-settings-starred-folder")));
   const starInput = textInput(
     doc,
     (Zotero.Prefs.get("extensions.zotcloud.starredFolder") as string) || "",
@@ -824,7 +927,7 @@ function buildFileOrganizationSection(doc: Document): HTMLElement {
   starDiv.appendChild(starInput);
 
   const trashDiv = el(doc, "div");
-  trashDiv.appendChild(fieldLabel(doc, "Trashed items folder (empty = disabled)"));
+  trashDiv.appendChild(fieldLabel(doc, tr("zotcloud-settings-trashed-folder")));
   const trashInput = textInput(
     doc,
     (Zotero.Prefs.get("extensions.zotcloud.trashedFolder") as string) || "",
@@ -838,7 +941,7 @@ function buildFileOrganizationSection(doc: Document): HTMLElement {
 
   // --- Reorganize button ---
   const reorgRow = el(doc, "div", "margin-top:10px;display:flex;align-items:center;gap:8px;");
-  const reorgBtn = styledButton(doc, "Reorganize existing files", true);
+  const reorgBtn = styledButton(doc, tr("zotcloud-reorganize"), true);
   const reorgStatus = el(doc, "span", "font-size:11px;color:#6b6b6b;");
   reorgRow.appendChild(reorgBtn);
   reorgRow.appendChild(reorgStatus);
@@ -848,28 +951,28 @@ function buildFileOrganizationSection(doc: Document): HTMLElement {
     const syncEngine = (Zotero.ZotCloud as any).syncEngine as SyncEngine;
     const attachSync = syncEngine.getAttachmentSync();
     if (!attachSync) {
-      reorgStatus.textContent = "No cloud provider connected.";
+      reorgStatus.textContent = tr("zotcloud-reorganize-no-provider");
       reorgStatus.style.color = "#a32d2d";
       return;
     }
 
     reorgBtn.setAttribute("disabled", "true");
-    reorgBtn.textContent = "Reorganizing...";
+    reorgBtn.textContent = tr("zotcloud-reorganize-busy");
     reorgStatus.textContent = "";
     reorgStatus.style.color = "#6b6b6b";
 
     try {
-      const count = await attachSync.reorganizeAttachments();
+      const count = await syncEngine.runExclusive(() => attachSync.reorganizeAttachments());
       reorgStatus.textContent = count > 0
-        ? `Done! ${count} file${count > 1 ? "s" : ""} moved.`
-        : "All files already in the correct location.";
+        ? tr("zotcloud-reorganize-done", { count })
+        : tr("zotcloud-reorganize-nothing");
       reorgStatus.style.color = "#0f6e56";
     } catch (err) {
-      reorgStatus.textContent = "Failed: " + (err instanceof Error ? err.message : String(err));
+      reorgStatus.textContent = tr("zotcloud-failed-with", { error: err instanceof Error ? err.message : String(err) });
       reorgStatus.style.color = "#a32d2d";
     } finally {
       reorgBtn.removeAttribute("disabled");
-      reorgBtn.textContent = "Reorganize existing files";
+      reorgBtn.textContent = tr("zotcloud-reorganize");
     }
   });
 
@@ -889,7 +992,7 @@ function buildFileOrganizationSection(doc: Document): HTMLElement {
     // Use sample data for preview (try real items first)
     const sampleItems = getSampleItems();
     const lines: string[] = [];
-    const cloudFolder = (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) || "/ZotCloud";
+    const cloudFolder = currentCloudFolder((Zotero.ZotCloud as any).syncEngine);
 
     for (const sample of sampleItems) {
       const path = AttachmentSync.resolveCloudPathFromMetadata(
@@ -908,7 +1011,7 @@ function buildFileOrganizationSection(doc: Document): HTMLElement {
 
     // Clear and rebuild preview
     while (previewDiv.firstChild) previewDiv.removeChild(previewDiv.firstChild);
-    const previewLabel = el(doc, "div", "font-weight:500;margin-bottom:4px;font-family:sans-serif;", "Preview:");
+    const previewLabel = el(doc, "div", "font-weight:500;margin-bottom:4px;font-family:sans-serif;", tr("zotcloud-settings-preview"));
     previewDiv.appendChild(previewLabel);
     for (const line of lines) {
       previewDiv.appendChild(el(doc, "div", "color:#185fa5;", line));
@@ -1038,14 +1141,14 @@ function getSampleItems(): Array<{ meta: ItemMetadata; ext: string; starred: boo
   return samples.slice(0, 3);
 }
 
-function buildDeviceSection(doc: Document, stateManager: StateManager): HTMLElement {
+function buildDeviceSection(doc: Document, stateManager: StateManager, syncEngine: SyncEngine): HTMLElement {
   const container = el(doc, "div");
   const grid = el(doc, "div");
   grid.className = "zotcloud-grid";
 
   // Device name
   const nameDiv = el(doc, "div");
-  nameDiv.appendChild(fieldLabel(doc, "Device name"));
+  nameDiv.appendChild(fieldLabel(doc, tr("zotcloud-settings-device-name")));
   const nameInput = textInput(doc, stateManager.getDeviceName());
   nameInput.addEventListener("change", () => {
     Zotero.Prefs.set("extensions.zotcloud.deviceName", nameInput.value);
@@ -1054,18 +1157,24 @@ function buildDeviceSection(doc: Document, stateManager: StateManager): HTMLElem
 
   // Cloud folder
   const folderDiv = el(doc, "div");
-  folderDiv.appendChild(fieldLabel(doc, "Cloud folder path"));
-  const folderInput = textInput(doc, (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) || "/ZotCloud");
+  folderDiv.appendChild(fieldLabel(doc, tr("zotcloud-settings-cloud-folder")));
+  const folderInput = textInput(doc, getPref("cloudFolderPath") || "/ZotCloud");
   folderInput.addEventListener("change", () => {
     Zotero.Prefs.set("extensions.zotcloud.cloudFolderPath", folderInput.value);
   });
   folderDiv.appendChild(folderInput);
+  if (syncEngine.getConnections().length > 0) {
+    // Repointing a live connection would mix two folders' sync state.
+    folderDiv.appendChild(el(doc, "div", "font-size:11px;color:#6b6b6b;margin-top:4px;",
+      tr("zotcloud-settings-cloud-folder-hint")));
+  }
 
   grid.appendChild(nameDiv);
   grid.appendChild(folderDiv);
   container.appendChild(grid);
 
-  container.appendChild(el(doc, "div", "font-size:11px;color:#999;margin-top:4px;", "Device ID: " + stateManager.deviceId));
+  container.appendChild(el(doc, "div", "font-size:11px;color:#6b6b6b;margin-top:4px;",
+    tr("zotcloud-settings-device-id", { id: stateManager.deviceId })));
 
   return container;
 }
@@ -1082,11 +1191,11 @@ function buildDeviceList(doc: Document, syncEngine: SyncEngine): HTMLElement {
   thisDevice.appendChild(el(doc, "span", "width:8px;height:8px;border-radius:50%;background:#1d9e75;display:inline-block;"));
 
   const nameSpan = el(doc, "span", "font-size:12px;font-weight:500;flex:1;", stateManager.getDeviceName() + " ");
-  const badge = el(doc, "span", "font-size:10px;padding:2px 8px;border-radius:4px;background:#e6f1fb;color:#185fa5;", "this device");
+  const badge = el(doc, "span", "font-size:10px;padding:2px 8px;border-radius:4px;background:#e6f1fb;color:#185fa5;", tr("zotcloud-device-this"));
   nameSpan.appendChild(badge);
   thisDevice.appendChild(nameSpan);
 
-  thisDevice.appendChild(el(doc, "span", "font-size:11px;color:#999;", "Online now"));
+  thisDevice.appendChild(el(doc, "span", "font-size:11px;color:#6b6b6b;", tr("zotcloud-device-online")));
   container.appendChild(thisDevice);
 
   if (syncEngine.getProvider()) {
@@ -1098,7 +1207,7 @@ function buildDeviceList(doc: Document, syncEngine: SyncEngine): HTMLElement {
 
 async function loadRemoteDevices(doc: Document, container: HTMLElement, syncEngine: SyncEngine): Promise<void> {
   try {
-    const cloudFolder = (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) || "/ZotCloud";
+    const cloudFolder = currentCloudFolder(syncEngine);
     const data = await syncEngine.getProvider()!.download(`${cloudFolder}/manifest.json`);
     const manifest = JSON.parse(new TextDecoder().decode(data));
     const stateManager = (Zotero.ZotCloud as any).stateManager as StateManager;
@@ -1110,7 +1219,7 @@ async function loadRemoteDevices(doc: Document, container: HTMLElement, syncEngi
       const row = el(doc, "div", "display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:6px;background:#f5f5f0;margin-top:6px;");
       row.appendChild(el(doc, "span", "width:8px;height:8px;border-radius:50%;background:#999;display:inline-block;"));
       row.appendChild(el(doc, "span", "font-size:12px;font-weight:500;flex:1;", deviceInfo.name));
-      row.appendChild(el(doc, "span", "font-size:11px;color:#999;", "Last seen: " + new Date(deviceInfo.lastSeen).toLocaleString()));
+      row.appendChild(el(doc, "span", "font-size:11px;color:#6b6b6b;", tr("zotcloud-device-last-seen", { time: new Date(deviceInfo.lastSeen).toLocaleString() })));
       container.appendChild(row);
     }
   } catch {
@@ -1122,11 +1231,11 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
   const section = el(doc, "div", "border-top:1px solid #e0e0d8;padding-top:16px;margin-top:16px;");
 
   // --- Directional sync ---
-  const syncTitle = el(doc, "h2", "color:#1a1a1a;margin-bottom:8px;", "Sync actions");
+  const syncTitle = el(doc, "h2", "color:#1a1a1a;margin-bottom:8px;", tr("zotcloud-actions-title"));
   section.appendChild(syncTitle);
 
   const syncDesc = el(doc, "div", "font-size:11px;color:#6b6b6b;margin-bottom:12px;",
-    "Use these when sync gets out of sync. Push overwrites cloud with your local library. Pull overwrites local with cloud data.");
+    tr("zotcloud-actions-help"));
   section.appendChild(syncDesc);
 
   const syncActions = el(doc, "div", "display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;");
@@ -1135,6 +1244,8 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
   // error message) instead of a meaningless "Done!" on the button.
   const syncStatus = el(doc, "div",
     "font-size:11px;margin-bottom:16px;min-height:15px;line-height:1.4;white-space:pre-wrap;", "");
+  syncStatus.id = "zotcloud-action-status";
+  syncStatus.setAttribute("role", "status");
 
   const runSyncAction = async (
     btn: HTMLButtonElement,
@@ -1147,12 +1258,12 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
     syncStatus.style.color = "#6b6b6b";
     syncStatus.textContent = busyLabel;
     try {
-      const summary = await action();
-      btn.textContent = "Done!";
-      syncStatus.style.color = "#1d9e75";
-      syncStatus.textContent = "\u2713 " + (summary || "Done");
+      const outcome = actionOutcome(await action() || tr("zotcloud-action-done"));
+      btn.textContent = outcome.ok ? tr("zotcloud-action-done") : tr("zotcloud-action-failed");
+      syncStatus.style.color = outcome.ok ? "#0f6e56" : "#a32d2d";
+      syncStatus.textContent = (outcome.ok ? "\u2713 " : "\u2717 ") + outcome.text;
     } catch (err) {
-      btn.textContent = "Failed";
+      btn.textContent = tr("zotcloud-action-failed");
       syncStatus.style.color = "#a32d2d";
       syncStatus.textContent = "\u2717 " + ((err as { message?: string })?.message || String(err));
       logError(label + " failed", err);
@@ -1161,20 +1272,34 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
     }
   };
 
+  const connections = () => syncEngine.getConnections().filter(c => c.enabled);
+  /** Nothing to confirm without a connection: the action itself explains. */
+  const confirmed = async (kind: "push" | "pull") =>
+    connections().length === 0 || confirmPlan(doc, buildPlan(kind, connections()));
+
   // Push to cloud button
-  const pushBtn = styledButton(doc, "Push local \u2192 Cloud", true);
-  pushBtn.addEventListener("click", () =>
-    runSyncAction(pushBtn, "Push local \u2192 Cloud", "Pushing...", () => syncEngine.pushToCloud()));
+  const push = tr("zotcloud-actions-push");
+  const pushBtn = styledButton(doc, push, true);
+  pushBtn.id = "zotcloud-push";
+  pushBtn.addEventListener("click", async () => {
+    if (!await confirmed("push")) return;
+    await runSyncAction(pushBtn, push, tr("zotcloud-actions-pushing"), () => syncEngine.pushToCloud());
+  });
 
   // Pull from cloud button
-  const pullBtn = styledButton(doc, "Pull Cloud \u2192 Local", true);
-  pullBtn.addEventListener("click", () =>
-    runSyncAction(pullBtn, "Pull Cloud \u2192 Local", "Pulling...", () => syncEngine.pullFromCloud()));
+  const pull = tr("zotcloud-actions-pull");
+  const pullBtn = styledButton(doc, pull, true);
+  pullBtn.id = "zotcloud-pull";
+  pullBtn.addEventListener("click", async () => {
+    if (!await confirmed("pull")) return;
+    await runSyncAction(pullBtn, pull, tr("zotcloud-actions-pulling"), () => syncEngine.pullFromCloud());
+  });
 
   // Force full sync (bidirectional)
-  const forceBtn = styledButton(doc, "Force full sync (bidirectional)", false);
+  const force = tr("zotcloud-actions-force");
+  const forceBtn = styledButton(doc, force, false);
   forceBtn.addEventListener("click", () =>
-    runSyncAction(forceBtn, "Force full sync (bidirectional)", "Syncing...", () => syncEngine.forceFullSync()));
+    runSyncAction(forceBtn, force, tr("zotcloud-status-syncing"), () => syncEngine.forceFullSync()));
 
   syncActions.appendChild(pushBtn);
   syncActions.appendChild(pullBtn);
@@ -1183,67 +1308,54 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
   section.appendChild(syncStatus);
 
   // --- Danger zone ---
-  const dangerTitle = el(doc, "h2", "color:#a32d2d;margin-bottom:8px;", "Danger zone");
+  const dangerTitle = el(doc, "h2", "color:#a32d2d;margin-bottom:8px;", tr("zotcloud-settings-danger-zone"));
   section.appendChild(dangerTitle);
 
   const dangerActions = el(doc, "div", "display:flex;gap:8px;flex-wrap:wrap;");
+  const exportStatus = el(doc, "div", "font-size:11px;color:#6b6b6b;margin-top:8px;overflow-wrap:anywhere;");
+  exportStatus.id = "zotcloud-export-status";
+  exportStatus.setAttribute("role", "status");
 
-  const deleteBtn = dangerButton(doc, "Delete cloud data", async () => {
+  const deleteLabel = tr("zotcloud-settings-delete-cloud");
+  const deleteBtn = dangerButton(doc, deleteLabel, async () => {
+    const all = syncEngine.getConnections();
+    if (all.length === 0) return;
+    if (!await confirmPlan(doc, buildPlan("delete", all))) return;
     deleteBtn.disabled = true;
-    deleteBtn.textContent = "Deleting...";
+    deleteBtn.textContent = tr("zotcloud-actions-deleting");
     try {
       await syncEngine.deleteAllCloudData();
-      deleteBtn.textContent = "Deleted!";
-      setTimeout(() => { deleteBtn.textContent = "Delete cloud data"; deleteBtn.disabled = false; }, 2000);
+      deleteBtn.textContent = tr("zotcloud-actions-deleted");
+      setTimeout(() => { deleteBtn.textContent = deleteLabel; deleteBtn.disabled = false; }, 2000);
     } catch (err) {
-      deleteBtn.textContent = "Failed";
+      deleteBtn.textContent = tr("zotcloud-action-failed");
       deleteBtn.disabled = false;
       logError("Delete cloud data failed", err);
     }
   });
+  deleteBtn.id = "zotcloud-delete";
 
-  const exportBtn = styledButton(doc, "Export debug log", false);
+  const exportBtn = styledButton(doc, tr("zotcloud-settings-export-log"), false);
+  exportBtn.id = "zotcloud-export";
   exportBtn.style.marginLeft = "auto";
   exportBtn.addEventListener("click", async () => {
-    const debugInfo = {
-      deviceId: stateManager.deviceId,
-      deviceName: stateManager.getDeviceName(),
-      syncState: stateManager.getSyncState(),
-      connections: syncEngine.getConnections().map(c => ({
-        key: c.key,
-        cloudFolder: c.cloudFolder,
-        lastSynced: c.lastSyncedTimestamp,
-        enabled: c.enabled,
-      })),
-      provider: Zotero.Prefs.get("extensions.zotcloud.provider"),
-      version: "0.1.0",
-      zoteroVersion: Zotero.version,
-      timestamp: new Date().toISOString(),
-    };
-    const content = JSON.stringify(debugInfo, null, 2);
-
-    // Save to file via FilePicker
+    const content = debugLog(syncEngine, stateManager);
     try {
-      const fp = Components.classes["@mozilla.org/filepicker;1"]
-        .createInstance(Components.interfaces.nsIFilePicker);
-      fp.init(doc.defaultView, "Save Debug Log", Components.interfaces.nsIFilePicker.modeSave);
-      fp.defaultString = `zotcloud-debug-${Date.now()}.json`;
-      fp.appendFilter("JSON Files", "*.json");
-      const result = await new Promise<number>((resolve) => fp.open(resolve));
-      if (result === Components.interfaces.nsIFilePicker.returnOK ||
-          result === Components.interfaces.nsIFilePicker.returnReplace) {
-        const path = fp.file.path;
-        await IOUtils.writeUTF8(path, content);
-        log("Debug log saved to " + path);
-      }
+      const path = await chooseSavePath(doc.defaultView!, tr("zotcloud-export-title"),
+        `zotcloud-debug-${Date.now()}.json`);
+      if (path === null) return;
+      await IOUtils.writeUTF8(path, content);
+      exportStatus.textContent = tr("zotcloud-export-saved", { path });
+      log("Debug log saved to " + path);
     } catch (err) {
       // Fallback: copy to clipboard
       try {
         const clipboard = Components.classes["@mozilla.org/widget/clipboardhelper;1"]
           ?.getService(Components.interfaces.nsIClipboardHelper);
-        clipboard?.copyString(content);
-        log("Debug log copied to clipboard (file save failed)");
+        clipboard.copyString(content);
+        exportStatus.textContent = tr("zotcloud-export-copied");
       } catch {
+        exportStatus.textContent = tr("zotcloud-export-failed");
         logError("Export debug log failed", err);
       }
     }
@@ -1252,7 +1364,47 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
   dangerActions.appendChild(deleteBtn);
   dangerActions.appendChild(exportBtn);
   section.appendChild(dangerActions);
+  section.appendChild(exportStatus);
   root.appendChild(section);
+}
+
+/** The debug log as text. Credentials written into a URL are removed. */
+export function debugLog(syncEngine: SyncEngine, stateManager: StateManager): string {
+  const transfers = transferMonitor.getState();
+  const info = {
+    deviceId: stateManager.deviceId,
+    deviceName: stateManager.getDeviceName(),
+    syncState: stateManager.getSyncState(),
+    connections: syncEngine.getConnections().map(c => ({
+      key: c.key,
+      cloudFolder: c.cloudFolder,
+      lastSynced: c.lastSyncedTimestamp,
+      enabled: c.enabled,
+    })),
+    provider: getPref("provider"),
+    version: (Zotero.ZotCloud as any)?.data?.config?.version,
+    zoteroVersion: Zotero.version,
+    timestamp: new Date().toISOString(),
+    notices: transfers.notices,
+    failures: transfers.failures,
+    journal: transfers.journal.map(e => `${new Date(e.time).toISOString()} ${e.level} ${e.text}`),
+  };
+  return JSON.stringify(info, null, 2).replace(/(https?:\/\/)[^\/\s"@]+@/g, "$1");
+}
+
+/** Ask where to save. Returns null if the user gave up. */
+async function chooseSavePath(win: Window, title: string, name: string): Promise<string | null> {
+  const fp = Components.classes["@mozilla.org/filepicker;1"]
+    .createInstance(Components.interfaces.nsIFilePicker);
+  const mode = Components.interfaces.nsIFilePicker.modeSave;
+  // Zotero 8 and later want a BrowsingContext, Zotero 7 a window.
+  try { fp.init((win as any).browsingContext, title, mode); }
+  catch { fp.init(win, title, mode); }
+  fp.defaultString = name;
+  fp.appendFilter("JSON", "*.json");
+  const result = await new Promise<number>((resolve) => fp.open(resolve));
+  return result === Components.interfaces.nsIFilePicker.returnOK ||
+    result === Components.interfaces.nsIFilePicker.returnReplace ? fp.file.path : null;
 }
 
 function dangerButton(doc: Document, text: string, onClick: () => void): HTMLButtonElement {

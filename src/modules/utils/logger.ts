@@ -1,9 +1,10 @@
 const PREFIX = "[ZotCloud]";
 
+/** Ordinary lines go to Zotero's debug output; the error console is for errors. */
 export function log(message: string, ...args: any[]) {
-  Zotero.log(`${PREFIX} ${message}`, "warning");
+  Zotero.debug(`${PREFIX} ${message}`);
   if (args.length > 0) {
-    Zotero.log(`${PREFIX} ${JSON.stringify(args)}`, "warning");
+    Zotero.debug(`${PREFIX} ${JSON.stringify(args)}`);
   }
 }
 
