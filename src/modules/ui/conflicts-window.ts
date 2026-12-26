@@ -11,6 +11,7 @@ import { computeFileHash } from "../crypto/hashing";
 import { transferMonitor } from "../core/transfer-monitor";
 import { libraryIDOf, parseRef } from "../core/entity";
 import { logError } from "../utils/logger";
+import { localize } from "../utils/localize";
 import { tr } from "../utils/l10n";
 import { getPref, setPref } from "../utils/prefs";
 
@@ -186,7 +187,7 @@ export function initConflictsWindow(win: Window): void {
         status.textContent = await action();
       } catch (err) {
         status.className = "error";
-        status.textContent = (err as { message?: string })?.message || String(err);
+        status.textContent = localize((err as { message?: string })?.message || String(err));
         logError("Conflict action failed", err);
       }
       busy = false;
@@ -357,7 +358,7 @@ export function initConflictsWindow(win: Window): void {
 
   const refresh = () => render().catch((err) => {
     status.className = "error";
-    status.textContent = (err as { message?: string })?.message || String(err);
+    status.textContent = localize((err as { message?: string })?.message || String(err));
     logError("Could not list conflicts", err);
   });
   const timer = setInterval(refresh, 3000);

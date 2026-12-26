@@ -2,6 +2,8 @@
  * UI strings, from addon/locale/<locale>/zotcloud.ftl. Zotero picks the locale
  * and falls back to en-US.
  */
+import { localize } from "./localize";
+
 let bundle: any = null;
 
 export function tr(id: string, args?: Record<string, string | number>): string {
@@ -48,18 +50,25 @@ const FORM_STRINGS: Record<string, string> = {
 
 function translateText(node: Node): void {
   if (node.nodeType === 3) {
-    const id = FORM_STRINGS[node.nodeValue || ""];
-    if (id) {
-      const value = tr(id);
-      if (value !== id && value !== node.nodeValue) node.nodeValue = value;
-    }
+    const text = node.nodeValue || "";
+    const id = FORM_STRINGS[text];
+    const value = id ? tr(id) : localize(text);
+    if (value !== id && value !== text) node.nodeValue = value;
     return;
+  }
+  const placeholder = (node as Element).getAttribute?.("placeholder");
+  if (placeholder) {
+    const value = localize(placeholder);
+    if (value !== placeholder) (node as Element).setAttribute("placeholder", value);
   }
   node.childNodes.forEach(translateText);
 }
 
 export function localizeForm(form: Element): void {
   translateText(form);
+  // Once per element: the observer keeps translating what is added later.
+  if ((form as any).zotcloudLocalized) return;
+  (form as any).zotcloudLocalized = true;
   const Observer = (form.ownerDocument.defaultView as any)?.MutationObserver;
   if (!Observer) return;
   new Observer(() => translateText(form))
