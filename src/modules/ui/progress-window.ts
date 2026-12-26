@@ -1,5 +1,6 @@
 import { SyncEngine } from "../core/sync-engine";
 import { transferMonitor } from "../core/transfer-monitor";
+import { localize } from "../utils/localize";
 import { tr } from "../utils/l10n";
 
 /**
@@ -90,7 +91,7 @@ export function initProgressWindow(win: Window): void {
     byId("active-section").hidden = files.length === 0;
   };
   const counted = (notice: { text: string; count: number }) =>
-    notice.count > 1 ? `${notice.text} (${notice.count}x)` : notice.text;
+    notice.count > 1 ? `${localize(notice.text)} (${notice.count}x)` : localize(notice.text);
   const RUNS: Record<string, string> = {
     "Uploading attachments": "zotcloud-run-upload",
     "Downloading attachments": "zotcloud-run-download",
@@ -119,10 +120,10 @@ export function initProgressWindow(win: Window): void {
     fill("notices", state.notices.filter(n => n.info).map(counted));
     fill("problems", [
       ...state.notices.filter(n => !n.info).map(counted),
-      ...state.failures.map(failure => failure.text),
+      ...state.failures.map(failure => localize(failure.text)),
     ]);
     fill("journal", state.journal.slice(-200).reverse().map(entry =>
-      `${new Date(entry.time).toLocaleTimeString()}  ${entry.text}`));
+      `${new Date(entry.time).toLocaleTimeString()}  ${localize(entry.text)}`));
   };
 
   const unsubscribe = transferMonitor.subscribe(render);
