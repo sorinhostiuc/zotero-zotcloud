@@ -76,7 +76,8 @@ function machine(client: Client): any {
     set key(value: string) { this._key = value; this._loaded = false; }
     async loadPrimaryData() { this._loaded = true; }
     need() { if (!this._loaded) throw new Error("UnloadedDataException"); }
-    get deleted() { return this.d.deleted; }
+    /** As in Zotero: the former value until the object is saved. */
+    get deleted() { return !!this.saved?.deleted; }
     set deleted(value: boolean) { this.need(); this.d.deleted = !!value; }
     async reload() { if (this.saved) this.d = structuredClone(this.saved); }
   }
@@ -325,8 +326,9 @@ function machine(client: Client): any {
     Collections: {
       get: (id: number) => client.collections.get(id) || false,
       getByLibraryAndKey: (libraryID: number, key: string) => client.collection(key, libraryID) || false,
-      getByLibrary: (libraryID: number, _recursive = false, trashed = false) =>
-        [...client.collections.values()].filter(c => c.libraryID === libraryID && (trashed || !c.deleted)),
+      /** As in Zotero: without `recursive` only those at the top. */
+      getByLibrary: (libraryID: number, recursive = false, trashed = false) =>
+        [...client.collections.values()].filter(c => c.libraryID === libraryID && (trashed || !c.deleted) && (recursive || !c.parentKey)),
     },
     Searches: { get: () => false, getByLibraryAndKey: () => false, getByLibrary: () => [] },
     ItemTypes: { getName: (id: number) => TYPES[id - 1], getID: (name: string) => TYPES.indexOf(name) + 1 },

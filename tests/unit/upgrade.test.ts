@@ -57,6 +57,34 @@ for (const tag of OLD_VERSIONS) describe.skipIf(!oldVersion(tag))(`upgrade from 
     return { cloud, a, b, items };
   };
 
+  it("sends the subcollections the old version never sent, and nothing else", async () => {
+    const cloud = new Cloud();
+    cloud.put("/ZotCloud/attachments/_manifest.json", JSON.stringify({ files: {} }));
+    const a = new Client("A", cloud, oldVersion(tag)!), b = new Client("B", cloud, oldVersion(tag)!);
+    await a.start(); await b.start();
+    const top = await newCollection(a, "Top"), sub = await newCollection(a, "Sub", top.key);
+    const inner = await newCollection(a, "Inner", sub.key);
+    const item = await newItem(a, "book", i => { i.setField("title", "T"); i.setCollections([sub.id]); });
+    await connect(a); await connect(b); await sync(a); await sync(b);
+    const later = await newCollection(a, "Later", top.key);
+    await sync(a); await sync(b);
+    expect(Object.values(b.view().collections).map((c: any) => c.name).sort()).toEqual(["Later", "Top"]);
+
+    await upgrade(a); await upgrade(b);
+    cloud.log.length = 0;
+    await sync(a); await sync(b); await sync(a); await sync(b);
+    const sent = puts(cloud).filter(line => /\/changelog\//.test(line));
+    expect(sent).toHaveLength(1);
+    expect(cloud.json(sent[0].split(" ").pop()!).map((e: any) => e.entityKey).sort()).toEqual([sub.key, inner.key].sort());
+    expect(b.view().collections[inner.key]).toMatchObject({ name: "Inner", parent: sub.key });
+    expect(b.view().collections[later.key]).toMatchObject({ name: "Later", parent: top.key });
+    // Which items are in it follows with their next edit, or with Force on this computer.
+    await change(a, a.item(item.key), i => i.setField("date", "2001"));
+    await sync(a); await sync(b);
+    expect(b.view().items[item.key]).toMatchObject({ date: "2001", collections: [sub.key] });
+    await quiet(a); await quiet(b);
+  });
+
   it("applies a change of the same millisecond as one that was applied before", async () => {
     const event = (counter: number, type: string, title: string) => JSON.stringify([{
       id: `e${counter}`, deviceId: "x", timestamp: 100, vectorClock: { x: counter }, type,

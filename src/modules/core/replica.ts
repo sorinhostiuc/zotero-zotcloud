@@ -2,7 +2,7 @@ import { breathe } from "../../utils/breathe";
 import { ChangeEvent, ConflictChoice, ConflictField, ConflictRecord, ConflictSide } from "./types";
 import {
   createObject, EntityRef, EntityType, Fields, findObject, fromData, isEmpty, isInternal, isSyncable, libOf,
-  libraryIDOf, OBJECT_KEY, objectByID, parseRef, readObject, refId, sameValue, writeObject,
+  libraryIDOf, OBJECT_KEY, objectByID, parseRef, readObject, readWritten, refId, sameValue, writeObject,
 } from "./entity";
 import {
   BASELINE, baselineState, conflictsOf, decide, edit, EntityState, hasOurEdits, isGone, localChanges, merge, mergeLegacy, newState,
@@ -585,7 +585,7 @@ export class Replica {
       if (obj) {
         const written = writeObject(ref.type, obj, target, create);
         waiting = written.waiting;
-        next = withLibrary(next, readObject(ref.type, obj));
+        next = withLibrary(next, readWritten(ref.type, obj, written));
         await this.queueFile(conn, ref, libraryID, obj, next, before);
         if (written.changed) await obj.saveTx(SAVE);
       }
@@ -733,6 +733,12 @@ export class Replica {
     if (!getPref("syncAttachments")) return;
     const source = conn || [...this.targets][0];
     if (source) await PendingDownloads.add(source, libraryID, ref.key, state.f.hash);
+  }
+
+  /** Collections inside others: 0.1.11 / rc.1 did not send those that were there when it connected. */
+  async subcollectionIds(): Promise<string[]> {
+    const states = await this.store.getMany((await this.store.allIds()).filter(id => parseRef(id).type === "collection"));
+    return [...states].filter(([, { f }]) => f.parentKey && !f.deleted).map(([id]) => id);
   }
 
   // --- Reading the cloud's answer to "what is not there yet" ---
@@ -1000,7 +1006,7 @@ export class Replica {
     if (obj) {
       const written = writeObject(ref.type, obj, next.f, create);
       waiting = written.waiting;
-      saved = withLibrary(next, readObject(ref.type, obj));
+      saved = withLibrary(next, readWritten(ref.type, obj, written));
       await this.queueFile(null, ref, libraryID, obj, saved, create ? undefined : state);
       if (written.changed) await obj.saveTx(SAVE);
     }

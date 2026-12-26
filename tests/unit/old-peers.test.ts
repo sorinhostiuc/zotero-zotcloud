@@ -34,7 +34,9 @@ for (const tag of OLD_VERSIONS) {
         const world = await setUp();
         const { old, now } = world;
         const a = world[first], b = first === "old" ? now : old;
-        const top = await newCollection(a, "Top"), sub = await newCollection(a, "Sub", top.key);
+        const top = await newCollection(a, "Top");
+        // What is inside another collection when an old version connects is never sent by it.
+        const sub = first === "now" ? await newCollection(a, "Sub", top.key) : top;
         const paper = await newItem(a, "journalArticle", i => {
           i.setField("title", "T"); i.setCreators([{ firstName: "J", lastName: "Doe", creatorType: "author" }]);
           i.setTags([{ tag: "x" }]); i.setCollections([sub.id]);

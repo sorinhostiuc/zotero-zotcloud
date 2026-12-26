@@ -216,6 +216,18 @@ export interface WriteResult {
   /** Something this value refers to is not in the library yet. */
   waiting: boolean;
   changed: boolean;
+  /** Set for the Trash: Zotero's getter gives the former value until the object is saved. */
+  deleted?: boolean;
+}
+
+/** The object as it will be once saved. */
+export function readWritten(type: EntityType, obj: any, written: WriteResult): Fields {
+  const f = readObject(type, obj);
+  if (written.deleted !== undefined) {
+    delete f.deleted;
+    put(f, "deleted", written.deleted);
+  }
+  return f;
 }
 
 /**
@@ -246,7 +258,7 @@ export function writeObject(type: EntityType, obj: any, target: Fields, isNew: b
     if (type === "search" && differs("conditions")) {
       attempt(() => obj.fromJSON({ name: target.name || obj.name, conditions: target.conditions || [], deleted: obj.deleted }));
     }
-    if (differs("deleted")) attempt(() => { obj.deleted = !!target.deleted; });
+    if (differs("deleted")) attempt(() => { obj.deleted = result.deleted = !!target.deleted; });
     return result;
   }
 
@@ -294,7 +306,7 @@ export function writeObject(type: EntityType, obj: any, target: Fields, isNew: b
     else if (name === "note") attempt(() => obj.setNote(value || ""));
     else if (name === "contentType") attempt(() => { obj.attachmentContentType = value || ""; });
     else if (name === "charset") attempt(() => { obj.attachmentCharset = value || ""; });
-    else if (name === "deleted") attempt(() => { obj.deleted = !!value; });
+    else if (name === "deleted") attempt(() => { obj.deleted = result.deleted = !!value; });
     else if ((name === "dateAdded" || name === "dateModified") && value) attempt(() => { obj[name] = value; });
   }
   if (changedPrefix("t:")) {

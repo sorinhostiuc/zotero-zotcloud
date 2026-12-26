@@ -483,13 +483,15 @@ export class CloudLog {
         .catch(err => { if (isNotFoundError(err)) return null; throw err; });
       if (meta && fileTime(snapshot.name) <= (upgrade.snapshots[meta.deviceId] || 0)) done.push(snapshotMark(snapshot.name));
     }
-    if (upgrade.unknownBase.length) {
+    const unsent = new Set(await this.replica.subcollectionIds());
+    if (upgrade.unknownBase.length || unsent.size) {
       const everything = await this.logFiles(remote, manifest, true);
       const wanted = new Set(upgrade.unknownBase);
       const states = await this.store.getMany(upgrade.unknownBase);
       const found = new Map<string, { time: number; fields: Fields }>();
       const consider = (event: ChangeEvent, time: number) => {
         const id = this.idOf(event);
+        if (id) unsent.delete(id);
         if (!id || !wanted.has(id) || event.type === "delete") return;
         if (time >= (states.get(id)?.v[this.me] ?? 0) || time <= (found.get(id)?.time ?? -1)) return;
         const ref = parseRef(id);
@@ -501,6 +503,8 @@ export class CloudLog {
       }
       await this.replica.setUnknownBases(new Map([...found].map(([id, { fields }]) => [id, fields])));
       await this.store.setMeta("upgrade", { ...upgrade, unknownBase: upgrade.unknownBase.filter(id => !found.has(id)) });
+      for (const id of unsent) this.store.enqueue(id, [remote.key]);
+      await this.store.flush();
     }
     await this.store.markApplied(remote.key, done);
     await this.store.setMeta(`upgraded:${remote.key}`, false);
