@@ -4,6 +4,7 @@
  * to be encrypted stays so even if its header disappears.
  */
 import { flushPrefs, getSecret, isUnsaved, removeSecret, setSecret } from "../core/credentials";
+import { transferMonitor } from "../core/transfer-monitor";
 import type { CloudProvider } from "../providers/provider";
 import { ConflictError } from "../utils/errors";
 import { cleanRemotePath, normalizeCloudFolder } from "../utils/remote-path";
@@ -40,6 +41,8 @@ export function folderRecord(key: string): FolderRecord | null {
 
 function saveRecord(key: string, record: FolderRecord): void {
   Zotero.Prefs.set(PREFIX + key, JSON.stringify(record));
+  // The user has decided: nothing is stopped any more (another reason would be told again).
+  if (record.state !== "closed") transferMonitor.clearNotice(`sync:${key}`);
 }
 
 /** The folder as records name it: without spaces around it and without a slash at the end; "" is the root. */

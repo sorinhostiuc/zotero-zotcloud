@@ -523,6 +523,7 @@ export class SyncEngine {
     if (!conn) throw new Error(`Connection ${connKey} not found`);
 
     await this.initialSync(conn);
+    transferMonitor.clearNotice(`sync:${connKey}`); // about an earlier attempt, or the folder used before
 
     // Update connection sync state
     conn.lastSyncedTimestamp = Date.now();

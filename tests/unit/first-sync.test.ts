@@ -95,3 +95,11 @@ describe("a failed first sync (C-04 of the credentials review)", () => {
     expect(await received(cloud)).toEqual(["mine"]);
   });
 });
+
+it("G-20: a first sync that succeeds clears what an earlier attempt or folder left", async () => {
+  const a = new Client("A", new Cloud());
+  await a.start();
+  a.app.transferMonitor.notice("sync:webdav", "webdav: Uploads are stopped.");
+  await connect(a);
+  expect(a.app.transferMonitor.getState().notices).toEqual([]);
+});
