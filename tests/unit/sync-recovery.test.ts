@@ -3,6 +3,7 @@ import { SyncEngine } from "../../src/modules/core/sync-engine";
 import { StateManager } from "../../src/modules/core/state-manager";
 import { Snapshot } from "../../src/modules/core/snapshot";
 import { ChangeLog } from "../../src/modules/core/change-log";
+import { NotFoundError } from "../../src/modules/utils/errors";
 import { orderDependencies } from "../../src/modules/core/event-order";
 
 const event = (key: string, entityType = "item", data: any = {}) => ({
@@ -16,6 +17,7 @@ function provider(files: Record<string, any>) {
     store,
     getName: () => "test",
     download: vi.fn(async (path: string) => {
+      if (path.endsWith("/encryption.json")) throw new NotFoundError(path);
       if (!store.has(path)) throw new Error(`Read failed: ${path}`);
       return new TextEncoder().encode(JSON.stringify(store.get(path))).buffer;
     }),

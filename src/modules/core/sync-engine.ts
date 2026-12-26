@@ -10,6 +10,7 @@ import { TransferCancelledError, transferMonitor } from "./transfer-monitor";
 import { Snapshot, activeLibraryItems } from "./snapshot";
 import { orderDependencies } from "./event-order";
 import { CloudProvider } from "../providers/provider";
+import { CloudGate, gated } from "../providers/cloud-gate";
 import { debounce } from "../utils/debounce";
 import { log, logError } from "../utils/logger";
 import { errorMessage, isNotFoundError } from "../utils/transfer";
@@ -21,7 +22,7 @@ import { generateUUID } from "../utils/uuid";
  */
 export interface ProviderConnection {
   key: string;
-  provider: CloudProvider;
+  provider: CloudGate;
   cloudFolder: string;
   attachmentSync: AttachmentSync;
   lastSyncedTimestamp: number;
@@ -88,10 +89,12 @@ export class SyncEngine {
   // --- Provider management ---
 
   /** Add a provider connection. If key already exists, replaces it. */
-  addProvider(key: string, provider: CloudProvider, cloudFolder?: string): void {
+  addProvider(key: string, signedIn: CloudProvider, cloudFolder?: string): void {
     const folder = cloudFolder ||
       (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) ||
       "/ZotCloud";
+    // From here on nobody reaches the provider except through the gate.
+    const provider = gated(signedIn, key, folder);
 
     // Remove existing connection with same key
     this.connections = this.connections.filter(c => c.key !== key);

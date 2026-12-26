@@ -85,6 +85,7 @@ describe("a failed first sync (C-04)", () => {
       if (String(args[0]).endsWith("/manifest.json") && !String(args[0]).includes("attachments")) {
         return new TextEncoder().encode(JSON.stringify({ devices: { peer: {} } })).buffer;
       }
+      if (String(args[0]).endsWith("/encryption.json")) throw new Error(`File not found: ${args[0]}`);
       throw new Error("1/1 attachments could not be downloaded");
     });
     e.attachmentSync = {};
