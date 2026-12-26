@@ -3,7 +3,8 @@ import { StateManager } from "./state-manager";
 import { computeFileHash, computeHash } from "../crypto/hashing";
 import { CancelToken, TransferCancelledError, transferMonitor } from "./transfer-monitor";
 import {
-  cancellable, cancellableDelay, classifyFailure, errorMessage, FailureKind, isNotFoundError, LocalDiskError, PoolPlace,
+  cancellable, cancellableDelay, classifyFailure, errorMessage, FailureKind, isNotFoundError, LocalDiskError,
+  MAX_WAIT_IN_RUN_MS, PoolPlace,
   retryAfter, runPool, withRetry,
 } from "../utils/transfer";
 import { NotFoundError, PermanentError } from "../utils/errors";
@@ -38,6 +39,8 @@ import { safeRelative } from "../utils/remote-path";
 
 /** Give up on the run after this many files in a row fail (server down). */
 const MAX_CONSECUTIVE_FAILURES = 6;
+/** So many refused attempts without a success between them may let other files go first. */
+const MAX_LENT_IN_A_ROW = 3;
 /** The manifest is written once per this many files, or this often. */
 const MANIFEST_BATCH_FILES = 25;
 const MANIFEST_BATCH_MS = 15000;
@@ -297,19 +300,33 @@ export class AttachmentSync {
     return `download:${connection}:${libraryID}:${itemKey}`;
   }
 
+  private refusedInARow = 0;
+
   /**
    * Run a transfer in a slot. `pause` is for the time before a retry: the slot
-   * and the place in the run go to other files. Only if the service itself
-   * names a time (429, Retry-After) do the others slow down too.
+   * and the place in the run go to other files. Not if the service itself names
+   * a time (429, Retry-After), then this connection starts nothing until it is
+   * over; and not if nothing gets through, more files would only fail as well.
    */
   private inSlot<T>(token: CancelToken, place: PoolPlace, transfer: (pause: Pause) => Promise<T>): Promise<T> {
-    return transferSlots.run(this.connection, token, slot => transfer(async (ms, err) => {
-      const asked = retryAfter(err);
-      if (asked) transferSlots.throttle(this.connection, asked);
-      slot.release();
-      await place.pause(() => cancellableDelay(ms, token));
-      await slot.acquire();
-    }));
+    return transferSlots.run(this.connection, token, async (slot) => {
+      try {
+        const result = await transfer(async (ms, err) => {
+          const asked = retryAfter(err);
+          if (asked) transferSlots.throttle(this.connection, asked);
+          slot.release(); // other connections may use it
+          const wait = () => cancellableDelay(ms, token);
+          await (asked || ++this.refusedInARow > MAX_LENT_IN_A_ROW ? wait() : place.pause(wait));
+          await slot.acquire();
+        });
+        this.refusedInARow = 0;
+        return result;
+      } catch (err) {
+        // Before the slot is free for the next file.
+        if (retryAfter(err)) transferSlots.throttle(this.connection, retryAfter(err));
+        throw err;
+      }
+    });
   }
 
   // --- Upload ---
@@ -356,6 +373,7 @@ export class AttachmentSync {
         moves: new Map<string, string>(),
       };
       let consecutiveFailures = 0;
+      this.refusedInARow = 0;
 
       const fail = async (job: UploadJob, err: unknown): Promise<TransferFailure> => {
         const failure = failureOf(err);
@@ -485,7 +503,8 @@ export class AttachmentSync {
           else { transferMonitor.setFailure(key, `${name}: ${text}`); transferMonitor.skipFile(); }
           if (failure.retryAfterMs) transferSlots.throttle(this.connection, failure.retryAfterMs);
           if (err instanceof CancelledFileError) return true;
-          if (failure.kind === "auth" || failure.kind === "blocked" || ++consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+          if (failure.kind === "auth" || failure.kind === "blocked" || failure.retryAfterMs > MAX_WAIT_IN_RUN_MS ||
+              ++consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
             summary.stoppedBy = failure.error;
           }
           return !summary.stoppedBy;
@@ -966,6 +985,7 @@ export class AttachmentSync {
     if (jobs.length === 0) return summary;
 
     let consecutiveFailures = 0;
+    this.refusedInARow = 0;
     const token = transferMonitor.token;
     transferMonitor.beginRun("Downloading attachments", jobs.length, true);
     try {
@@ -993,7 +1013,8 @@ export class AttachmentSync {
           if (failure.retryAfterMs) transferSlots.throttle(this.connection, failure.retryAfterMs);
           if (failure.kind !== "auth") await onResult(job, failure);
           if (err instanceof CancelledFileError) return true;
-          if (failure.kind === "auth" || failure.kind === "blocked" || ++consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+          if (failure.kind === "auth" || failure.kind === "blocked" || failure.retryAfterMs > MAX_WAIT_IN_RUN_MS ||
+              ++consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
             summary.stoppedBy = failure.error;
           }
           return !summary.stoppedBy;
