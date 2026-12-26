@@ -1,5 +1,101 @@
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
-import { TransferOptions } from "../utils/transfer";
+import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
+import { ConflictError, NotFoundError } from "../utils/errors";
+import { computeHash } from "../crypto/hashing";
+
+/** After the last byte is sent the server may still be storing a large file. */
+const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
+
+/**
+ * An upload with progress and a real abort, neither of which fetch() offers
+ * here. It gives up only when nothing moves, and the request is aborted before
+ * the caller sees the error, so a retry never overlaps it.
+ */
+export function uploadRequest(
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: Uint8Array | string },
+): Promise<Response> {
+  return new Promise<Response>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let timer: ReturnType<typeof setTimeout>;
+    const fail = (reason: string) => {
+      clearTimeout(timer);
+      reject(new Error(`Upload failed: ${reason}`));
+    };
+    const arm = (ms = STALL_TIMEOUT_MS) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        // Rejection is delivered later, so the request is closed by then.
+        fail(`stalled, no progress for ${ms / 1000}s`);
+        xhr.abort();
+      }, ms);
+    };
+
+    xhr.open(init.method, url, true);
+    (xhr as any).mozBackgroundRequest = true; // never a password prompt
+    for (const [name, value] of Object.entries(init.headers)) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = () => arm();
+    xhr.upload.onload = () => arm(SERVER_STORE_TIMEOUT_MS);
+    xhr.onprogress = () => arm();
+    xhr.onerror = () => fail("Network error");
+    xhr.onabort = () => fail("aborted");
+    xhr.onload = () => {
+      clearTimeout(timer);
+      // The parts of a fetch() Response that the providers use.
+      const text = xhr.responseText;
+      const response = {
+        status: xhr.status,
+        ok: xhr.status >= 200 && xhr.status < 300,
+        headers: { get: (name: string) => xhr.getResponseHeader(name) },
+        text: async () => text,
+        json: async () => JSON.parse(text),
+        clone: () => response,
+      };
+      resolve(response as unknown as Response);
+    };
+    arm();
+    xhr.send(init.body as XMLHttpRequestBodyInit);
+  });
+}
+
+export interface VersionedData {
+  data: ArrayBuffer;
+  version: string | null;
+}
+
+export function toBytes(data: ArrayBuffer | Uint8Array | string): Uint8Array {
+  if (typeof data === "string") return new TextEncoder().encode(data);
+  return ArrayBuffer.isView(data) ? data : new Uint8Array(data);
+}
+
+/** Version of a file on a service that does not provide one. */
+export async function contentVersion(data: ArrayBuffer | Uint8Array | string): Promise<string> {
+  return "sha256:" + await computeHash(toBytes(data));
+}
+
+export async function readIfPresent(
+  read: () => Promise<VersionedData>,
+): Promise<VersionedData | null> {
+  try {
+    return await read();
+  } catch (err) {
+    if (err instanceof NotFoundError) return null;
+    throw err;
+  }
+}
+
+/** Throw ConflictError unless the file, read now, is still what the writer saw. */
+export async function checkUnchanged(
+  path: string,
+  expected: string | null,
+  current: VersionedData | null,
+): Promise<void> {
+  const same = expected === null
+    ? current === null
+    : current !== null &&
+      (current.version === expected || await contentVersion(current.data) === expected);
+  if (!same) throw new ConflictError(path);
+}
 
 export interface AuthOptions {
   /**
@@ -40,10 +136,26 @@ export interface CloudProvider {
   /** Download a file from a remote path */
   download(remotePath: string, options?: TransferOptions): Promise<ArrayBuffer>;
 
-  /** Delete a file at a remote path */
+  /**
+   * True when writeVersioned() is checked by the service itself. Otherwise the
+   * file is read again and compared just before the write.
+   */
+  readonly atomicVersions: boolean;
+
+  /** Read a file with a token for writeVersioned(). Throws NotFoundError. */
+  readVersioned(path: string): Promise<VersionedData>;
+
+  /**
+   * Write only if the file still has version `expected`; `null` means it must
+   * not exist. Throws ConflictError otherwise. Returns the new version, or
+   * null if it is not known: read again before the next write.
+   */
+  writeVersioned(path: string, data: ArrayBuffer | string, expected: string | null): Promise<string | null>;
+
+  /** Delete a file or folder. Throws unless deleted or definitely absent. */
   delete(remotePath: string): Promise<void>;
 
-  /** List files in a remote directory */
+  /** List a remote directory completely, or throw (NotFoundError if absent). */
   list(remotePath: string): Promise<FileMetadata[]>;
 
   /** Create a remote directory (and parent directories if needed) */

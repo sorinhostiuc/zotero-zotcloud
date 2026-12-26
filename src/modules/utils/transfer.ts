@@ -1,4 +1,5 @@
 import { CancelToken, TransferCancelledError } from "../core/transfer-monitor";
+import { NotFoundError } from "./errors";
 
 export interface TransferOptions {
   token?: CancelToken;
@@ -25,8 +26,10 @@ export function isAuthError(err: unknown): boolean {
     /authentication failed|failed: 401\b|error 401\b/i.test(errorMessage(err));
 }
 
+/** True only when the service definitely said that the path does not exist. */
 export function isNotFoundError(err: unknown): boolean {
-  return /\bnot found\b|failed: 404\b/i.test(errorMessage(err));
+  // The message check is for errors that were stored as text (lastError).
+  return err instanceof NotFoundError || /^File not found: /.test(errorMessage(err));
 }
 
 /** Settle with `promise`, or reject early on cancellation or a stalled connection. */
