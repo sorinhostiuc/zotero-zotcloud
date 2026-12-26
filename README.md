@@ -30,7 +30,7 @@ When you connect a cloud folder you can choose to encrypt it with a passphrase. 
 - **The passphrase cannot be recovered.** Without it nobody can read the data in the cloud. Your local library is not affected. The passphrase is kept in Zotero's password manager on each computer.
 - The folder must be new and empty, or already encrypted by ZotCloud on another device. A folder with unencrypted data is never converted: connect a new one, and remove the old data yourself when you no longer need it.
 - The server still sees the number of files, their exact sizes, when they change, and your account and address. It can delete or withhold files. A size can be enough to recognise a public PDF.
-- ZotCloud 0.1.11 and earlier encrypted nothing, even with "Encrypt data before upload" switched on. If it was on, uploads stop after the update until you choose in the settings; what was uploaded before remains unencrypted.
+- ZotCloud 0.1.12-rc.1 and earlier encrypted nothing, even with "Encrypt data before upload" switched on. If it was on, uploads stop after the update until you choose in the settings; what was uploaded before remains unencrypted.
 - Disconnect ZotCloud 0.1.12-rc.1 and earlier from an encrypted folder: they cannot read it, would write unencrypted data next to it, and their **Push local → Cloud** deletes it.
 
 ## Background transfers
