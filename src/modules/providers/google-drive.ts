@@ -360,7 +360,7 @@ export class GoogleDriveProvider implements CloudProvider {
     if (!fileId) throw new NotFoundError(remotePath);
 
     const response = await this.apiRequest(
-      `${API_BASE}/files/${fileId}?fields=id,name,size,modifiedTime,mimeType`,
+      `${API_BASE}/files/${fileId}?fields=id,name,size,modifiedTime,mimeType,sha256Checksum`,
       "GET",
     );
 
@@ -560,6 +560,7 @@ export class GoogleDriveProvider implements CloudProvider {
       lastModified: gdriveFile.modifiedTime || new Date().toISOString(),
       isDirectory:
         gdriveFile.mimeType === "application/vnd.google-apps.folder",
+      sha256: gdriveFile.sha256Checksum,
     };
   }
 

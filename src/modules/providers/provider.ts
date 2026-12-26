@@ -93,7 +93,15 @@ export interface CloudProvider {
   // --- File Operations ---
 
   /** Upload a file or string data to a remote path */
-  upload(remotePath: string, data: ArrayBuffer | string): Promise<FileMetadata>;
+  upload(remotePath: string, data: ArrayBuffer | string, options?: TransferOptions): Promise<FileMetadata>;
+
+  /**
+   * Upload from / download to a local file without holding it in memory.
+   * Optional: callers fall back to upload() and download(). A wrapper that
+   * changes the bytes (encryption) must not pass these through.
+   */
+  uploadFile?(remotePath: string, localPath: string, options?: TransferOptions): Promise<void>;
+  downloadFile?(remotePath: string, localPath: string, options?: TransferOptions): Promise<void>;
 
   /** Download a file from a remote path */
   download(remotePath: string, options?: TransferOptions): Promise<ArrayBuffer>;

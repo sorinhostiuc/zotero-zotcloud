@@ -115,6 +115,9 @@ export interface FileMetadata {
   lastModified: string;
   isDirectory: boolean;
   etag?: string;
+  /** Checksums of the content, where the service reports them. */
+  sha256?: string;
+  dropboxHash?: string;
 }
 
 /** Auth token returned by providers */

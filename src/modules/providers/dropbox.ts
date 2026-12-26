@@ -344,6 +344,7 @@ export class DropboxProvider implements CloudProvider {
       size: entry.size || 0,
       lastModified: entry.server_modified || entry.client_modified || new Date().toISOString(),
       isDirectory: entry[".tag"] === "folder",
+      dropboxHash: entry.content_hash,
     };
   }
 }
