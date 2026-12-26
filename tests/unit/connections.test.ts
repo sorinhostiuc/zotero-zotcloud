@@ -56,7 +56,7 @@ describe("two connections (contract 9)", () => {
     for (const client of [a, middle, b]) { client.use(); expect(await client.app.engine.listConflicts()).toEqual([]); }
   });
 
-  it("Force full sync keeps what a failed connection has not received (D-03)", async () => {
+  it("Force full sync keeps edits a failed connection has not received", async () => {
     const one = new Cloud(), two = new Cloud();
     const client = new Client("A", one);
     await client.start();
