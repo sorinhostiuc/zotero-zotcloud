@@ -344,6 +344,96 @@ describe("cleanup and other devices", () => {
   });
 });
 
+describe("G-10: the age of a mark", () => {
+  const plan = async (c: Client) => { c.use(); return (await c.engine.planCloudCleanup()); };
+  const kept = () => cloud.hashes().has(sha("same"));
+
+  it("does not depend on the clock of the computer that marked", async () => {
+    for (const days of [-31, -4000, 31]) {
+      cloud = new Cloud();
+      const a = await erased();
+      await cleanup(a);
+      const list = cloud.manifest();
+      list.files[sha("same")].cleanupAt = new Date(Date.now() + days * DAY).toISOString();
+      cloud.put(LIST, JSON.stringify(list));
+      const b = await createClient(cloud, "devB");
+      b.add("B1", "other"); await changed(b, "B1"); await b.sync();
+      const first = await plan(b);
+      expect(first.blockers).toEqual([]);
+      expect(first.connections[0].remove, `${days}`).toEqual([]);
+      await b.engine.executeCloudCleanup(first);
+      expect(kept(), `${days}`).toBe(true);
+      later(29);
+      expect((await plan(b)).connections[0].remove, `${days}`).toEqual([]);
+      later(31);
+      expect((await plan(b)).connections[0].remove, `${days}`).toHaveLength(1);
+      later(0);
+    }
+  });
+
+  it("C1: a computer whose own clock is 31 days ahead refuses", async () => {
+    const a = await erased();
+    await cleanup(a);
+    const b = await createClient(cloud, "devB");
+    b.add("B1", "other"); await changed(b, "B1"); await b.sync();
+    const real = Date.now();
+    cloud.time = () => real;
+    later(31);
+    for (const c of [b, a]) {
+      const refused = await plan(c);
+      expect(refused.blockers[0]).toContain("differ by more than a day");
+      await expect(c.engine.executeCloudCleanup({ ...refused, blockers: [] })).rejects.toThrow("differ by more than a day");
+    }
+    expect(kept()).toBe(true);
+  });
+
+  it("refuses when the service does not tell its time", async () => {
+    const a = await due();
+    cloud.time = () => null;
+    const refused = await plan(a);
+    expect(refused.blockers[0]).toContain("does not report its time");
+    await expect(a.engine.executeCloudCleanup({ ...refused, blockers: [] })).rejects.toThrow("does not report its time");
+    expect(kept()).toBe(true);
+  });
+
+  it("starts counting again when a clock went backwards", async () => {
+    const a = await due();
+    expect((await plan(a)).connections[0].remove).toHaveLength(1);
+    later(1); // both had been wrong
+    expect((await plan(a)).blockers[0]).toContain("went backwards");
+    expect((await plan(a)).connections[0].remove).toEqual([]);
+    later(20);
+    expect((await plan(a)).connections[0].remove).toEqual([]);
+    later(32);
+    expect((await plan(a)).connections[0].remove).toHaveLength(1);
+  });
+
+  it("needs both clocks: 30 days by one of them are not enough", async () => {
+    for (const [local, server] of [[30.1, 29.5], [29.5, 30.1]]) {
+      cloud = new Cloud();
+      later(0);
+      const a = await erased();
+      const start = Date.now();
+      cloud.time = () => start;
+      await cleanup(a);
+      later(local); cloud.time = () => start + server * DAY;
+      const checked = await plan(a);
+      expect(checked.blockers).toEqual([]);
+      expect(checked.connections[0].remove).toEqual([]);
+    }
+  });
+
+  it("a file used again and marked once more starts again; so it is after a restart", async () => {
+    let a = await due();
+    a = await a.restart();
+    expect((await plan(a)).connections[0].remove).toHaveLength(1);
+    const list = cloud.manifest();
+    list.files[sha("same")].cleanupAt = new Date(Date.now() - 1000).toISOString();
+    cloud.put(LIST, JSON.stringify(list));
+    expect((await plan(a)).connections[0].remove).toEqual([]);
+  });
+});
+
 describe("one name, two contents", () => {
   it("H6: two devices upload different PDFs under one name at the same time", async () => {
     const a = await createClient(cloud, "devA");

@@ -1,6 +1,6 @@
 import {
   AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadRequest,
-  VersionedData,
+  VersionedData, ServerClock,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
@@ -49,6 +49,7 @@ function pcloudError(method: string, path: string, data: any): Error {
 }
 
 export class PCloudProvider implements CloudProvider {
+  private clock = new ServerClock();
   private token: PCloudToken | null = null;
   private apiBase: string | null = null;
   readonly atomicVersions = false; // no conditional uploads
@@ -246,6 +247,10 @@ export class PCloudProvider implements CloudProvider {
     }
   }
 
+  async serverTime(path: string): Promise<number | null> {
+    return this.clock.ask(() => this.getFileInfo(path));
+  }
+
   async getFileInfo(remotePath: string): Promise<FileMetadata> {
     const path = cleanRemotePath(remotePath);
     const data = await this.call("stat", { path }, path);
@@ -320,6 +325,7 @@ export class PCloudProvider implements CloudProvider {
     const response = await (init.body
       ? uploadRequest(url, { method: verb, headers, body: init.body }, init.options)
       : guard(fetch(url, { method: verb, headers })));
+    this.clock.note(response.headers.get("Date"));
     if (!response.ok) {
       throw httpError("pCloud", method, response.status, "", response.headers.get("Retry-After"));
     }

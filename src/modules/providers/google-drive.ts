@@ -1,6 +1,6 @@
 import {
   AuthOptions, checkUnchanged, CloudProvider, contentVersion, pieceOptions, readIfPresent, toBytes, uploadRequest,
-  VersionedData,
+  VersionedData, ServerClock,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
@@ -40,6 +40,7 @@ function escapeQuery(value: string): string {
 }
 
 export class GoogleDriveProvider implements CloudProvider {
+  private clock = new ServerClock();
   private token: AuthToken | null = null;
   // folder path → ids of every folder with that path, oldest first; files are never cached
   private folderCache = new Map<string, string[]>();
@@ -359,6 +360,10 @@ export class GoogleDriveProvider implements CloudProvider {
     return true;
   }
 
+  async serverTime(path: string): Promise<number | null> {
+    return this.clock.ask(() => this.getFileInfo(path));
+  }
+
   async getFileInfo(remotePath: string): Promise<FileMetadata> {
     await this.ensureAuth();
 
@@ -439,6 +444,7 @@ export class GoogleDriveProvider implements CloudProvider {
       response = await send();
     }
 
+    this.clock.note(response.headers.get("Date"));
     // 308 is how a resumable upload says "send the next chunk".
     if (!response.ok && response.status !== 308) {
       throw await this.apiError(url.split("?")[0], response);

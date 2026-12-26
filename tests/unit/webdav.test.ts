@@ -164,3 +164,12 @@ it("copy() keeps the source and never replaces a file", async () => {
   expect(await provider.copy("/Z/a.pdf", "/Z/b.pdf").catch(() => false)).toBe(false);
   expect(log.filter(l => /^(DELETE|MOVE)/.test(l))).toEqual([]);
 });
+
+it("serverTime() is the Date header of a fresh answer", async () => {
+  answer = () => ({ ...multistatus("/root/Z/a"), getResponseHeader: () => null });
+  expect(await provider.serverTime("/Z/a")).toBeNull();
+  for (const status of [207, 404]) {
+    answer = () => ({ ...multistatus("/root/Z/a"), status, getResponseHeader: (n: string) => n === "Date" ? "Tue, 01 Dec 2026 10:00:00 GMT" : null });
+    expect(await provider.serverTime("/Z/a")).toBe(Date.UTC(2026, 11, 1, 10));
+  }
+});

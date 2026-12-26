@@ -1,6 +1,6 @@
 import {
   AuthOptions, checkUnchanged, CloudProvider, contentVersion, pieceOptions, readIfPresent, toBytes, uploadRequest,
-  VersionedData,
+  VersionedData, ServerClock,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
@@ -62,6 +62,7 @@ async function dropboxError(what: string, response: Response, path: string): Pro
 }
 
 export class DropboxProvider implements CloudProvider {
+  private clock = new ServerClock();
   private token: AuthToken | null = null;
   readonly atomicVersions = true; // by rev
   /** Also the largest single-request upload. Sessions want multiples of 4 MB. */
@@ -224,6 +225,10 @@ export class DropboxProvider implements CloudProvider {
     throw await dropboxError("create folder", response, path);
   }
 
+  async serverTime(path: string): Promise<number | null> {
+    return this.clock.ask(() => this.getFileInfo(path));
+  }
+
   async getFileInfo(remotePath: string): Promise<FileMetadata> {
     const path = cleanRemotePath(remotePath);
     return this.toFileMetadata(await this.rpc("files/get_metadata", { path }, path));
@@ -273,6 +278,7 @@ export class DropboxProvider implements CloudProvider {
       await this.refreshToken();
       response = await send();
     }
+    this.clock.note(response.headers.get("Date"));
     return response;
   }
 

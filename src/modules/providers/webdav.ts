@@ -1,5 +1,5 @@
 import {
-  checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, VersionedData,
+  checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, VersionedData, ServerClock,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { log, logError } from "../utils/logger";
@@ -22,6 +22,7 @@ const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
  * Falls back to XMLHttpRequest for methods Zotero.HTTP doesn't support (PROPFIND, MKCOL).
  */
 export class WebDAVProvider implements CloudProvider {
+  private clock = new ServerClock();
   private baseUrl: string = "";
   private username: string = "";
   private password: string = "";
@@ -280,6 +281,10 @@ export class WebDAVProvider implements CloudProvider {
 
     logError(`WebDAV COPY failed: ${xhr.status} ${xhr.statusText}`, new Error(`COPY ${fromPath}`));
     return false;
+  }
+
+  async serverTime(path: string): Promise<number | null> {
+    return this.clock.ask(() => this.getFileInfo(path));
   }
 
   async getFileInfo(remotePath: string): Promise<FileMetadata> {
@@ -549,6 +554,7 @@ export class WebDAVProvider implements CloudProvider {
         successCodes: false, // Accept ANY status code — we handle errors ourselves
       });
       log(`${method} ${url} → ${response.status}`);
+      this.clock.note(response.getResponseHeader?.("Date"));
       // Status 0 = network-level failure (connection refused, DNS, timeout)
       if (response.status === 0) {
         throw new Error(

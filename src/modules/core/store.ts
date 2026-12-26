@@ -31,6 +31,14 @@ export const STORE_SCHEMA = [
      id TEXT PRIMARY KEY, connection TEXT NOT NULL, libraryID INTEGER NOT NULL,
      itemKey TEXT NOT NULL, localHash TEXT NOT NULL, remoteHash TEXT NOT NULL,
      createdAt INTEGER NOT NULL)`,
+  // When this computer first saw a removal mark, by its own clock and the service's.
+  `CREATE TABLE IF NOT EXISTS cleanupMarks (
+     connection TEXT NOT NULL, mark TEXT NOT NULL,
+     localTime INTEGER NOT NULL, serverTime INTEGER NOT NULL,
+     PRIMARY KEY (connection, mark))`,
+  // Both clocks at the last look, to notice one that goes backwards.
+  `CREATE TABLE IF NOT EXISTS cleanupClock (
+     connection TEXT PRIMARY KEY, localTime INTEGER NOT NULL, serverTime INTEGER NOT NULL)`,
   // Push, cleanup and delete: what was planned and how far it got.
   `CREATE TABLE IF NOT EXISTS operations (
      id TEXT PRIMARY KEY, kind TEXT NOT NULL, connection TEXT NOT NULL,

@@ -70,6 +70,26 @@ export function uploadRequest(
   }).finally(() => unregister());
 }
 
+/** Remembers the Date header of the last answer; see CloudProvider.serverTime(). */
+export class ServerClock {
+  private last: number | null = null;
+
+  note(date: string | null | undefined): void {
+    const time = date ? Date.parse(date) : NaN;
+    if (!Number.isNaN(time)) this.last = time;
+  }
+
+  async ask(request: () => Promise<unknown>): Promise<number | null> {
+    this.last = null;
+    try {
+      await request();
+    } catch (err) {
+      if (!(err instanceof NotFoundError)) throw err; // "not there" is an answer too
+    }
+    return this.last;
+  }
+}
+
 /** Options for a piece of a larger upload, so that progress counts the whole. */
 export function pieceOptions(options: TransferOptions, offset: number, total: number): TransferOptions {
   return { token: options.token, onProgress: loaded => options.onProgress?.(offset + loaded, total) };
@@ -193,6 +213,12 @@ export interface CloudProvider {
 
   /** Get metadata for a specific file */
   getFileInfo(remotePath: string): Promise<FileMetadata>;
+
+  /**
+   * The clock of the service now, from the Date header of a fresh answer about
+   * `path`, or null if it does not say.
+   */
+  serverTime?(path: string): Promise<number | null>;
 
   /** Check if a file or directory exists */
   exists(remotePath: string): Promise<boolean>;
