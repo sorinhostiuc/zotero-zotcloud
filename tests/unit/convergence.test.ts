@@ -15,7 +15,7 @@ import { OLD_VERSIONS, oldVersion } from "../world/legacy";
 const SEEDS = Number(process.env.CONVERGENCE_SEEDS) || 40;
 const FIRST = Number(process.env.CONVERGENCE_FIRST) || 1;
 
-function random(seed: number): () => number {
+export function random(seed: number): () => number {
   let a = seed * 0x9e3779b9;
   return () => {
     a = (a + 0x6d2b79f5) | 0;
@@ -27,7 +27,7 @@ function random(seed: number): () => number {
 
 const TEXT_FIELDS = ["title", "date", "extra", "abstractNote"];
 
-class Run {
+export class Run {
   rand: () => number;
   cloud = new Cloud();
   clients: Client[] = [];
@@ -40,7 +40,7 @@ class Run {
   old: Client | null = null;
   private value = 0;
   private acting: Client | null = null;
-  private userErased = new Map<Client, number>();
+  private userErased = new Set<string>();
 
   constructor(readonly seed: number, readonly size: number, readonly oldTag?: string) {
     this.rand = random(seed);
@@ -56,6 +56,15 @@ class Run {
     return value;
   }
 
+  /** A newer edit of the same field on the old computer, whatever it had there. */
+  replacedByOld(key: string, read: (object: any) => any): void {
+    if (this.acting !== this.old) return;
+    for (const client of this.clients) {
+      const object = client.item(key) || client.collection(key);
+      if (object) this.replace(read(object.saved));
+    }
+  }
+
   replace(...values: any[]): void {
     for (const value of values) if (/^v\d+$/.test(value)) this.replaced.add(value);
   }
@@ -67,6 +76,18 @@ class Run {
 
   /** One thing the user of `client` does. */
   async act(client: Client): Promise<void> {
+    const before = new Set(this.entered.keys());
+    try {
+      await this.work(client);
+    } catch (err) {
+      // The power went out before Zotero had saved it.
+      const saved = new Set([...client.items.values(), ...client.collections.values()].flatMap(o => o.saved ? this.valuesOf(o.saved) : []));
+      for (const value of [...this.entered.keys()]) if (!before.has(value) && !saved.has(value)) this.entered.delete(value);
+      throw err;
+    }
+  }
+
+  private async work(client: Client): Promise<void> {
     client.use();
     this.acting = client;
     time.now += this.int(5000);
@@ -105,6 +126,7 @@ class Run {
       if (!collection) return;
       if (this.chance(0.5)) {
         this.replace(collection.name);
+        this.replacedByOld(collection.key, d => d.name);
         collection.name = this.enter("collection name");
       } else {
         const parent = this.pick(collections)!;
@@ -132,6 +154,7 @@ class Run {
     } else if (action === 6) {
       const target = this.pick(regular)!;
       this.replace(...target.getCreators().map((c: any) => c.lastName));
+      this.replacedByOld(target.key, d => d.creators[0]?.lastName);
       target.setCreators(this.chance(0.2) ? [] : [{ lastName: this.enter("creator"), fieldMode: this.int(2), creatorType: "author" }]);
       await target.saveTx();
       say(`creators of ${target.key}`);
@@ -149,12 +172,8 @@ class Run {
       } else {
         for (const one of [target, ...items.filter(i => i.parentKey === target.key)]) this.replace(...this.valuesOf(one.d));
         say(`erase ${target.key}`);
-        const before = client.erased.length;
-        try {
-          await target.eraseTx();
-        } finally {
-          this.userErased.set(client, (this.userErased.get(client) || 0) + client.erased.length - before);
-        }
+        for (const one of items) if (one === target || one.parentKey === target.key) this.userErased.add(`${client.name} ${one.key}`);
+        await target.eraseTx();
       }
     } else if (action === 9 && this.chance(0.5)) {
       const target = this.pick(collections);
@@ -164,12 +183,14 @@ class Run {
       say(`trash collection ${target.key}`);
     } else if (item.isNote()) {
       this.replace(item.getNote());
+      this.replacedByOld(item.key, d => d.note);
       item.setNote(this.enter("note"));
       await item.saveTx();
       say(`note ${item.key} = ${item.getNote()}`);
     } else {
       const field = this.pick(TEXT_FIELDS)!;
       this.replace(item.getField(field));
+      this.replacedByOld(item.key, d => d.fields[field]);
       item.setField(field, this.chance(0.1) ? "" : this.enter(field));
       await item.saveTx();
       say(`${item.key}.${field} = ${item.getField(field)}`);
@@ -244,9 +265,12 @@ class Run {
         }
         expect(await sync(client), `${client.name}: ${JSON.stringify(client.app.transferMonitor.getState().notices)}`).toBe(true);
       }
-      if (!this.cloud.log.slice(from).some(line => / PUT /.test(line))) return;
+      // An old computer that cannot go on sends the same again and again.
+      if (!this.cloud.log.slice(from).some(line => /^[^O] PUT /.test(line))) return;
     }
-    throw new Error("The computers never stop sending changes to each other");
+    const files = this.cloud.log.filter(line => / PUT /.test(line)).slice(-6).join("\n");
+    throw new Error(`The computers never stop sending changes to each other\n${files}\n` +
+      `${this.old?.prefs.get("extensions.zotcloud._applyErrorsSample") || ""}`);
   }
 
   async conflicts(client: Client, resolved = false): Promise<any[]> {
@@ -309,7 +333,8 @@ class Run {
     }
     const lost = [...this.entered].filter(([value]) => !present.has(value) && !this.replaced.has(value));
     expect(lost).toEqual([]);
-    for (const client of this.clients) expect(client.erased.length, "erased by the add-on").toBe(this.userErased.get(client) || 0);
+    const erased = this.clients.flatMap(client => client.erased.map(key => `${client.name} ${key}`));
+    expect(erased.filter(key => !this.userErased.has(key)), "erased by the add-on").toEqual([]);
   }
 
   async go(): Promise<void> {

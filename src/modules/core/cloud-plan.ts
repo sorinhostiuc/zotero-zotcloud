@@ -58,7 +58,8 @@ export interface CloudFile {
   removedAt?: string;
 }
 
-const BATCH_NAME = /^\d+[-\w]*\.json$/;
+/** ".trash": changes that old versions must not read. */
+const BATCH_NAME = /^\d+[-\w]*\.(json|trash)$/;
 /** Changes in group libraries. A push replaces My Library only, so it leaves them. */
 const GROUP_NAME = /^\d+[-\w]*\.group$/;
 /** Next to a snapshot: who made it, and what it knows to be deleted. */
@@ -258,7 +259,7 @@ export async function planPushTarget(target: CloudTarget, here: Set<string>): Pr
   const inventory = await takeInventory(target);
   const { files } = inventory.attachments;
   const current = currentVersions(files);
-  const count = (kind: FileKind) => inventory.owned.filter(f => f.kind === kind && f.path.endsWith(".json") && !f.path.endsWith(".meta.json")).length;
+  const count = (kind: FileKind) => inventory.owned.filter(f => f.kind === kind && /\.(json|trash)$/.test(f.path) && !f.path.endsWith(".meta.json")).length;
   const present = new Set(inventory.owned.map(f => f.path));
   return {
     key: target.key,

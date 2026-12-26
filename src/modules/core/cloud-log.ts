@@ -1,10 +1,10 @@
 import { ChangeEvent, CloudManifest, FileMetadata } from "./types";
 import { EntityRef, EntityType, Fields, fromData, isSyncable, libOf, libraryIDOf, OBJECT_KEY, parseRef, refId, toData } from "./entity";
 import { MANIFEST_PATH } from "./attachment-manifest";
-import { EntityState, parseStamp } from "./conflict-resolver";
+import { conflictsOf, EntityState, isGone, parseStamp } from "./conflict-resolver";
 import { Incoming, mergeIncoming, Replica, UpgradeInfo } from "./replica";
 import { StateManager } from "./state-manager";
-import { SyncStore } from "./sync-store";
+import { PendingEntity, SyncStore } from "./sync-store";
 import { CloudProvider } from "../providers/provider";
 import { log, logError } from "../utils/logger";
 import { ConflictError } from "../utils/errors";
@@ -69,6 +69,9 @@ interface SnapshotMeta {
   previous?: string | null;
   hasDeleted?: boolean;
 }
+
+/** Extensions of change files. Old versions read only "json". */
+type LogKind = "json" | "trash" | "group";
 
 const PROTOCOL = 2;
 const EVENTS_PER_FILE = 1000; // read by 0.1.11 in one go
@@ -150,6 +153,12 @@ export class CloudLog {
     return manifest;
   }
 
+  /** Who else is here, for ApplyOptions. */
+  peers(manifest: CloudManifest): { peers: boolean; legacyPeers: boolean } {
+    const peers = Object.entries(manifest.devices).some(([id, device]) => id !== this.me && !isOldPeer(device));
+    return { peers, legacyPeers: this.hasOldPeers(manifest) };
+  }
+
   /** Devices that cannot merge, and learn about edits only from the change log. */
   hasOldPeers(manifest: CloudManifest): boolean {
     const ids = new Set([...Object.keys(manifest.devices), ...Object.keys(manifest.vectorClock)]);
@@ -161,7 +170,7 @@ export class CloudLog {
    * only on request and never because reading it failed.
    */
   async updateManifest(remote: Remote, options: { create?: boolean; itemCount?: number } = {}): Promise<void> {
-    if (options.create) await this.createFileList(remote);
+    if (options.create) await this.prepareForOldPeers(remote);
     const path = `${remote.folder}/manifest.json`;
     const published = await this.store.getMeta<number>(`published:${remote.key}`);
     for (let attempt = 0; ; attempt++) {
@@ -185,8 +194,12 @@ export class CloudLog {
     }
   }
 
-  /** 0.1.11 cannot join a folder without this file, even if there are no files. */
-  private async createFileList(remote: Remote): Promise<void> {
+  /**
+   * 0.1.11 cannot join a folder without a list of attachments, nor sync with
+   * one without snapshots/, even if there is nothing to put there.
+   */
+  private async prepareForOldPeers(remote: Remote): Promise<void> {
+    for (const dir of ["snapshots", "attachments"]) await remote.provider.mkdir(`${remote.folder}/${dir}`);
     try {
       await remote.provider.writeVersioned(`${remote.folder}/${MANIFEST_PATH}`, JSON.stringify({ files: {} }), null);
     } catch (err) {
@@ -269,7 +282,7 @@ export class CloudLog {
     const files: LogFile[] = [];
     await runPool([...devices].filter(id => (own || id !== this.me) && /^[\w-][\w.-]*$/.test(id)), PARALLEL_READS, async device => {
       for (const file of await this.list(remote, `${remote.folder}/changelog/${device}`)) {
-        if (!file.isDirectory && /\.(json|group)$/.test(file.name)) files.push({ device, name: file.name, path: file.path });
+        if (!file.isDirectory && /\.(json|trash|group)$/.test(file.name)) files.push({ device, name: file.name, path: file.path });
       }
       return true;
     });
@@ -519,7 +532,7 @@ export class CloudLog {
 
   // --- Writing ---
 
-  private toEvent(id: string, state: EntityState, clock: Record<string, number>, type?: "add"): ChangeEvent {
+  private toEvent(id: string, state: EntityState, clock: Record<string, number>, type?: "add" | "delete"): ChangeEvent {
     const ref: EntityRef = parseRef(id);
     const { f, s, v, x, o, c } = state;
     const stamps = new Set(Object.values(s));
@@ -529,7 +542,7 @@ export class CloudLog {
       deviceId: this.me,
       timestamp: newest || Date.now(),
       vectorClock: clock,
-      type: type || (f.erased && f.deleted ? "delete" : stamps.size === 1 && !stamps.has("=") ? "add" : "modify"),
+      type: type || (isGone(state) ? "delete" : stamps.size === 1 && !stamps.has("=") ? "add" : "modify"),
       entityType: ref.type,
       entityKey: ref.key,
       libraryID: ref.lib === "u" ? 1 : libraryIDOf(ref.lib) || 0,
@@ -544,6 +557,23 @@ export class CloudLog {
     const time = Math.max(Date.now(), (await this.store.getMeta<number>(`lastBatch:${remote.key}`) || 0) + 1);
     await this.store.setMeta(`lastBatch:${remote.key}`, time);
     return time;
+  }
+
+  /** `gone`: below an erased item, where old versions cannot have anything. */
+  private async kindOf(id: string, state: EntityState): Promise<{ kind: LogKind; gone?: boolean }> {
+    if (!id.startsWith("u/")) return { kind: "group" };
+    if (isGone(state)) return { kind: "json" };
+    // While a deletion is disputed, old versions keep the item.
+    const inTrash = (s: EntityState) => !!s.f.deleted && !conflictsOf(s)?.deleted;
+    let kind: LogKind = inTrash(state) ? "trash" : "json";
+    let parentKey = parseRef(id).type === "item" && state.f.parentKey;
+    for (let depth = 0; parentKey && depth < 20; depth++) {
+      const parent = await this.store.get(`u/item/${parentKey}`);
+      if (parent && isGone(parent)) return { kind: "json", gone: true };
+      if (!parent || inTrash(parent)) kind = "trash";
+      parentKey = parent?.f.parentKey;
+    }
+    return { kind };
   }
 
   /** Send every change this connection has not received. */
@@ -561,15 +591,20 @@ export class CloudLog {
     const dir = `${remote.folder}/changelog/${this.me}`;
     await remote.provider.mkdir(dir);
     let sent = 0;
-    // 0.1.11 cannot read past a change for a library it does not have, so
-    // groups go into files it does not open.
-    for (const [entries, extension] of [
-      [wanted.filter(({ id }) => id.startsWith("u/")), "json"],
-      [wanted.filter(({ id }) => !id.startsWith("u/")), "group"],
-    ] as const) {
+    // 0.1.11 stops for good at a change for a library or a parent item it does
+    // not have, and takes an item in the Trash for a live one. Such changes go
+    // into files it does not open.
+    const kinds: Record<LogKind, PendingEntity[]> = { json: [], trash: [], group: [] };
+    const gone = new Set<string>();
+    for (const entry of wanted) {
+      const target = await this.kindOf(entry.id, entry.state);
+      kinds[target.kind].push(entry);
+      if (target.gone) gone.add(entry.id);
+    }
+    for (const [extension, entries] of Object.entries(kinds)) {
       for (let i = 0; i < entries.length; i += EVENTS_PER_FILE) {
         const part = entries.slice(i, i + EVENTS_PER_FILE);
-        const events = part.map(({ id, state }) => this.toEvent(id, state, clock));
+        const events = part.map(({ id, state }) => this.toEvent(id, state, clock, gone.has(id) ? "delete" : undefined));
         const name = `${await this.nextFileTime(remote)}-${Math.random().toString(36).slice(2, 8)}.${extension}`;
         await remote.provider.upload(`${dir}/${name}`, JSON.stringify(events));
         await this.store.published(remote.key, part);
@@ -605,7 +640,7 @@ export class CloudLog {
     const clock = { ...this.stateManager.getClock(), [this.me]: counter };
     const states = await this.store.getMany(await this.store.allIds());
     const ownLogs = (await this.list(remote, `${remote.folder}/changelog/${this.me}`))
-      .filter(file => !file.isDirectory && file.name.endsWith(".json"));
+      .filter(file => !file.isDirectory && /\.(json|trash)$/.test(file.name));
     const older: FileMetadata[] = [];
     for (const file of await this.list(remote, `${remote.folder}/snapshots`)) {
       if (!file.isDirectory && /^\d+\.json$/.test(file.name) && await this.isOwnSnapshot(remote, file.name)) older.push(file);
@@ -629,7 +664,7 @@ export class CloudLog {
       if (visible && type === "item") itemCount++;
       if (visible && type === "collection") collectionCount++;
       const event = this.toEvent(id, state, clock, visible ? "add" : undefined);
-      events.push(event);
+      if (visible || event.type === "delete") events.push(event); // see kindOf()
       (visible ? live : rest).push(JSON.stringify(event));
       if (++done % 200 === 0) await new Promise(resolve => setTimeout(resolve, 0));
     }

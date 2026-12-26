@@ -74,7 +74,8 @@ const clone = (state: EntityState): EntityState => ({
 });
 
 function noteReplaced(state: EntityState, name: string, value: any): void {
-  if (isEmpty(value) || name === "dateModified") return;
+  // An empty value counts too, where it decides whether there is a conflict.
+  if (name === "dateModified" || isEmpty(value) && settlesItself(name)) return;
   const list = (state.o ||= {})[name] || [];
   const hash = hashValue(value);
   if (list.includes(hash)) return;
@@ -303,6 +304,31 @@ export function withLibrary(state: EntityState, current: Fields): EntityState {
 
 // --- Events of 0.1.11 / 0.1.12-rc.1 ---
 
+/** Values of edits made with this version that `after` no longer has at all. */
+export function oursGone(before: EntityState, after: EntityState): Fields {
+  const gone: Fields = {};
+  for (const name of Object.keys(before.f)) {
+    if (["deleted", "dateAdded", "dateModified", "hash", "erased"].includes(name) || !isOurs(before, name)) continue;
+    if (!elements(after, name).some(e => sameValue(e.v, before.f[name]))) gone[name] = before.f[name];
+  }
+  return gone;
+}
+
+/** Erased, and nobody objects. */
+export const isGone = (state: EntityState): boolean =>
+  !!state.f.deleted && !!state.f.erased && !conflictsOf(state)?.deleted;
+
+/** Has a device that keeps versions edited this, as far as known here? */
+export function hasOurEdits(state: EntityState): boolean {
+  return Object.keys(state.s).some(name => isOurs(state, name));
+}
+
+/** The value comes from an edit made with this version or a later one. */
+export function isOurs(state: EntityState, name: string): boolean {
+  const stamp = stampFor(state, name);
+  return stamp !== BASELINE && state.c?.[stamp] === undefined;
+}
+
 /**
  * Merge an event without versions. It holds the whole item, so which value was
  * edited has to be worked out: a value this device replaced earlier is an old
@@ -353,14 +379,20 @@ export function mergeLegacy(
       // A re-export of that library, not an edit.
       if (isEmpty(value) || replaced) return;
       takes = isEmpty(current);
-    } else if (seen(at)) takes = true;
+    } else if (seen(at)) {
+      // An edit made with a version like this one, and the sender comes back
+      // with the value from before. 0.1.11 also counts edits as seen that it
+      // has skipped, so this may be no decision at all.
+      takes = !(replaced && isOurs(state, name) && !settlesItself(name));
+    }
     else if (legacyOrigin) takes = seq > parseStamp(at).seq;
     else if (replaced || isEmpty(value) && settlesItself(name)) return;
     else if (settlesItself(name)) takes = isEmpty(current) && !state.o?.[name]?.length;
     else takes = false;
 
     const theirs: Sibling = { v: value, s: stamp };
-    const others = (state.x?.[name] || []).filter(e => !seen(e.s));
+    // Old versions never show the other values of a conflict.
+    const others = (state.x?.[name] || []).filter(e => !seen(e.s) || e.s !== BASELINE && state.c?.[e.s] === undefined);
     if (takes) {
       noteReplaced(out, name, current);
       store(out, name, [theirs, ...others], value);

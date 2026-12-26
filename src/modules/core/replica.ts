@@ -4,8 +4,8 @@ import {
   libraryIDOf, OBJECT_KEY, objectByID, parseRef, readObject, refId, sameValue, writeObject,
 } from "./entity";
 import {
-  BASELINE, baselineState, conflictsOf, decide, edit, EntityState, localChanges, merge, mergeLegacy, newState,
-  parseStamp, sharedForm, stampFor, withLibrary,
+  BASELINE, baselineState, conflictsOf, decide, edit, EntityState, hasOurEdits, isGone, localChanges, merge, mergeLegacy, newState,
+  oursGone, parseStamp, sharedForm, stampFor, withLibrary,
 } from "./conflict-resolver";
 import { ChangeLog } from "./change-log";
 import { PendingDownloads } from "./pending-downloads";
@@ -29,6 +29,8 @@ export type Incoming =
 export interface ApplyOptions {
   /** 0.1.11 devices use this folder and need merged results sent to them. */
   legacyPeers?: boolean;
+  /** Devices with versions use this folder too. */
+  peers?: boolean;
   /** Pull Cloud -> Local: the cloud decides, local versions are archived. */
   cloudWins?: boolean;
   /** First contact with this folder: nobody has seen this library before. */
@@ -56,9 +58,15 @@ const subcollections = (collection: any): any[] =>
 const SAVE = { skipNotifier: true, skipDateModifiedUpdate: true, skipSelect: true };
 const BATCH = 100;
 
-/** Merge versions that arrived together, without looking at this device. */
+/**
+ * Merge versions that arrived together, without looking at this device.
+ *
+ * `replaced` collects values edited with a newer version that an old device
+ * has replaced: 0.1.11 sends whole items, and claims to have seen edits it
+ * skipped, so it may not even have shown them.
+ */
 export function mergeIncoming(
-  state: EntityState | undefined, incoming: Incoming[], ref: EntityRef, device: string, joining = false,
+  state: EntityState | undefined, incoming: Incoming[], ref: EntityRef, device: string, joining = false, replaced: Fields = {},
 ): EntityState | undefined {
   let baseline: { time: number; device: string } | null = null;
   for (const item of incoming) {
@@ -72,7 +80,9 @@ export function mergeIncoming(
       // about still counts if nothing happened to the item afterwards.
       if (baseline && item.event.timestamp <= baseline.time && !(item.event.type === "delete" &&
           item.event.deviceId !== baseline.device && item === incoming[incoming.length - 1])) continue;
+      const before: EntityState | undefined = state;
       state = mergeLegacy(state, item.event, fromData(ref.type, ref.key, item.event.data, true), device, joining);
+      if (before) Object.assign(replaced, oursGone(before, state));
     }
   }
   return state;
@@ -533,14 +543,16 @@ export class Replica {
         }
       }
     }
-    if (hidden && state && !state.f.deleted) {
+    // Only for a deletion that would take effect now, not one seen before.
+    if (hidden && state && !state.f.deleted && mergeIncoming(state, incoming, ref, this.me, options.joining)?.f.deleted) {
       state = edit(state, { deleted: undefined }, this.me, this.stateManager.nextSeq());
       edited = true;
     }
     const before = state;
+    const replaced: Fields = {};
     let next = options.cloudWins && state
       ? merge(state, mergeIncoming(undefined, incoming, ref, "") || state)
-      : mergeIncoming(state, incoming, ref, this.me, options.joining);
+      : mergeIncoming(state, incoming, ref, this.me, options.joining, replaced);
     if (!next) return null;
     this.stateManager.raiseSeq(next.v[this.me] || 0); // after restoring an old profile
     if (options.cloudWins) next = await this.preferCloud(ref, before, next, incoming);
@@ -549,6 +561,8 @@ export class Replica {
       if (conn && queued.has(id) && this.isWhatTheCloudHas(ref, next, incoming)) await this.store.dequeue(id, conn);
       return null;
     }
+
+    this.keepReplaced(ref, before || next, next, replaced);
 
     let error: string | null = null;
     const target = next.f;
@@ -585,13 +599,30 @@ export class Replica {
     this.store.put(id, next, waiting);
     if (changed || edited) {
       this.store.enqueue(id, [...this.targets].filter(target => target !== conn));
-      if (conn && (edited || options.cloudWins && changed || options.legacyPeers && this.differsForOldPeers(ref, next, incoming))) {
+      // An old device's edit next to ours can be judged differently elsewhere,
+      // depending on what came first. Exchanging the results ends that.
+      const revived = options.legacyPeers && changed && next.f.erased && !isGone(next);
+      const judged = options.peers && changed && (incoming.some(item => item.kind === "event") ? hasOurEdits(next)
+        : !!next.c && !this.isWhatTheCloudHas(ref, next, incoming));
+      if (conn && (edited || judged || revived || options.cloudWins && changed || options.legacyPeers && this.differsForOldPeers(ref, next, incoming))) {
         this.store.enqueue(id, [conn]);
       } else if (conn && queued.has(id) && this.isWhatTheCloudHas(ref, next, incoming)) await this.store.dequeue(id, conn);
     }
     await this.trackConflict(ref, next, before);
     await this.captureTrashedAlong(ref, obj);
     return error;
+  }
+
+  /** Keep a value edited with a newer version that an old device replaced. */
+  private keepReplaced(ref: EntityRef, before: EntityState, next: EntityState, replaced: Fields): void {
+    const names = Object.keys(replaced);
+    if (!names.length) return;
+    const stamp = stampFor(next, names[0]);
+    this.store.saveConflict({
+      ...this.record(ref, before, names.map(name => this.field(name, replaced[name], next.f[name])), { ...next.f }),
+      localVersion: { ...before.f, ...replaced }, remote: this.side(parseStamp(stamp).device, stamp),
+      canKeepBoth: false, status: "resolved", resolvedAt: Date.now(), resolution: "elsewhere",
+    });
   }
 
   /** Zotero moved the subcollections to the Trash together with `obj`. */

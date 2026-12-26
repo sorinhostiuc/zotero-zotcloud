@@ -305,7 +305,7 @@ function machine(client: Client): any {
   return {
     Item, Collection,
     version: "7.0.32",
-    log() {}, debug() {},
+    log: (text: string) => { client.output.push(text); }, debug() {},
     Prefs: { get: (name: string) => client.prefs.get(name), set: (name: string, value: any) => client.prefs.set(name, value) },
     DataDirectory: { dir: "/data" },
     DBConnection: class { constructor() { return database(client.syncDB) as any; } },
@@ -375,6 +375,8 @@ export class Client {
   readOnly = new Set<number>();
   observers: Array<{ observer: any; types: string[] }> = [];
   erased: string[] = [];
+  /** What was written to the log of Zotero. */
+  output: string[] = [];
   nextID = 0;
   skew = 0;
   zotero: any;

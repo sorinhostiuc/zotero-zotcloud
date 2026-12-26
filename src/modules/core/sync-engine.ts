@@ -723,7 +723,7 @@ export class SyncEngine {
   private async reconcileWithCloud(remote: Remote): Promise<string[]> {
     const manifest = await this.requireManifest(remote);
     const changes = await this.cloudLog.read(remote, manifest, true);
-    await this.applyChanges(remote, changes, { legacyPeers: this.cloudLog.hasOldPeers(manifest), restore: true });
+    await this.applyChanges(remote, changes, { ...this.cloudLog.peers(manifest), restore: true });
 
     const problems = [...changes.problems];
     // Files, also for items that were already here
@@ -1121,7 +1121,7 @@ export class SyncEngine {
     const changes = await this.cloudLog.read(remote, manifest, true, true);
     if (!changes.incoming.size) throw new Error(changes.problems.join(" | ") || "cloud has no recoverable data");
     const { applied, failed } = await this.applyChanges(remote, changes, {
-      legacyPeers: this.cloudLog.hasOldPeers(manifest), cloudWins: true,
+      ...this.cloudLog.peers(manifest), cloudWins: true,
     });
     // Pull restores everything the cloud has, also files removed here before.
     try {
@@ -1224,7 +1224,7 @@ export class SyncEngine {
     await this.replica.scanLibrary();
     const changes = await this.cloudLog.read(remote, manifest, true);
     const { failed } = await this.applyChanges(remote, changes, {
-      legacyPeers: this.cloudLog.hasOldPeers(manifest), joining: true,
+      ...this.cloudLog.peers(manifest), joining: true,
     });
     if (changes.incomplete) throw new Error(changes.problems.join(" | "));
 
@@ -1270,7 +1270,7 @@ export class SyncEngine {
     const manifest = await this.requireManifest(remote);
     const replaced = await this.cloudLog.wasReplaced(remote, manifest);
     const changes = await this.cloudLog.read(remote, manifest, replaced);
-    await this.applyChanges(remote, changes, { legacyPeers: this.cloudLog.hasOldPeers(manifest) });
+    await this.applyChanges(remote, changes, { ...this.cloudLog.peers(manifest) });
     if (replaced && !changes.incomplete) {
       const missing = await this.replica.queueMissing(remote.key, changes.incoming);
       await this.cloudLog.notePush(remote, manifest);
