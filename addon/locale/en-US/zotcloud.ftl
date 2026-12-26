@@ -57,7 +57,6 @@ zotcloud-outcome-failed-files = { $count ->
     }
 zotcloud-error-busy = A sync is already in progress. Wait for it to finish.
 zotcloud-notice-defaults = Now on by default: { $options }. You can change this in ZotCloud Settings.
-zotcloud-notice-not-encrypted = Encryption is not available yet: what ZotCloud uploads is NOT encrypted.
 zotcloud-option-syncAttachments = attachment sync
 zotcloud-option-syncStandaloneNotes = standalone notes
 zotcloud-option-syncChildNotes = child notes
@@ -78,8 +77,6 @@ zotcloud-settings-sync-child-notes = Sync child notes (attached to items)
 zotcloud-settings-sync-annotations = Sync PDF annotations (highlights, comments)
 zotcloud-settings-sync-on-startup = Sync on startup
 zotcloud-settings-sync-on-change = Sync on item change (debounced, 30s)
-zotcloud-settings-encrypt = Encrypt data before upload (AES-256)
-zotcloud-encryption-unavailable = Encryption is not available yet, so this cannot be switched on. What ZotCloud uploads is stored unencrypted.
 zotcloud-interval-minutes = { $count ->
         [one] 1 minute
        *[other] { $count } minutes

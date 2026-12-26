@@ -61,7 +61,6 @@ zotcloud-outcome-failed-files = { $count ->
     }
 zotcloud-error-busy = O sincronizare este deja în curs. Așteptați să se termine.
 zotcloud-notice-defaults = Activate acum în mod implicit: { $options }. Puteți schimba în Setări ZotCloud.
-zotcloud-notice-not-encrypted = Criptarea nu este încă disponibilă: datele încărcate de ZotCloud NU sunt criptate.
 zotcloud-option-syncAttachments = sincronizarea atașamentelor
 zotcloud-option-syncStandaloneNotes = notele independente
 zotcloud-option-syncChildNotes = notele atașate
@@ -82,8 +81,6 @@ zotcloud-settings-sync-child-notes = Sincronizează notele atașate înregistră
 zotcloud-settings-sync-annotations = Sincronizează adnotările PDF (evidențieri, comentarii)
 zotcloud-settings-sync-on-startup = Sincronizează la pornire
 zotcloud-settings-sync-on-change = Sincronizează la modificări (cu întârziere de 30 s)
-zotcloud-settings-encrypt = Criptează datele înainte de încărcare (AES-256)
-zotcloud-encryption-unavailable = Criptarea nu este încă disponibilă, deci nu poate fi activată. Datele încărcate de ZotCloud sunt stocate necriptat.
 zotcloud-interval-minutes = { $count ->
         [one] 1 minut
         [few] { $count } minute

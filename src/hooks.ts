@@ -118,9 +118,6 @@ function announceSettings(): void {
     const options = defaulted.map(name => tr(`zotcloud-option-${name}`)).join(", ");
     transferMonitor.notice("defaults", tr("zotcloud-notice-defaults", { options }), true);
   }
-  if (getPref("encryptData")) {
-    transferMonitor.notice("encryption", tr("zotcloud-notice-not-encrypted"));
-  }
 }
 
 async function registerPreferencePane(): Promise<void> {
