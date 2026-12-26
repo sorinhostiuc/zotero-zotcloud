@@ -13,7 +13,7 @@ const content = (key: string) => `content of ${key}`;
 function faults(cloud: Cloud, op: "PUT" | "GET", client: () => Client, stats: Record<string, number>): Fault {
   const hits = new Map<string, number>();
   return (request) => {
-    const number = /(\d+)\.pdf$/.exec(request.path)?.[1];
+    const number = /(\d+)-\w{8}\.pdf$/.exec(request.path)?.[1];
     if (request.op !== op || !number) return;
     const { RateLimitError } = client().modules.errors;
     const hit = (hits.get(number) || 0) + 1;

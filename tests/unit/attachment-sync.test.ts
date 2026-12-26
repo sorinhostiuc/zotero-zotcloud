@@ -47,7 +47,7 @@ describe("reorganize", () => {
     const client = await createClient(cloud, "d");
     client.add("A", "data");
     cloud.fault = ({ op, path }) => {
-      if (op === "MOVE" || (op === "PUT" && path.endsWith(".pdf"))) throw new Error("HTTP 500");
+      if (op === "COPY" || (op === "PUT" && path.endsWith(".pdf"))) throw new Error("HTTP 500");
     };
     await expect(client.engine.getAttachmentSync().reorganizeAttachments()).rejects.toThrow();
     expect(cloud.paths("f.pdf")).toHaveLength(1);
@@ -56,18 +56,18 @@ describe("reorganize", () => {
     void sync;
   });
 
-  it("moves files, and one interrupted between move and manifest is still found", async () => {
+  it("moves files, and one interrupted between copy and manifest is still found", async () => {
     const { cloud } = await world({});
     const { sha } = await import("./file-world");
     cloud.put(LIST, JSON.stringify({ files: { [sha("data")]: entry({ itemKeys: ["A"] }) } }));
     let client = await createClient(cloud, "d");
     client.add("A", "data");
     cloud.fault = ({ op }) => {
-      if (op === "MOVE") return () => { client.kill(); throw new Error("killed"); };
+      if (op === "COPY") return () => { client.kill(); throw new Error("killed"); };
     };
     await client.engine.getAttachmentSync().reorganizeAttachments().catch(() => {});
     cloud.fault = () => {};
-    expect(cloud.paths("f.pdf")).toHaveLength(0);
+    expect(cloud.paths("f.pdf")).toHaveLength(1); // stays until the list names the new one
 
     const other = await createClient(cloud, "other");
     other.add("A");

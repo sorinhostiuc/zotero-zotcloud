@@ -197,10 +197,9 @@ export function fakeDropbox() {
         for (const p of [...folders]) if (p === arg.path || p.startsWith(arg.path + "/")) folders.delete(p);
         return json({});
       }
-      case "files/move_v2": {
+      case "files/copy_v2": {
         const file = files.get(arg.from_path);
         if (!file) return error("from_lookup/not_found");
-        files.delete(arg.from_path);
         put(arg.to_path, file.data);
         return json({});
       }

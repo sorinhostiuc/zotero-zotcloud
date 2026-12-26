@@ -194,14 +194,14 @@ export class DropboxProvider implements CloudProvider {
     return entries.map((entry: any) => this.toFileMetadata(entry));
   }
 
-  async move(fromPath: string, toPath: string): Promise<boolean> {
+  async copy(fromPath: string, toPath: string): Promise<boolean> {
     const from = cleanRemotePath(fromPath);
     const to = cleanRemotePath(toPath);
 
     // Ensure destination folder exists
     await this.mkdir(to.substring(0, to.lastIndexOf("/")) || "/");
 
-    await this.rpc("files/move_v2", {
+    await this.rpc("files/copy_v2", {
       from_path: from,
       to_path: to,
       autorename: false,

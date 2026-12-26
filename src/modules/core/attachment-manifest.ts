@@ -4,6 +4,7 @@ import { safeRelative } from "../utils/remote-path";
 import { log } from "../utils/logger";
 import { query, transaction } from "./store";
 import { FileState } from "./file-state";
+import { PendingUploads } from "./pending-uploads";
 import { FileMetadata } from "./types";
 
 /**
@@ -48,6 +49,15 @@ export interface ManifestEntry {
   companions?: Record<string, CompanionFile[]>;
   /** The file is being moved here; after a crash it is at one of the two paths. */
   movingTo?: string;
+  /**
+   * Set by a cleanup: the file may be removed when this is old enough (see
+   * cloud-plan.ts). Whoever needs the content of a marked entry must not count
+   * on the file that is there, but uploads its own copy under another name.
+   */
+  cleanupAt?: string;
+  cleanupBy?: string;
+  /** Other copies of the same content, left by a move or a second upload, with the time. */
+  oldPaths?: Record<string, string>;
 }
 
 export interface AttachmentManifest {
@@ -74,6 +84,43 @@ export function entryPath(hash: string, entry: ManifestEntry): string {
   return path;
 }
 
+export function isMarked(entry: ManifestEntry): boolean {
+  return !!(entry.removedAt || entry.cleanupAt);
+}
+
+/** Every path that may hold the content of the entry; unsafe ones are left out. */
+export function allPaths(hash: string, entry: ManifestEntry): string[] {
+  const paths: string[] = [];
+  for (const read of [
+    () => entryPath(hash, entry),
+    ...[entry.movingTo, ...Object.keys(entry.oldPaths || {})].filter(Boolean)
+      .map(cloudPath => () => entryPath(hash, { ...entry, cloudPath })),
+  ]) {
+    try {
+      const path = read();
+      if (!paths.includes(path)) paths.push(path);
+    } catch { /* not a path of ours */ }
+  }
+  return paths;
+}
+
+/** The entry's file is at `path` now. The former one stays known until it is removed. */
+export function setPath(hash: string, entry: ManifestEntry, path: string): void {
+  const former = entryPath(hash, entry);
+  delete entry.movingTo;
+  if (former === path) return;
+  entry.cloudPath = path;
+  entry.oldPaths = { ...entry.oldPaths, [former]: new Date().toISOString() };
+  delete entry.oldPaths[path];
+}
+
+export function dropOldPath(entry: ManifestEntry | undefined, path: string): boolean {
+  if (!entry?.oldPaths?.[path]) return false;
+  delete entry.oldPaths[path];
+  if (!Object.keys(entry.oldPaths).length) delete entry.oldPaths;
+  return true;
+}
+
 export function companionPath(hash: string): string {
   if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error("Unsafe path in the cloud data: invalid companion file");
   return `${COMPANIONS_DIR}/${hash}`;
@@ -91,10 +138,12 @@ export function addOwner(entry: ManifestEntry, itemKey: string): boolean {
     changed = true;
   }
   if (!entry.itemKey) { entry.itemKey = itemKey; changed = true; }
-  if (entry.removedAt) {
+  if (isMarked(entry)) {
     // Somebody uses it again; owners listed while it was removed are gone.
     delete entry.removedAt;
     delete entry.removedBy;
+    delete entry.cleanupAt;
+    delete entry.cleanupBy;
     changed = true;
   }
   return changed;
@@ -136,6 +185,14 @@ export function currentVersions(files: AttachmentManifest["files"]): Map<string,
     }
   }
   return newest;
+}
+
+/** Does another content use this path? */
+export function isTaken(files: AttachmentManifest["files"], path: string, hash: string): boolean {
+  const wanted = samePathKey(path);
+  if (wanted === samePathKey(MANIFEST_PATH)) return true;
+  return Object.entries(files).some(([other, entry]) =>
+    other !== hash && allPaths(other, entry).some(p => samePathKey(p) === wanted));
 }
 
 export function parseManifest(data: ArrayBuffer): AttachmentManifest {
@@ -293,16 +350,14 @@ export class ManifestStore {
           entry.supersedes = { ...entry.supersedes, [key]: chain };
           changed = true;
         }
+        changed = await this.repairPath(manifest, hash, entry, old, isInCloud) || changed;
         continue;
       }
       if (manifest.purged?.[hash]) continue;
       let path: string;
       try { path = entryPath(hash, old); } catch { continue; }
       // Another content may have taken the path meanwhile.
-      const taken = Object.entries(manifest.files).some(([h, e]) => {
-        try { return samePathKey(entryPath(h, e)) === samePathKey(path); } catch { return false; }
-      });
-      if (!taken && await isInCloud(path, old.size)) {
+      if (!isTaken(manifest.files, path, hash) && await isInCloud(path, old.size)) {
         log(`Attachment entry ${hash.slice(0, 8)} had disappeared from the cloud manifest; adding it again`);
         manifest.files[hash] = old;
         changed = true;
@@ -311,5 +366,33 @@ export class ManifestStore {
       }
     }
     return changed;
+  }
+
+  /**
+   * An old version of ZotCloud wrote back a list from before a move: the entry
+   * names a place where the file no longer is.
+   */
+  private async repairPath(
+    manifest: AttachmentManifest, hash: string, entry: ManifestEntry, old: ManifestEntry,
+    isInCloud: (path: string, size: number) => Promise<boolean>,
+  ): Promise<boolean> {
+    let path: string;
+    try {
+      path = entryPath(hash, entry);
+      if (path === entryPath(hash, old)) return false;
+    } catch { return false; }
+    if (await isInCloud(path, entry.size)) return false;
+    for (const other of [...allPaths(hash, entry), ...allPaths(hash, old)]) {
+      if (other === path || isTaken(manifest.files, other, hash) || !await isInCloud(other, entry.size)) continue;
+      log(`Attachment entry ${hash.slice(0, 8)} named a former place; corrected`);
+      setPath(hash, entry, other);
+      delete entry.oldPaths![path]; // nothing is there
+      return true;
+    }
+    // Not found: who has the file sends it again.
+    const rows = await query("SELECT libraryID, itemKey FROM syncedFiles WHERE connection = ? AND hash = ?",
+      [this.connection, hash]);
+    for (const { libraryID, itemKey } of rows) await PendingUploads.add(this.connection, libraryID, itemKey);
+    return false;
   }
 }

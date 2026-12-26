@@ -12,8 +12,8 @@ import { tr } from "../utils/l10n";
 import { localFileName, sanitize } from "../utils/file-names";
 import { generateUUID } from "../utils/uuid";
 import {
-  addOwner, AttachmentManifest, CompanionFile, companionPath, entryPath, ManifestEntry, ManifestStore,
-  MANIFEST_PATH, olderVersions, ownersOf, recordReplacement, samePathKey,
+  addOwner, allPaths, AttachmentManifest, CompanionFile, companionPath, dropOldPath, entryPath, isMarked, isTaken,
+  ManifestEntry, ManifestStore, olderVersions, ownersOf, recordReplacement, samePathKey, setPath,
 } from "./attachment-manifest";
 import { FileState, LocalFile, statFile } from "./file-state";
 import { PendingUpload, PendingUploads } from "./pending-uploads";
@@ -136,6 +136,20 @@ function withSuffix(path: string, suffix: string): string {
   return dot > slash + 1 ? `${path.slice(0, dot)}-${suffix}${path.slice(dot)}` : `${path}-${suffix}`;
 }
 
+/**
+ * Names for a new file. Part of its hash is always in the name: two devices
+ * that upload different files called "Smith 2020 - Title.pdf" at the same
+ * moment cannot see each other, and few services can refuse to overwrite.
+ */
+function namesFor(wanted: string, hash: string): string[] {
+  return [withSuffix(wanted, hash.slice(0, 8)), withSuffix(wanted, hash)];
+}
+
+/** The path without what namesFor() or choosePath() added. */
+function withoutSuffix(path: string, hash: string): string {
+  return path.replace(new RegExp(`-${hash.slice(0, 8)}(${hash.slice(8)}|-[0-9a-f]{8})?(?=(\\.[^./]*)?$)`), "");
+}
+
 /** https://www.dropbox.com/developers/reference/content-hash */
 export async function dropboxContentHash(path: string): Promise<string> {
   const BLOCK = 4 * 1024 * 1024;
@@ -250,6 +264,7 @@ export class AttachmentSync {
   private cloudFolder: string;
   private connection: string;
   readonly manifests: ManifestStore;
+  private allFiles: { at: number; files: Array<{ path: string; size: number }> } | null = null;
 
   constructor(
     provider: CloudProvider,
@@ -354,9 +369,13 @@ export class AttachmentSync {
           while (run.inFlight.has(local.hash)) await run.inFlight.get(local.hash)!.catch(() => {});
           let sent = false;
           const work = (async () => {
+            // A file marked for removal can disappear at any moment: send an own copy.
             const known = run.files[local.hash];
-            if (known && await run.directories.has(entryPath(local.hash, known), known.size)) return entryPath(local.hash, known);
-            if (entry.state === "sent" && entry.hash === local.hash && entry.cloudPath &&
+            const marked = known && isMarked(known) ? allPaths(local.hash, known) : [];
+            if (known && !marked.length && await run.directories.has(entryPath(local.hash, known), known.size)) {
+              return entryPath(local.hash, known);
+            }
+            if (entry.state === "sent" && entry.hash === local.hash && entry.cloudPath && !marked.includes(entry.cloudPath) &&
                 await run.directories.has(entry.cloudPath, local.size)) return entry.cloudPath;
             const path = await this.choosePath(item, local, entry, run);
             transfer = transferMonitor.startFile(name, () => own.token.cancel());
@@ -384,8 +403,15 @@ export class AttachmentSync {
 
           const previous = await FileState.synced(this.connection, item.libraryID, item.key);
           const uploadedAt = new Date().toISOString();
-          const change = ({ files }: Pick<AttachmentManifest, "files">) =>
-            this.listUpload(files, item, local, cloudPath, companions, previous?.hash, uploadedAt, sent);
+          let withdrawn = false;
+          const change = ({ files }: Pick<AttachmentManifest, "files">) => {
+            // Marked for removal or removed since this run read the list.
+            const now = files[local.hash];
+            withdrawn = !sent && !!now && isMarked(now) && allPaths(local.hash, now).includes(cloudPath);
+            withdrawn ||= !sent && !now && entry.cloudPath !== cloudPath;
+            return !withdrawn &&
+              this.listUpload(files, item, local, cloudPath, companions, previous?.hash, uploadedAt, sent);
+          };
           change(run); // so that the next files of this run see it
           this.planMove(item, local.hash, run.files, run.moves);
           if (transfer !== null) transferMonitor.finishFile(transfer, key);
@@ -395,6 +421,12 @@ export class AttachmentSync {
           await run.batch.add({
             change,
             listed: async () => {
+              if (withdrawn) {
+                const err = new Error("The file in the cloud was just given up for removal; it will be sent again");
+                await fail(job, err);
+                transferMonitor.setFailure(key, `${name}: ${errorMessage(err)}`);
+                return;
+              }
               summary.done++;
               transferMonitor.clearFailure(key);
               const origin = sent || previous?.hash !== local.hash
@@ -485,31 +517,23 @@ export class AttachmentSync {
     // An interrupted attempt may have left part of this very file there.
     const ownPartial = entry.state !== "queued" && entry.hash === local.hash ? entry.cloudPath : null;
     const known = run.files[local.hash];
-    const lost = known ? entryPath(local.hash, known) : null;
-    const candidates = [ownPartial, lost, wanted, withSuffix(wanted, local.hash.slice(0, 8)), withSuffix(wanted, local.hash)];
+    const marked = known && isMarked(known) ? allPaths(local.hash, known) : [];
+    const lost = known && !marked.length ? entryPath(local.hash, known) : null;
+    const candidates = [ownPartial, lost, ...namesFor(wanted, local.hash)];
+    const another = withSuffix(wanted, `${local.hash.slice(0, 8)}-${generateUUID().slice(0, 8)}`);
+    if (marked.length) candidates.push(another);
     for (const path of candidates) {
-      if (!path) continue;
+      if (!path || marked.includes(path)) continue;
       const mayExist = path === ownPartial || path === lost;
       if (!mayExist && await run.directories.find(path)) continue;
-      if (this.isListed(run.files, path, local.hash)) continue;
+      if (isTaken(run.files, path, local.hash)) continue;
       const reservedBy = run.reserved.get(samePathKey(path));
       if (reservedBy && reservedBy !== local.hash) continue;
       run.reserved.set(samePathKey(path), local.hash);
       return path;
     }
     // Only a leftover of this same content can be at a path with its full hash.
-    return withSuffix(wanted, local.hash);
-  }
-
-  /** Does the manifest use this path for another content? */
-  private isListed(files: AttachmentManifest["files"], path: string, hash: string): boolean {
-    const wanted = samePathKey(path);
-    if (wanted === samePathKey(MANIFEST_PATH)) return true;
-    return Object.entries(files).some(([other, entry]) => {
-      if (other === hash) return false;
-      const used = [entry.cloudPath || `attachments/${other}${entry.extension || ""}`, entry.movingTo || ""];
-      return used.some(p => samePathKey(p) === wanted);
-    });
+    return marked.length ? another : withSuffix(wanted, local.hash);
   }
 
   /** Send one file and check what arrived. */
@@ -617,8 +641,8 @@ export class AttachmentSync {
       changed = true;
     } else {
       changed = addOwner(entry, item.key);
-      if (sent && entry.cloudPath !== cloudPath) {
-        entry.cloudPath = cloudPath;
+      if (sent && entryPath(local.hash, entry) !== cloudPath) {
+        setPath(local.hash, entry, cloudPath);
         changed = true;
       }
     }
@@ -734,9 +758,7 @@ export class AttachmentSync {
           await this.fetchVerified([companionPath(companion.hash)], companion, target, own.token, companion.name);
         }
         if (companionsOnly) return;
-        const paths = [entryPath(hash, entry)];
-        if (entry.movingTo) paths.push(safeRelative(entry.movingTo));
-        await this.fetchVerified(paths, { hash, size: entry.size }, targetPath, own.token, entry.originalName, {
+        const fetch = (paths: string[]) => this.fetchVerified(paths, { hash, size: entry.size }, targetPath, own.token, entry.originalName, {
           onProgress: (loaded, total) => transferMonitor.progressFile(transfer, loaded, total || entry.size),
           mayReplace: replace !== null,
           beforeWriting: async () => {
@@ -748,6 +770,17 @@ export class AttachmentSync {
             }
           },
         });
+        try {
+          await fetch(allPaths(hash, entry));
+        } catch (err) {
+          if (!isNotFoundError(err)) throw err;
+          // The list names a former place (an old version of ZotCloud wrote it back).
+          const paths = await this.unlistedCopies(files, entry.size);
+          if (!paths.length) throw err;
+          await fetch(paths).catch((other) => {
+            throw other instanceof TransferCancelledError ? other : err;
+          });
+        }
       });
       if (!companionsOnly) {
         // The link is changed only when Zotero could not find the file otherwise.
@@ -771,6 +804,25 @@ export class AttachmentSync {
     } finally {
       own.release();
     }
+  }
+
+  /** Files under attachments/ that the list does not name and that have this size. */
+  private async unlistedCopies(files: AttachmentManifest["files"], size: number): Promise<string[]> {
+    if (size <= 0) return [];
+    if (!this.allFiles || Date.now() - this.allFiles.at > 5 * 60 * 1000) {
+      const found: Array<{ path: string; size: number }> = [];
+      const visit = async (directory: string): Promise<void> => {
+        for (const file of await this.provider.list(`${this.cloudFolder}/${directory}`)) {
+          const path = `${directory}/${file.name}`;
+          if (file.isDirectory) await visit(path);
+          else found.push({ path, size: file.size });
+        }
+      };
+      await visit("attachments");
+      this.allFiles = { at: Date.now(), files: found };
+    }
+    const listed = new Set(Object.entries(files).flatMap(([hash, entry]) => allPaths(hash, entry)));
+    return this.allFiles.files.filter(f => f.size === size && !listed.has(f.path)).map(f => f.path).slice(0, 10);
   }
 
   /**
@@ -1008,14 +1060,14 @@ export class AttachmentSync {
     const entry = files[hash];
     let wanted: string;
     try { wanted = this.resolveCloudPath(item); } catch { return; }
-    // The path without the suffix that keeps two files apart.
-    const accepted = [wanted, withSuffix(wanted, hash.slice(0, 8)), withSuffix(wanted, hash)];
-    if (!accepted.includes(entryPath(hash, entry))) moves.set(hash, wanted);
+    // Also without the suffix that keeps two files apart, as 0.1.11 names them.
+    if (withoutSuffix(entryPath(hash, entry), hash) !== wanted) moves.set(hash, wanted);
   }
 
   /**
-   * Move files in the cloud. The manifest first says where each one goes, so
-   * after a crash it is found at one of the two paths.
+   * Move files in the cloud: copy, list the copy, and only then remove the
+   * former file. At any moment the file is where the list says; a list written
+   * back by an old version is corrected by repairPath().
    */
   private async moveFiles(moves: Map<string, string>): Promise<{ moved: number; failed: number }> {
     const directories = new CloudDirectories(this.provider, this.cloudFolder);
@@ -1024,9 +1076,11 @@ export class AttachmentSync {
     const reserved = new Set<string>();
     for (const [hash, wanted] of moves) {
       if (!files[hash]) continue;
-      for (const path of [wanted, withSuffix(wanted, hash.slice(0, 8)), withSuffix(wanted, hash)]) {
+      for (const path of namesFor(wanted, hash)) {
         if (path === entryPath(hash, files[hash])) break;
-        if (reserved.has(samePathKey(path)) || this.isListed(files, path, hash) || await directories.find(path)) continue;
+        if (reserved.has(samePathKey(path)) || isTaken(files, path, hash)) continue;
+        // An interrupted copy of this same file may be there already.
+        if (files[hash].movingTo !== path && await directories.find(path)) continue;
         reserved.add(samePathKey(path));
         targets.set(hash, path);
         break;
@@ -1042,7 +1096,7 @@ export class AttachmentSync {
     let failed = 0;
     for (const [hash, to] of targets) {
       try {
-        await this.moveFile(files[hash], hash, to);
+        await this.copyFile(files[hash], hash, to);
         moved.set(hash, to);
         log(`Reorganized: ${entryPath(hash, files[hash])} → ${to}`);
       } catch (err) {
@@ -1051,53 +1105,71 @@ export class AttachmentSync {
         logError(`Failed to move attachment to ${to}`, err);
       }
     }
-    await this.manifests.update((manifest) => {
+    const listed = await this.manifests.update((manifest) => {
       for (const [hash, to] of targets) {
         const entry = manifest.files[hash];
         if (!entry) continue;
-        delete entry.movingTo;
-        if (moved.has(hash)) entry.cloudPath = to;
+        if (moved.has(hash) && !isMarked(entry)) setPath(hash, entry, to);
+        else delete entry.movingTo;
       }
       return true;
     });
+
+    const removed = new Map<string, string>();
+    for (const [hash, to] of moved) {
+      const from = entryPath(hash, files[hash]);
+      if (!listed.files[hash] || entryPath(hash, listed.files[hash]) !== to) continue;
+      try {
+        // As the list is now, not as this device wrote it.
+        const { manifest } = await this.manifests.readRaw();
+        const entry = manifest.files[hash];
+        if (!entry || entryPath(hash, entry) !== to || isTaken(manifest.files, from, hash)) continue;
+        await this.provider.delete(`${this.cloudFolder}/${from}`);
+        removed.set(hash, from);
+      } catch (err) {
+        if (err instanceof TransferCancelledError) throw err;
+        logError(`The former copy of a moved file is still at ${from}`, err); // listed in oldPaths
+      }
+    }
+    if (removed.size) {
+      await this.manifests.update((manifest) => {
+        let changed = false;
+        for (const [hash, from] of removed) changed = dropOldPath(manifest.files[hash], from) || changed;
+        return changed;
+      });
+    }
     return { moved: moved.size, failed };
   }
 
-  private async moveFile(entry: ManifestEntry, hash: string, to: string): Promise<void> {
+  private async copyFile(entry: ManifestEntry, hash: string, to: string): Promise<void> {
     const fromPath = `${this.cloudFolder}/${entryPath(hash, entry)}`;
     const toPath = `${this.cloudFolder}/${to}`;
     const arrived = async () => {
       try {
-        const { size } = await this.provider.getFileInfo(toPath);
-        return size === entry.size || size === 0;
+        const { size, sha256 } = await this.provider.getFileInfo(toPath);
+        return size === entry.size && size > 0 && (!sha256 || sha256.toLowerCase() === hash);
       } catch (err) {
         if (isNotFoundError(err)) return false;
         throw err;
       }
     };
 
-    // Try provider MOVE first (efficient, no re-upload)
-    if (this.provider.move) {
+    // Inside the service if it can, without sending the file again.
+    if (this.provider.copy) {
       try {
-        if (await this.provider.move(fromPath, toPath) && await arrived()) return;
+        if (await this.provider.copy(fromPath, toPath) && await arrived()) return;
       } catch (err) {
         if (err instanceof TransferCancelledError) throw err;
-        log(`MOVE not supported or failed, falling back to download+upload: ${err}`);
+        log(`Copying inside the cloud failed, sending the file again: ${err}`);
       }
-      if (await arrived()) return; // moved, although the answer was lost
+      if (await arrived()) return; // copied, although the answer was lost
     }
 
-    // Fallback: copy, verify, and only then remove the old one
     const data = await this.provider.download(fromPath);
     if (await computeHash(new Uint8Array(data)) !== hash) throw new Error("The file in the cloud is damaged");
     await this.provider.upload(toPath, data);
     if (await computeHash(new Uint8Array(await this.provider.download(toPath))) !== hash) {
       throw new Error("Incomplete upload");
-    }
-    try {
-      await this.provider.delete(fromPath);
-    } catch (err) {
-      logError(`The old copy of a moved file is still at ${fromPath}`, err);
     }
   }
 

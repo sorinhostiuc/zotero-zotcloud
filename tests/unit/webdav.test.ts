@@ -119,7 +119,7 @@ describe("WebDAV listings and deletes", () => {
     answer = () => reply(204);
     for (const action of [
       () => provider.delete("/Z/../../victim"), () => provider.upload("/Z/./a", "x"),
-      () => provider.download("/Z/.."), () => provider.list("/.."), () => provider.move("/Z/a", "/Z/../b"),
+      () => provider.download("/Z/.."), () => provider.list("/.."), () => provider.copy("/Z/a", "/Z/../b"),
       () => provider.delete("/"), () => provider.delete(""),
     ]) {
       await expect(action()).rejects.toThrow(/not allowed|root/);
