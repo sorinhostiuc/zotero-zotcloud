@@ -5,7 +5,7 @@ export function fakeLogins(version: 7 | 10 | 11, broken = false) {
   let logins: any[] = [];
   const self: any = {
     all: () => logins,
-    push: (l: any) => logins.push(l),
+    push: (l: any) => { logins.push(stamp(l)); save(); },
     isLoggedIn: true,
     /** Calls made while locked: each one would have opened the unlock dialog. */
     prompts: 0,
@@ -13,7 +13,23 @@ export function fakeLogins(version: 7 | 10 | 11, broken = false) {
     /** What the user does with the unlock dialog, and how often it appeared. */
     answer: "accept" as "accept" | "cancel",
     dialogs: 0,
+    /** When a change reaches logins.json: ms later, "never", or there is no such file. */
+    writes: 0 as number | "never" | "nofile",
+    /** What logins.json holds now. */
+    disk: [] as any[],
+    reads: 0,
   };
+  let serial = 0;
+  const save = () => {
+    const snapshot = () => { self.disk = logins.map(l => ({ guid: l.guid, timePasswordChanged: l.timePasswordChanged })); };
+    if (self.writes === 0) snapshot();
+    else if (typeof self.writes === "number") setTimeout(snapshot, self.writes);
+  };
+  /** As Gecko: a guid for life, and a new time only with a new password. */
+  const stamp = (l: any, old?: any) => Object.assign(l, {
+    guid: old?.guid ?? `{guid-${++serial}}`,
+    timePasswordChanged: old && old.password === l.password ? old.timePasswordChanged : ++serial,
+  });
   const check = () => {
     if (!self.isLoggedIn) { self.prompts++; throw new Error("cancelled"); }
     if (self.broken) throw new Error("unavailable");
@@ -24,9 +40,9 @@ export function fakeLogins(version: 7 | 10 | 11, broken = false) {
     if (found.length || self.broken) check();
     return found;
   };
-  const add = (l: any) => { check(); logins.push(l); };
-  const remove = (l: any) => { check(); logins = logins.filter(x => x !== l); };
-  const modify = (a: any, b: any) => { check(); logins[logins.indexOf(a)] = b; };
+  const add = (l: any) => { check(); logins.push(stamp(l)); save(); };
+  const remove = (l: any) => { check(); logins = logins.filter(x => x !== l); save(); };
+  const modify = (a: any, b: any) => { check(); logins[logins.indexOf(a)] = stamp(b, a); save(); };
   const gone = () => { throw new Error("is not a function"); };
   self.ask = () => {
     if (self.isLoggedIn) return;
@@ -55,6 +71,16 @@ export function useLogins(version: 7 | 10 | 11, broken = false) {
   logins = fakeLogins(version, broken);
   (globalThis as any).Services.logins = logins;
   const current = logins;
+  const g = globalThis as any;
+  g.PathUtils = { ...g.PathUtils, profileDir: "/profile", join: (...parts: string[]) => parts.join("/") };
+  g.IOUtils = {
+    ...g.IOUtils,
+    readJSON: async (path: string) => {
+      current.reads++;
+      if (path !== "/profile/logins.json" || current.writes === "nofile") throw new Error("NotFoundError");
+      return { logins: current.disk };
+    },
+  };
   (globalThis as any).Components.classes = {
     // Gecko 115 and 140 have the first, Gecko 153 only the second.
     ...(version === 11
