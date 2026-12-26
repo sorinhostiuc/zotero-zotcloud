@@ -75,7 +75,8 @@ export async function rememberFolder(key: string): Promise<() => Promise<void>> 
 export function continueUnencrypted(key: string, folder: string): void {
   const record = folderRecord(key);
   if (record?.state === "encrypted" && decidedFor(record, folder)) throw new EncryptionError(say("zotcloud-enc-closed"));
-  saveRecord(key, { state: "plain", folder: normalizeCloudFolder(folder) });
+  // Also the root of the storage, which can no longer be chosen but may be in use.
+  saveRecord(key, { state: "plain", folder: plainName(folder) });
 }
 
 export async function forgetFolder(key: string): Promise<void> {
@@ -98,7 +99,7 @@ async function readHeader(inner: CloudProvider, folder: string): Promise<string 
 
 async function namesIn(inner: CloudProvider, folder: string): Promise<string[]> {
   try {
-    return (await inner.list(folder)).map(f => f.name);
+    return (await inner.list(folder || "/")).map(f => f.name);
   } catch (err) {
     if (isNotFoundError(err)) return [];
     throw err;

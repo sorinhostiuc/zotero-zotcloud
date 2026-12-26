@@ -568,6 +568,16 @@ describe("a profile that believed the old option", () => {
     await createEncryptedFolder(cloud.provider(), KEY, "/New", PASS, PASS);
     await fails(gate.upload(`${F}/z`, "MARKER"), "zotcloud-enc-closed");
   });
+  it("K-11: the first choice also works for the root of the storage", async () => {
+    cloud.dirs.add("/"); cloud.dirs.add("");
+    const gate = gated(cloud.provider(), KEY, "/");
+    await fails(gate.upload("/y", "MARKER"), "zotcloud-enc-decide");
+    continueUnencrypted(KEY, "/");
+    expect(folderRecord(KEY)).toEqual({ state: "plain", folder: "" });
+    await gate.upload("/y", "x");
+    await gated(cloud.provider(), KEY, "/").upload("//z", "x");
+    expect(cloud.writes()).toEqual(["PUT /y", "PUT /z"]);
+  });
   it("second choice: a new encrypted folder; the old one stays as it is", async () => {
     const p = cloud.provider();
     await createEncryptedFolder(p, KEY, "/New", PASS, PASS);
