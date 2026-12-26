@@ -67,10 +67,6 @@ export class OperationJournal {
     running.delete(op.id);
   }
 
-  static claim(op: Operation): void {
-    running.add(op.id);
-  }
-
   static async interrupted(): Promise<Operation[]> {
     return (await query("SELECT * FROM operations ORDER BY startedAt"))
       .filter(r => !running.has(r.id))

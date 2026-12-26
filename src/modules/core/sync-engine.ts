@@ -13,8 +13,8 @@ import {
   queueUnsyncedFiles, recoverMissingFiles, resolveFileConflict, showFileConflicts, TransferTotals,
 } from "./file-sync";
 import {
-  abandonOperation, CloudTarget, executePush, executeRemoval, localHashes, planCleanupTarget, planDeleteTarget,
-  planPushTarget, PROTOCOL, PushPlan, RemovalPlan, RemovalResult, resumeOperation,
+  AbandonPlan, abandonOperation, CloudTarget, executePush, executeRemoval, localHashes, planAbandon, planCleanupTarget, planDeleteTarget,
+  planPushTarget, PROTOCOL, PushPlan, RemovalPlan, RemovalResult, PushContent, resumePush,
 } from "./cloud-plan";
 import { Operation, OperationJournal } from "./operation-journal";
 import { closeStore } from "./store";
@@ -938,20 +938,8 @@ export class SyncEngine {
       const conn = target as ProviderConnection;
       const approved = plan?.connections.find(c => c.key === conn.key);
       if (plan && !approved) throw new Error("this connection was not in the confirmed list");
-      await ChangeLog.init();
-      await this.persistPendingEvents();
       const startedAt = Date.now();
-      const result = await executePush(target, {
-        deviceId: this.stateManager.deviceId,
-        events: async () => [
-          ...await this.exportFullLibrary(),
-          // Other devices still have to hear about these.
-          ...(await ChangeLog.getSince(conn.lastSyncedTimestamp)).filter(e => e.type === "delete"),
-        ],
-        uploadFiles: async events => (await this.uploadFilesOf(events, { force: true, only: true })).failed,
-        snapshot: () => Snapshot.generate(Zotero.Libraries.userLibraryID, this.stateManager.deviceId),
-        manifest: (previous, itemCount) => this.describeDevice(previous, itemCount),
-      }, transferMonitor.token, {
+      const result = await executePush(target, await this.pushContent(conn), transferMonitor.token, {
         fingerprint: approved?.fingerprint,
         deleteAttachments: deleteAttachments ? approved!.attachmentsOnlyInCloud : [],
       });
@@ -959,6 +947,23 @@ export class SyncEngine {
       await this.forgetSupersededOperations(target);
       return result;
     }, done => `Pushed local library to ${done} provider(s)`);
+  }
+
+  /** This library, as a push sends it. */
+  private async pushContent(conn: ProviderConnection): Promise<PushContent> {
+    await ChangeLog.init();
+    await this.persistPendingEvents();
+    return {
+      deviceId: this.stateManager.deviceId,
+      events: async () => [
+        ...await this.exportFullLibrary(),
+        // Other devices still have to hear about these.
+        ...(await ChangeLog.getSince(conn.lastSyncedTimestamp)).filter(e => e.type === "delete"),
+      ],
+      uploadFiles: async events => (await this.uploadFilesOf(events, { force: true, only: true })).failed,
+      snapshot: () => Snapshot.generate(Zotero.Libraries.userLibraryID, this.stateManager.deviceId),
+      manifest: (previous, itemCount) => this.describeDevice(previous, itemCount),
+    };
   }
 
   /** manifest.json with this device in it. Keeps what other devices wrote; clocks never go back. */
@@ -1081,6 +1086,7 @@ export class SyncEngine {
       if (result.marked) {
         waiting = `. ${result.marked.files} file(s) are marked and can be removed from ${result.marked.until.slice(0, 10)} on, if nothing uses them again`;
       }
+      if (kind === "cleanup" && result.failed.length === 0) await this.forgetSupersededOperations(target, "cleanup");
       if (kind === "delete" && result.failed.length === 0) {
         // Later syncs send new changes only; Push or Force full sync send everything.
         (target as ProviderConnection).lastSyncedTimestamp = Date.now();
@@ -1106,30 +1112,48 @@ export class SyncEngine {
     return target;
   }
 
-  /** Finish what the user had approved. */
+  /**
+   * Finish an interrupted push: upload what is missing and publish. Never
+   * removes anything; that needs a new plan and a new confirmation (planPush,
+   * planCloudCleanup, planDeleteCloudData).
+   */
   async resumeOperation(op: Operation): Promise<string> {
+    if (op.kind !== "push") {
+      throw new Error("Nothing was removed: other computers may use these files by now. " +
+        `Start "${op.kind === "delete" ? "Delete cloud data" : "Cloud cleanup"}" again to see and confirm the present list.`);
+    }
     const target = this.targetOf(op);
-    const blocker = this.blockers()[0];
+    const blocker = [...this.blockers(), ...await this.emptyLibraryBlocker()][0];
     if (blocker) throw new Error(blocker);
     transferMonitor.resume(); // explicit user action
-    let undone = false;
-    const summary = await this.destructiveAction("Resume", async () => {
-      const result = await resumeOperation(target, op, transferMonitor.token);
-      undone = result === null;
-      return result || { removed: [], failed: [] };
-    }, () => "Finished the interrupted operation", [target]);
-    return undone ? "The interrupted push was undone; the cloud is as it was. Push again to replace it." : summary;
+    return this.destructiveAction("Resume push", async () => {
+      const conn = target as ProviderConnection;
+      const startedAt = Date.now();
+      await resumePush(target, op, await this.pushContent(conn), transferMonitor.token);
+      conn.lastSyncedTimestamp = startedAt;
+      return { removed: [], failed: [] };
+    }, () => "The interrupted push is complete. Nothing was removed; Push again to review and remove the older data", [target]);
   }
 
-  /** Leave the cloud complete and forget the operation. */
-  async abandonOperation(op: Operation): Promise<void> {
-    await this.runExclusive(() => abandonOperation(this.targetOf(op), op));
+  /** Exactly what abandoning would remove. Changes nothing. */
+  async planAbandonOperation(op: Operation): Promise<AbandonPlan> {
+    return this.runExclusive(() => planAbandon(this.targetOf(op), op));
+  }
+
+  /**
+   * Forget the operation. Removes only the files listed in `plan`, if nothing
+   * refers to them by now; without a plan it removes nothing.
+   */
+  async abandonOperation(op: Operation, plan?: AbandonPlan): Promise<{ removed: string[]; kept: string[] }> {
+    const result = await this.runExclusive(() => abandonOperation(this.targetOf(op), op, plan?.remove || []));
     await this.showInterruptedOperations();
+    return result;
   }
 
   /** A later push or delete has covered everything an older operation left. */
-  private async forgetSupersededOperations(target: CloudTarget): Promise<void> {
+  private async forgetSupersededOperations(target: CloudTarget, only?: Operation["kind"]): Promise<void> {
     for (const op of await OperationJournal.interrupted()) {
+      if (only && op.kind !== only) continue;
       if (op.connection === target.key && op.data.folder === normalizeCloudFolder(target.cloudFolder)) await OperationJournal.finish(op);
     }
   }

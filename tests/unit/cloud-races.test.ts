@@ -59,7 +59,7 @@ describe("cleanup and other devices", () => {
   });
 
   for (const ready of [false, true]) {
-    it(`G1: cleanup fails, another device uses the file, Resume keeps it (due: ${ready})`, async () => {
+    it(`G1: cleanup fails, another device uses the file, Resume and a new cleanup keep it (due: ${ready})`, async () => {
       const a = ready ? await due() : await erased();
       const plan = await a.engine.planCloudCleanup();
       cloud.fault = ({ op, path }) => { if (op === "DELETE" && isPdf(path)) throw new a.modules.errors.PermanentError("HTTP 423"); };
@@ -68,7 +68,8 @@ describe("cleanup and other devices", () => {
       await adopt(); a.use();
       const [op] = await a.engine.listInterruptedOperations();
       expect(!!op).toBe(ready);
-      if (op) await a.engine.resumeOperation(op).catch(() => {});
+      if (op) await expect(a.engine.resumeOperation(op)).rejects.toThrow("Nothing was removed");
+      await cleanup(a);
       expect(listedExists("same")).toBe(true);
     });
 
@@ -144,6 +145,8 @@ describe("cleanup and other devices", () => {
     const refused = await a.engine.planCloudCleanup();
     expect(refused.blockers[0]).toMatch(/older version.*Office PC \(last seen 2026-01-02\)/);
     await expect(a.engine.executeCloudCleanup(refused)).rejects.toThrow("Office PC");
+    // Also if only the preview was made without it.
+    await expect(a.engine.executeCloudCleanup({ ...refused, blockers: [] })).rejects.toThrow("Office PC");
     editManifest(m => { delete m.devices.old; });
     cloud.put(`${FOLDER}/changelog/unknown/1-a.json`, "[]");
     expect((await a.engine.planCloudCleanup()).blockers[0]).toContain("unknown");
@@ -238,31 +241,98 @@ describe("cleanup and other devices", () => {
     expect(entryOf("same").cleanupAt).toBeUndefined();
   });
 
-  it("keeps a file whose content was replaced after the preview, also on Resume", async () => {
+  it("keeps a file whose content is replaced while the cleanup runs", async () => {
     const a = await due();
+    const plan = await a.engine.planCloudCleanup();
     const path = `${FOLDER}/${entryOf("same").cloudPath}`;
-    cloud.fault = ({ op }) => { if (op === "DELETE") throw new a.modules.errors.PermanentError("HTTP 423"); };
-    await cleanup(a).catch(() => {});
-    cloud.fault = () => {};
-    cloud.put(path, "diff"); // the same size: only the etag tells
-    const [op] = await a.engine.listInterruptedOperations();
-    await a.engine.resumeOperation(op).catch(() => {});
+    let replaced = false;
+    // When the operation is in the journal, between its two listings.
+    const begin = a.modules.journal.OperationJournal.begin;
+    a.modules.journal.OperationJournal.begin = async (...args: any[]) => {
+      const op = await begin.apply(a.modules.journal.OperationJournal, args);
+      replaced = true;
+      cloud.put(path, "diff"); // the same size: only the etag tells
+      return op;
+    };
+    await a.engine.executeCloudCleanup(plan).catch(() => {});
+    expect(replaced).toBe(true);
     expect(cloud.files.has(path)).toBe(true);
   });
 
-  it("a resumed Delete stops when the folder is in use again", async () => {
+  it("G-UI U-06: Delete fails on a file, another device uses it, Resume and Abandon keep it", async () => {
+    for (const choice of ["resume", "abandon"]) {
+      cloud = new Cloud();
+      const a = await createClient(cloud, "devA");
+      a.add("P1", "same"); await changed(a, "P1"); await a.sync();
+      cloud.fault = ({ op, path }) => { if (op === "DELETE" && isPdf(path)) throw new a.modules.errors.PermanentError("HTTP 423"); };
+      await a.engine.deleteAllCloudData().catch(() => {});
+      a.engine.stopPeriodicSync();
+      cloud.fault = () => {};
+      const b = await createClient(cloud, "devB");
+      sameName(b.add("NEW", "same"), "P1"); await changed(b, "NEW"); await b.sync();
+      a.use();
+      const before = cloud.paths();
+      const [op] = await a.engine.listInterruptedOperations();
+      if (choice === "resume") await expect(a.engine.resumeOperation(op)).rejects.toThrow("Nothing was removed");
+      else await a.engine.abandonOperation(op, await a.engine.planAbandonOperation(op));
+      expect(cloud.paths()).toEqual(before);
+      expect(listedExists("same")).toBe(true);
+    }
+  });
+
+  it("Delete stops when another device writes while it runs", async () => {
     const a = await createClient(cloud, "devA");
     a.add("P1", "same"); await changed(a, "P1"); await a.sync();
-    cloud.fault = ({ op, path }) => { if (op === "DELETE" && isPdf(path)) throw new a.modules.errors.PermanentError("HTTP 423"); };
+    let joined = false;
+    cloud.fault = ({ op, path }) => {
+      if (joined || op !== "DELETE" || !path.includes("/changelog/")) return;
+      joined = true;
+      return () => {
+        const list = cloud.manifest();
+        list.files[sha("same")].itemKeys.push("NEW");
+        cloud.put(LIST, JSON.stringify(list));
+      };
+    };
     await a.engine.deleteAllCloudData().catch(() => {});
     a.engine.stopPeriodicSync();
-    cloud.fault = () => {};
-    const b = await createClient(cloud, "devB");
-    sameName(b.add("NEW", "same"), "P1"); await changed(b, "NEW"); await b.sync();
-    a.use();
-    const [op] = await a.engine.listInterruptedOperations();
-    await a.engine.resumeOperation(op).catch(() => {});
+    expect(joined).toBe(true);
     expect(listedExists("same")).toBe(true);
+  });
+
+  it("an entry that is used again at the last moment stays in the list", async () => {
+    const a = await due();
+    const plan = await a.engine.planCloudCleanup();
+    let raced = false;
+    cloud.fault = ({ op, path }) => {
+      if (raced || op !== "PUT" || path !== LIST) return;
+      raced = true; // the file is gone; now its entry is to be removed
+      cloud.put(`${FOLDER}/attachments/again.pdf`, "same");
+      const list = cloud.manifest();
+      const entry = list.files[sha("same")];
+      for (const field of ["removedAt", "removedBy", "cleanupAt", "cleanupBy"]) delete entry[field];
+      entry.cloudPath = "attachments/again.pdf";
+      cloud.put(LIST, JSON.stringify(list));
+    };
+    await a.engine.executeCloudCleanup(plan);
+    expect(raced).toBe(true);
+    expect(listedExists("same")).toBe(true);
+  });
+
+  it("a file is never sent to a path that is marked for removal, even if it looks free", async () => {
+    await due();
+    const old = entryOf("same").cloudPath;
+    cloud.files.delete(`${FOLDER}/${old}`); // removed, but its entry not yet: the request may still be repeated
+    await adopt();
+    expect(entryOf("same").cloudPath).not.toBe(old);
+    expect(listedExists("same")).toBe(true);
+  });
+
+  it("an owner that exists in a change log without a file blocks the removal", async () => {
+    const a = await due();
+    cloud.put(`${FOLDER}/changelog/devA/9999999999998-x.json`, JSON.stringify([
+      { type: "modify", entityType: "item", entityKey: "GONE", timestamp: Date.now(), data: { fields: {} } },
+    ]));
+    expect((await a.engine.planCloudCleanup()).connections[0].files).toEqual([]);
   });
 });
 

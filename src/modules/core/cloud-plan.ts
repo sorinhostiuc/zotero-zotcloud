@@ -528,9 +528,9 @@ async function versionOf(provider: CloudProvider, path: string): Promise<string 
 }
 
 /**
- * Other devices do not stop while files are removed, and an interrupted
- * operation may be resumed days later. What remains between this check and the
- * request is covered by uploadAll(): nobody starts to use a marked file.
+ * Other devices do not stop while files are removed. What remains between this
+ * check and the request is covered by uploadAll(): nobody starts to use a
+ * marked file.
  */
 function checkFor(target: CloudTarget, op: Operation): Check {
   const { provider } = target;
@@ -575,7 +575,7 @@ function checkFor(target: CloudTarget, op: Operation): Check {
 /**
  * Remove op.data.remove. Every file is compared with the listing the user
  * approved right before; one that changed is kept. What fails stays in the
- * journal, so that it can be resumed.
+ * journal, so that the user hears of it; the list is never executed again.
  */
 async function removeFiles(target: CloudTarget, op: Operation, token: CancelToken): Promise<RemovalResult> {
   const result: RemovalResult = { removed: [], failed: [] };
@@ -611,7 +611,7 @@ async function removeFiles(target: CloudTarget, op: Operation, token: CancelToke
         return inUse;
       }, token);
       if (reason === null) result.removed.push(file.path);
-      else { // out of the journal too: resuming must not remove it either
+      else {
         kept.push(file.path);
         result.failed.push({ path: file.path, error: reason });
       }
@@ -620,7 +620,7 @@ async function removeFiles(target: CloudTarget, op: Operation, token: CancelToke
       if (err instanceof TransferCancelledError) stop = err;
       else result.failed.push({ path: file.path, error: errorMessage(err) });
     }
-    // So that a crash here does not make resuming repeat what is done.
+    // So that the journal says what is really left after a crash.
     op.data.remove = [...remaining, ...op.data.remove.slice(op.data.remove.indexOf(file) + 1)];
     await OperationJournal.save(op);
   }
@@ -769,7 +769,7 @@ const BATCH_SIZE = 1000;
 
 export async function executePush(
   target: CloudTarget, content: PushContent, token: CancelToken,
-  approved: { fingerprint?: string; deleteAttachments?: CloudFile[] } = {},
+  approved: { fingerprint?: string; deleteAttachments?: CloudFile[]; keepOld?: boolean } = {},
 ): Promise<RemovalResult> {
   const { provider } = target;
   const before = await takeInventory(target);
@@ -778,7 +778,7 @@ export async function executePush(
   const superseded = before.owned.filter(f => f.kind === "changelog" || f.kind === "snapshot");
 
   const op = await OperationJournal.begin("push", target.key, {
-    folder, created: [], remove: ownedAt(before, superseded.map(f => f.path)), removeHashes: [],
+    folder, created: [], remove: approved.keepOld ? [] : ownedAt(before, superseded.map(f => f.path)), removeHashes: [],
   });
   let published = false;
   try {
@@ -879,50 +879,90 @@ async function uploadVerified(provider: CloudProvider, path: string, data: strin
   }
 }
 
-/** Remove what an unfinished push has added. The previous state is still complete. */
-async function rollBack(target: CloudTarget, op: Operation): Promise<void> {
-  for (const path of op.data.created.slice()) {
-    await target.provider.delete(path); // also fine if it never arrived
+// --- Interrupted operations ---
+
+export interface AbandonPlan {
+  /** Files that only this operation created and that nothing refers to. */
+  remove: string[];
+  /** Files it created that stay, with the reason. */
+  kept: Array<{ path: string; reason: string }>;
+}
+
+/** What undoing an unfinished push would remove from the cloud now. Changes nothing. */
+export async function planAbandon(target: CloudTarget, op: Operation): Promise<AbandonPlan> {
+  checkTarget(target, op);
+  const plan: AbandonPlan = { remove: [], kept: [] };
+  if (op.kind !== "push" || op.phase !== "uploading" || !op.data.created.length) return plan;
+  const { provider } = target;
+  const { folder } = op.data;
+  const created = new Set(op.data.created);
+  const { manifest } = await readManifest(provider, folder);
+  const logs = await listLogs(provider, folder);
+  // Newer versions name the logs a snapshot contains, or the snapshot before it.
+  let mentions = JSON.stringify(manifest);
+  for (const { path } of logs) {
+    if (path.endsWith(".meta.json") && !created.has(path)) {
+      mentions += new TextDecoder().decode(await provider.download(path));
+    }
+  }
+  const published = (manifest as any)?.pushId === op.id;
+  const present = new Set(logs.map(f => f.path));
+  for (const path of created) {
+    if (!present.has(path)) continue; // never arrived
+    const name = path.slice(path.lastIndexOf("/") + 1).replace(/(\.meta)?\.\w+$/, "");
+    if (published) plan.kept.push({ path, reason: "the push was published and this is the present state" });
+    else if (new RegExp(`(?<![-\\w])${name}(?![-\\w])`).test(mentions)) plan.kept.push({ path, reason: "other data in the cloud refers to it" });
+    else plan.remove.push(path);
+  }
+  return plan;
+}
+
+/**
+ * Forget an operation. Only files in `approved` are removed, and only while
+ * planAbandon() still names them; everything else stays as it is.
+ */
+export async function abandonOperation(
+  target: CloudTarget, op: Operation, approved: string[],
+): Promise<{ removed: string[]; kept: string[] }> {
+  checkTarget(target, op);
+  const removed: string[] = [];
+  const kept: string[] = [];
+  for (const path of approved) {
+    // Asked again for each file: other devices do not wait.
+    if (!(await planAbandon(target, op)).remove.includes(path)) { kept.push(path); continue; }
+    await target.provider.delete(path);
+    removed.push(path);
     op.data.created = op.data.created.filter(p => p !== path);
     await OperationJournal.save(op);
   }
   await OperationJournal.finish(op);
-  log("The unfinished push was undone; the cloud is as it was");
+  return { removed, kept };
 }
 
-// --- Interrupted operations ---
-
-async function wasPublished(target: CloudTarget, op: Operation): Promise<boolean> {
-  return ((await takeInventory(target)).manifest as any)?.pushId === op.id;
-}
-
-/**
- * Leave the cloud complete and forget the operation: an unpublished push is
- * undone; files that were still to be removed stay.
- */
-export async function abandonOperation(target: CloudTarget, op: Operation): Promise<void> {
-  checkTarget(target, op);
-  if (op.phase === "uploading" && !await wasPublished(target, op)) await rollBack(target, op);
-  else await OperationJournal.finish(op);
+/** A push that failed takes back what it has added. The previous state is still complete. */
+async function rollBack(target: CloudTarget, op: Operation): Promise<void> {
+  const { kept } = await abandonOperation(target, op, (await planAbandon(target, op)).remove);
+  log(kept.length ? `The unfinished push was undone, except ${kept.join(", ")}` : "The unfinished push was undone; the cloud is as it was");
 }
 
 /**
- * Finish removing what the user had approved. Returns null for a push that had
- * not reached that point: it was undone and has to start again.
+ * Finish an interrupted push: upload what is missing and publish. Nothing is
+ * removed: the list in the journal is from another time, and other devices may
+ * use those files by now. Removing needs a new plan, which the user approves.
  */
-export async function resumeOperation(
-  target: CloudTarget, op: Operation, token: CancelToken,
-): Promise<RemovalResult | null> {
+export async function resumePush(
+  target: CloudTarget, op: Operation, content: PushContent, token: CancelToken,
+): Promise<void> {
   checkTarget(target, op);
-  if (op.phase === "uploading") {
-    if (!await wasPublished(target, op)) {
-      await rollBack(target, op);
-      return null;
+  if (op.kind !== "push") throw new Error("Only a push can be resumed");
+  const { manifest } = await readManifest(target.provider, normalizeCloudFolder(target.cloudFolder));
+  if ((manifest as any)?.pushId !== op.id) await executePush(target, content, token, { keepOld: true });
+  // Also the attempts to resume it that were interrupted themselves.
+  for (const other of [op, ...await OperationJournal.interrupted()]) {
+    if (other.kind === "push" && other.connection === op.connection && other.data.folder === op.data.folder) {
+      await OperationJournal.finish(other);
     }
-    op.phase = "removing";
   }
-  OperationJournal.claim(op);
-  return withJournal(op, () => removeFiles(target, op, token));
 }
 
 function checkTarget(target: CloudTarget, op: Operation): void {
