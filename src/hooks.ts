@@ -1,7 +1,7 @@
 import { ChangeTracker } from "./modules/core/change-tracker";
 import { StateManager } from "./modules/core/state-manager";
 import { SyncEngine, ProviderConnectionConfig } from "./modules/core/sync-engine";
-import { initToolbar, destroyToolbar } from "./modules/ui/toolbar";
+import { initToolbar } from "./modules/ui/toolbar";
 import { initPreferences } from "./modules/ui/preferences";
 import { transferMonitor } from "./modules/core/transfer-monitor";
 import { initProgressWindow, openProgressWindow, closeProgressWindow } from "./modules/ui/progress-window";
@@ -11,11 +11,19 @@ import { WebDAVProvider } from "./modules/providers/webdav";
 import { createProvider, isWebDAVProvider, ProviderType } from "./modules/providers/factory";
 import { log, logError } from "./modules/utils/logger";
 import { errorMessage } from "./modules/utils/transfer";
+import { getPref, takeNewlyDefaultedOptions } from "./modules/utils/prefs";
+import { closeAddonWindows } from "./modules/utils/lifecycle";
+import { tr } from "./modules/utils/l10n";
+import { initBrowserPage } from "./modules/ui/browser-page";
+import { actionOutcome } from "./modules/ui/outcome";
 
 let changeTracker: ChangeTracker | null = null;
 let stateManager: StateManager | null = null;
 let syncEngine: SyncEngine | null = null;
-let mainWindowReady = false;
+let shuttingDown = false;
+let prefPaneID: string | null = null;
+/** Every main window that has our menu and toolbar, with the way to remove them. */
+const windows = new Map<Window, () => void>();
 
 async function onStartup() {
   try {
@@ -24,6 +32,7 @@ async function onStartup() {
       Zotero.unlockPromise,
       Zotero.uiReadyPromise,
     ]);
+    if (shuttingDown) return;
 
     log("Zotero ready, initializing ZotCloud...");
 
@@ -47,7 +56,9 @@ async function onStartup() {
 
     // A local edit should schedule a (debounced) sync, not wait up to 5 minutes
     // for the periodic timer.
-    changeTracker.setOnChange(() => syncEngine?.scheduleSync());
+    changeTracker.setOnChange(() => {
+      if (getPref("syncOnChange")) syncEngine?.scheduleSync();
+    });
 
     // Expose for UI access
     (Zotero.ZotCloud as any).stateManager = stateManager;
@@ -56,28 +67,54 @@ async function onStartup() {
     (Zotero.ZotCloud as any).initPreferences = initPreferences;
     (Zotero.ZotCloud as any).transferMonitor = transferMonitor;
     (Zotero.ZotCloud as any).initProgressWindow = initProgressWindow;
+    (Zotero.ZotCloud as any).tr = tr;
+    (Zotero.ZotCloud as any).initBrowserPage = initBrowserPage;
+    // Before restoring: a new connection made later must not count.
+    announceSettings();
+
     // Auto-restore provider from saved prefs
     await restoreProvider(syncEngine);
+    if (shuttingDown) return;
     syncEngine.showPendingFailures()
       .catch(err => logError("Could not read pending downloads", err));
 
     log("Plugin started, device: " + stateManager.deviceId);
 
-    // If the main window is already open (common in Zotero 8),
-    // manually initialize UI since onMainWindowLoad may have already fired
-    if (!mainWindowReady) {
-      try {
-        const win = Zotero.getMainWindow();
-        if (win && win.document && win.document.readyState === "complete") {
-          log("Main window already open, initializing UI manually");
-          setupUI(win);
-        }
-      } catch {
-        // No main window yet — onMainWindowLoad will handle it
-      }
+    await registerPreferencePane();
+    if (shuttingDown) return;
+
+    // Windows that are already open get no onMainWindowLoad call.
+    for (const win of Zotero.getMainWindows()) {
+      if (win?.document?.readyState === "complete") setupUI(win);
     }
   } catch (err) {
     Zotero.log("[ZotCloud] STARTUP FAILED: " + String(err), "error");
+  }
+}
+
+/** Things the user should know, said in the indicator only. */
+function announceSettings(): void {
+  const connected = SyncEngine.loadConnectionConfigs().length > 0;
+  const defaulted = takeNewlyDefaultedOptions(connected);
+  if (defaulted.length) {
+    const options = defaulted.map(name => tr(`zotcloud-option-${name}`)).join(", ");
+    transferMonitor.notice("defaults", tr("zotcloud-notice-defaults", { options }), true);
+  }
+  if (getPref("encryptData")) {
+    transferMonitor.notice("encryption", tr("zotcloud-notice-not-encrypted"));
+  }
+}
+
+async function registerPreferencePane(): Promise<void> {
+  try {
+    prefPaneID = await Zotero.PreferencePanes.register({
+      pluginID: "zotcloud@sorin.hostiuc",
+      src: "chrome://zotcloud/content/pane.xhtml",
+      label: "ZotCloud",
+      image: "chrome://zotcloud/content/icons/zotcloud-32.svg",
+    });
+  } catch (err) {
+    Zotero.log("[ZotCloud] PreferencePanes.register failed: " + String(err), "error");
   }
 }
 
@@ -135,7 +172,7 @@ async function restoreProvider(engine: SyncEngine) {
         }
       })();
     } else {
-      const syncOnStartup = Zotero.Prefs.get("extensions.zotcloud.syncOnStartup");
+      const syncOnStartup = getPref("syncOnStartup");
       if (syncOnStartup) {
         engine.scheduleSync();
       }
@@ -188,57 +225,62 @@ async function restoreSingleProvider(
 }
 
 function onShutdown() {
+  shuttingDown = true;
   syncEngine?.stop();
   transferMonitor.dispose();
   closeProgressWindow();
   changeTracker?.unregister();
-  destroyToolbar();
-
-  // Remove our menu items
-  try {
-    const win = Zotero.getMainWindow();
-    if (win) {
-      const ids = [
-        "zotcloud-menu-sync",
-        "zotcloud-menu-progress",
-        "zotcloud-menu-force-sync",
-        "zotcloud-menu-browser",
-        "zotcloud-menu-settings",
-        "zotcloud-toolbar-container",
-      ];
-      for (const id of ids) {
-        win.document.getElementById(id)?.remove();
-      }
-    }
-  } catch { /* ok */ }
+  for (const win of Array.from(windows.keys())) removeUI(win);
+  closeAddonWindows();
+  if (prefPaneID) {
+    try { Zotero.PreferencePanes.unregister(prefPaneID); } catch { /* already gone */ }
+    prefPaneID = null;
+  }
 
   changeTracker = null;
   stateManager = null;
   syncEngine = null;
 
   log("Plugin shutdown");
+  // The next load must not mistake this stopped instance for itself.
+  delete (Zotero as any).ZotCloud;
 }
 
 function onMainWindowLoad(win: { window: Window }) {
   try {
     log("onMainWindowLoad called");
-    setupUI(win.window);
+    // Before startup has finished, onStartup sets every window up itself.
+    if ((Zotero.ZotCloud as any)?.initPreferences) setupUI(win.window);
   } catch (err) {
     Zotero.log("[ZotCloud] onMainWindowLoad FAILED: " + String(err), "error");
   }
 }
 
-function onMainWindowUnload(_win: { window: Window }) {
-  mainWindowReady = false;
-  destroyToolbar();
+function onMainWindowUnload({ window: win }: { window: Window }) {
+  removeUI(win);
 }
 
-/** Set up all UI elements in the main window — called from onMainWindowLoad or manually */
+function removeUI(win: Window): void {
+  try {
+    windows.get(win)?.();
+  } catch (err) {
+    log(`Could not remove the UI of a window: ${err}`);
+  }
+  windows.delete(win);
+}
+
+/** Set up all UI elements in one main window */
 function setupUI(win: Window) {
-  if (mainWindowReady) return; // already set up
-  mainWindowReady = true;
+  if (windows.has(win)) return; // already set up
 
   const doc = win.document;
+  // Anything left by an earlier load that could not clean up after itself.
+  doc.querySelectorAll('[id^="zotcloud-"]').forEach(element => element.remove());
+  let removeToolbar = () => {};
+  windows.set(win, () => {
+    removeToolbar();
+    doc.querySelectorAll('[id^="zotcloud-menu-"]').forEach(element => element.remove());
+  });
 
   // --- Menu items (raw DOM, no toolkit dependency) ---
   const menuTools = doc.getElementById("menu_ToolsPopup");
@@ -252,7 +294,7 @@ function setupUI(win: Window) {
       "menuitem",
     );
     syncItem.id = "zotcloud-menu-sync";
-    syncItem.setAttribute("label", "ZotCloud - Sync Now");
+    syncItem.setAttribute("label", tr("zotcloud-menu-sync"));
     syncItem.addEventListener("command", () => syncEngine?.syncNow({ manual: true }));
     menuTools.appendChild(syncItem);
 
@@ -263,7 +305,7 @@ function setupUI(win: Window) {
       "menuitem",
     );
     progressItem.id = "zotcloud-menu-progress";
-    progressItem.setAttribute("label", "ZotCloud - Transfer Progress");
+    progressItem.setAttribute("label", tr("zotcloud-menu-progress"));
     progressItem.addEventListener("command", () => openProgressWindow());
     menuTools.appendChild(progressItem);
 
@@ -274,16 +316,21 @@ function setupUI(win: Window) {
       "menuitem",
     );
     forceSyncItem.id = "zotcloud-menu-force-sync";
-    forceSyncItem.setAttribute("label", "ZotCloud - Force Full Sync");
+    forceSyncItem.setAttribute("label", tr("zotcloud-menu-force-sync"));
     forceSyncItem.addEventListener("command", () => {
       syncEngine?.forceFullSync()
         // It may finish long after the click, so report without a popup.
         .then((summary) => {
-          transferMonitor.clearNotice("force-sync");
-          transferMonitor.record("info", summary || "Force full sync completed");
+          const outcome = actionOutcome(summary || "Force full sync completed");
+          if (outcome.ok) {
+            transferMonitor.clearNotice("force-sync");
+            transferMonitor.record("info", outcome.text);
+          } else {
+            transferMonitor.notice("force-sync", outcome.text);
+          }
         })
         .catch((err) => {
-          transferMonitor.notice("force-sync", "Force full sync failed: " + errorMessage(err));
+          transferMonitor.notice("force-sync", tr("zotcloud-force-failed", { error: errorMessage(err) }));
         });
     });
     menuTools.appendChild(forceSyncItem);
@@ -295,7 +342,7 @@ function setupUI(win: Window) {
       "menuitem",
     );
     browserItem.id = "zotcloud-menu-browser";
-    browserItem.setAttribute("label", "ZotCloud - Cloud Browser");
+    browserItem.setAttribute("label", tr("zotcloud-menu-browser"));
     browserItem.addEventListener("command", () => {
       const win = Zotero.getMainWindow();
       let browserUrl = "chrome://zotcloud/content/browser.html";
@@ -348,7 +395,7 @@ function setupUI(win: Window) {
       "menuitem",
     );
     settingsItem.id = "zotcloud-menu-settings";
-    settingsItem.setAttribute("label", "ZotCloud Settings...");
+    settingsItem.setAttribute("label", tr("zotcloud-menu-settings"));
     settingsItem.addEventListener("command", () => {
       Zotero.getMainWindow().openDialog(
         "chrome://zotcloud/content/preferences.xhtml",
@@ -362,21 +409,9 @@ function setupUI(win: Window) {
     log("Menu items registered");
   }
 
-  // Register preference pane
-  try {
-    Zotero.PreferencePanes.register({
-      pluginID: "zotcloud@sorin.hostiuc",
-      src: "chrome://zotcloud/content/preferences.xhtml",
-      label: "ZotCloud",
-    });
-    log("Preference pane registered");
-  } catch (err) {
-    Zotero.log("[ZotCloud] PreferencePanes.register failed: " + String(err), "error");
-  }
-
   // --- Toolbar badge ---
   try {
-    initToolbar(doc);
+    removeToolbar = initToolbar(win);
   } catch (err) {
     Zotero.log("[ZotCloud] initToolbar failed: " + String(err), "error");
   }
