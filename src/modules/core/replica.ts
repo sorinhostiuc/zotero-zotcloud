@@ -1,3 +1,4 @@
+import { breathe } from "../../utils/breathe";
 import { ChangeEvent, ConflictChoice, ConflictField, ConflictRecord, ConflictSide } from "./types";
 import {
   createObject, EntityRef, EntityType, Fields, findObject, fromData, isEmpty, isInternal, isSyncable, libOf,
@@ -307,10 +308,8 @@ export class Replica {
         } catch (err) {
           logError(`Could not read ${type} ${obj?.key}`, err);
         }
-        if (++count % BATCH === 0) {
-          await this.store.flush();
-          await new Promise(resolve => setTimeout(resolve, 0));
-        }
+        if (++count % BATCH === 0) await this.store.flush();
+        await breathe();
       }
     }
     await this.store.flush();
@@ -427,6 +426,7 @@ export class Replica {
     options: ApplyOptions = {},
   ): Promise<ApplyReport> {
     const report: ApplyReport = { applied: 0, failed: [] };
+    await breathe();
     const ids = this.order(incoming);
     const queued = new Set(conn ? await this.store.queuedIds(conn) : []);
     for (let i = 0; i < ids.length; i += BATCH) {
@@ -435,9 +435,9 @@ export class Replica {
         const failed = await this.exclusive(() => this.applyOne(conn, id, incoming.get(id)!, options, queued));
         if (failed) report.failed.push(`${id}: ${failed}`);
         else report.applied++;
+        await breathe();
       }
       await this.store.flush();
-      await new Promise(resolve => setTimeout(resolve, 0));
     }
     await this.exclusive(() => this.cutCycles(ids));
     await this.countConflicts();
@@ -559,6 +559,9 @@ export class Replica {
     const changed = !before || sharedForm(before) !== sharedForm(next);
     if (!changed && !edited && known && incoming.length && (obj || next.f.deleted) && !options.cloudWins) {
       if (conn && queued.has(id) && this.isWhatTheCloudHas(ref, next, incoming)) await this.store.dequeue(id, conn);
+      // Another device still shows a conflict that is settled here.
+      const theirs = options.peers && conn && !conflictsOf(next) ? incoming.filter(item => item.kind === "state") : [];
+      if (theirs.some(item => item.kind === "state" && conflictsOf(item.state))) this.store.enqueue(id, [conn!]);
       return null;
     }
 
@@ -740,6 +743,7 @@ export class Replica {
       let count = 0;
       const states = await this.store.getMany(await this.store.allIds());
       for (const [id, state] of states) {
+        await breathe();
         const ref = parseRef(id);
         if (!isSyncable(ref.type, state.f)) continue;
         if (!this.cloudHas(ref, state, cloud.get(id) || [])) {
@@ -754,7 +758,8 @@ export class Replica {
 
   private cloudHas(ref: EntityRef, state: EntityState, incoming: Incoming[]): boolean {
     const remote = mergeIncoming(undefined, incoming, ref, "");
-    if (!remote) return !!state.f.deleted;
+    // Send deletions too: another device's file about it may appear later.
+    if (!remote) return false;
     if (sharedForm(remote) === sharedForm(state)) return true;
     // Written by an old version: enough if everything it can express is equal.
     if (conflictsOf(state) || incoming.some(item => item.kind === "state")) return false;

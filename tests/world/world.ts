@@ -278,6 +278,7 @@ function machine(client: Client): any {
   const database = (db: any) => ({
     async queryAsync(sql: string, params: any = []) {
       client.alive();
+      await client.giveWay?.();
       const values = (Array.isArray(params) ? params : [params]).map((v: any) => typeof v === "boolean" ? Number(v) : v);
       const statement = db.prepare(sql);
       return /^\s*(SELECT|PRAGMA)/i.test(sql) ? statement.all(...values) : (statement.run(...values), undefined);
@@ -407,6 +408,9 @@ export class Client {
   newKey(): string {
     return `${this.name}${(++this.keys).toString(36).toUpperCase().padStart(7, "0")}`;
   }
+
+  /** Set to let the event loop turn during a query, as in Zotero. */
+  giveWay?: () => Promise<void>;
 
   item(key: string, libraryID = 1): any {
     for (const item of this.items.values()) if (item.key === key && item.libraryID === libraryID) return item;

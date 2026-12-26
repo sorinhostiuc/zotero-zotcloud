@@ -1,3 +1,4 @@
+import { breathe } from "../../utils/breathe";
 import { ChangeEvent, CloudManifest, FileMetadata } from "./types";
 import { EntityRef, EntityType, Fields, fromData, isSyncable, libOf, libraryIDOf, OBJECT_KEY, parseRef, refId, toData } from "./entity";
 import { MANIFEST_PATH } from "./attachment-manifest";
@@ -101,7 +102,9 @@ export class CloudLog {
   }
 
   private async readJSON(remote: Remote, path: string): Promise<any> {
-    return this.parse(path, await remote.provider.download(path));
+    const data = await remote.provider.download(path);
+    await breathe();
+    return this.parse(path, data);
   }
 
   private parse(path: string, data: ArrayBuffer): any {
@@ -365,6 +368,7 @@ export class CloudLog {
         const deleted = meta.hasDeleted
           ? await this.readEvents(remote, `${remote.folder}/snapshots/${base}.deleted`, cache) : [];
         for (const event of [...events, ...deleted]) {
+          await breathe();
           if (current && event?.sync) { addState(event, owner, meta.vectorClock || {}); continue; }
           const id = this.idOf(event);
           if (id && !baselines.has(id) && !repeated(name, id)) {
@@ -400,6 +404,7 @@ export class CloudLog {
       if (failed.has(file)) continue;
       files.push(mark(file));
       for (const event of cache.get(file.path)!) {
+        await breathe();
         raise(file.device, event?.vectorClock?.[file.device]);
         if (event?.sync) addState(event, file.device, event.vectorClock || {});
         else if (this.idOf(event) && !repeated(mark(file), this.idOf(event)!)) {
@@ -416,6 +421,7 @@ export class CloudLog {
     const incoming = new Map(states);
     for (const [id, baseline] of baselines) if (!incoming.has(id)) incoming.set(id, [{ kind: "baseline", ...baseline }]);
     for (const event of causalOrder([...old.values()])) {
+      await breathe();
       const id = this.idOf(event)!;
       const list = incoming.get(id) || [];
       const counter = Number(event.vectorClock?.[event.deviceId]) || 0;
@@ -604,7 +610,11 @@ export class CloudLog {
     for (const [extension, entries] of Object.entries(kinds)) {
       for (let i = 0; i < entries.length; i += EVENTS_PER_FILE) {
         const part = entries.slice(i, i + EVENTS_PER_FILE);
-        const events = part.map(({ id, state }) => this.toEvent(id, state, clock, gone.has(id) ? "delete" : undefined));
+        const events: ChangeEvent[] = [];
+        for (const { id, state } of part) {
+          await breathe();
+          events.push(this.toEvent(id, state, clock, gone.has(id) ? "delete" : undefined));
+        }
         const name = `${await this.nextFileTime(remote)}-${Math.random().toString(36).slice(2, 8)}.${extension}`;
         await remote.provider.upload(`${dir}/${name}`, JSON.stringify(events));
         await this.store.published(remote.key, part);
@@ -656,7 +666,7 @@ export class CloudLog {
       return !!state.f.itemType && (!state.f.parentKey || isLive(`u/item/${state.f.parentKey}`, depth + 1));
     };
     const live: string[] = [], rest: string[] = [], events: ChangeEvent[] = [];
-    let itemCount = 0, collectionCount = 0, done = 0;
+    let itemCount = 0, collectionCount = 0;
     for (const [id, state] of states) {
       const { lib, type } = parseRef(id);
       if (lib !== "u" || !isSyncable(type, state.f)) continue;
@@ -666,7 +676,7 @@ export class CloudLog {
       const event = this.toEvent(id, state, clock, visible ? "add" : undefined);
       if (visible || event.type === "delete") events.push(event); // see kindOf()
       (visible ? live : rest).push(JSON.stringify(event));
-      if (++done % 200 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+      await breathe();
     }
 
     const time = await this.nextFileTime(remote);

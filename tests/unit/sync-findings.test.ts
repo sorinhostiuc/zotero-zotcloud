@@ -173,17 +173,22 @@ describe("edits and deletions", () => {
     for (let i = 0; i < 150; i++) await newItem(a, "book", book(`T${i}`));
     await sync(a);
     b.use();
-    const running = b.app.engine.syncNow({ manual: true });
-    const own: string[] = [];
-    while (own.length < 20) {
-      // While the first remote items are being saved, not between two requests.
-      do await Promise.resolve(); while (b.items.size === own.length && own.length === 0);
-      const item = new b.zotero.Item("book");
-      item.setField("title", "mine");
-      await item.saveTx();
-      own.push(item.key);
-    }
-    await running;
+    // The user adds an item right after each of the first remote ones is saved.
+    const own: string[] = [], saving: Promise<void>[] = [], { prototype } = b.zotero.Item, save = prototype.saveTx;
+    prototype.saveTx = async function (...args: any[]) {
+      const result = await save.apply(this, args);
+      if (own.length < 20) {
+        const item = new b.zotero.Item("book");
+        item.setField("title", "mine");
+        own.push("");
+        const n = own.length - 1;
+        saving.push(save.call(item).then(() => { own[n] = item.key; }));
+      }
+      return result;
+    };
+    await b.app.engine.syncNow({ manual: true });
+    await Promise.all(saving);
+    expect(own).toHaveLength(20);
     await sync(b);
     const sent = cloud.names(`${F}/changelog/dev-B`).flatMap(name => cloud.json(`${F}/changelog/dev-B/${name}`)).map((e: any) => e.entityKey);
     expect([...new Set(sent)].sort()).toEqual(own.sort());

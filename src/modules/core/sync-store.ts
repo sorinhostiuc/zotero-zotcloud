@@ -1,3 +1,4 @@
+import { breathe } from "../../utils/breathe";
 import { EntityState } from "./conflict-resolver";
 import { query, transaction } from "./store";
 import { ConflictRecord } from "./types";
@@ -138,7 +139,12 @@ export class SyncStore {
     const rows = await query(
       `SELECT e.id AS id, e.rev AS rev, e.data AS data FROM outbox o
        JOIN entity e ON e.id = o.id WHERE o.conn = ? ORDER BY e.rev`, [conn]);
-    return rows.map(row => ({ id: row.id, rev: row.rev, state: JSON.parse(row.data) }));
+    const pending: PendingEntity[] = [];
+    for (const row of rows) {
+      await breathe();
+      pending.push({ id: row.id, rev: row.rev, state: JSON.parse(row.data) });
+    }
+    return pending;
   }
 
   /** Published. Entities changed again in the meantime stay queued. */
