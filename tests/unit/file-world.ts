@@ -175,7 +175,7 @@ export async function createClient(cloud: Cloud, id: string, previous?: Client):
 
   const under = (directory: string) => [...disk.keys()].filter(p => p.startsWith(`${directory}/`));
   const zotero: any = {
-    Prefs: { get: (k: string) => prefs.get(k), set: (k: string, v: any) => { alive(); prefs.set(k, v); } },
+    Prefs: { get: (k: string) => prefs.get(k), set: (k: string, v: any) => { alive(); prefs.set(k, v); }, clear: (k: string) => { alive(); prefs.delete(k); } },
     debug() {}, logError() {}, version: "10.0", isWin: false,
     Libraries: { userLibraryID: 1 },
     DataDirectory: { dir: "/data" },

@@ -7,6 +7,7 @@ import { initPreferences } from "./modules/ui/preferences";
 import { transferMonitor } from "./modules/core/transfer-monitor";
 import { openWebDAVFolder } from "./modules/ui/browser-connection";
 import { initProgressWindow, openProgressWindow, closeProgressWindow } from "./modules/ui/progress-window";
+import { closeConflictsWindow, initConflictsWindow, openConflictsWindow } from "./modules/ui/conflicts-window";
 import { CloudProvider } from "./modules/providers/provider";
 import { runMigrations } from "./modules/utils/migration";
 import {
@@ -19,7 +20,7 @@ import { createProvider, isWebDAVProvider, ProviderType } from "./modules/provid
 import { connectionNotice, disposeCredentials, unlockStore } from "./modules/core/credentials";
 import { log, logError } from "./modules/utils/logger";
 import { errorMessage } from "./modules/utils/transfer";
-import { getPref, takeNewlyDefaultedOptions } from "./modules/utils/prefs";
+import { getPref, settleAttachmentLimit, takeNewlyDefaultedOptions } from "./modules/utils/prefs";
 import { closeAddonWindows } from "./modules/utils/lifecycle";
 import { tr } from "./modules/utils/l10n";
 import { initBrowserPage } from "./modules/ui/browser-page";
@@ -77,6 +78,7 @@ async function onStartup() {
     (Zotero.ZotCloud as any).initPreferences = initPreferences;
     (Zotero.ZotCloud as any).transferMonitor = transferMonitor;
     (Zotero.ZotCloud as any).initProgressWindow = initProgressWindow;
+    (Zotero.ZotCloud as any).initConflictsWindow = initConflictsWindow;
     (Zotero.ZotCloud as any).tr = tr;
     (Zotero.ZotCloud as any).initBrowserPage = initBrowserPage;
     // Before restoring: a new connection made later must not count.
@@ -113,6 +115,7 @@ async function onStartup() {
 /** Things the user should know, said in the indicator only. */
 function announceSettings(): void {
   const connected = SyncEngine.loadConnectionConfigs().length > 0;
+  settleAttachmentLimit(connected);
   const defaulted = takeNewlyDefaultedOptions(connected);
   if (defaulted.length) {
     const options = defaulted.map(name => tr(`zotcloud-option-${name}`)).join(", ");
@@ -244,6 +247,7 @@ function onShutdown() {
   disposeCredentials();
   transferMonitor.dispose();
   closeProgressWindow();
+  closeConflictsWindow();
   changeTracker?.unregister();
   for (const win of Array.from(windows.keys())) removeUI(win);
   closeAddonWindows();
@@ -326,6 +330,16 @@ function setupUI(win: Window) {
     progressItem.setAttribute("label", tr("zotcloud-menu-progress"));
     progressItem.addEventListener("command", () => openProgressWindow());
     menuTools.appendChild(progressItem);
+
+    const conflictsItem = doc.createElementNS(
+      "http://www.mozilla.org/keymaster/gatekeeper/there.is" +
+        ".only.xul",
+      "menuitem",
+    );
+    conflictsItem.id = "zotcloud-menu-conflicts";
+    conflictsItem.setAttribute("label", tr("zotcloud-menu-conflicts"));
+    conflictsItem.addEventListener("command", () => openConflictsWindow());
+    menuTools.appendChild(conflictsItem);
 
     // Force Full Sync
     const forceSyncItem = doc.createElementNS(

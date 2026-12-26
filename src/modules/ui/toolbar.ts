@@ -2,7 +2,9 @@ import { StateManager } from "../core/state-manager";
 import { SyncEngine } from "../core/sync-engine";
 import { transferMonitor } from "../core/transfer-monitor";
 import { tr } from "../utils/l10n";
+import { logError } from "../utils/logger";
 import { openProgressWindow } from "./progress-window";
+import { openConflictCount, openConflictsWindow } from "./conflicts-window";
 
 /**
  * Toolbar sync status badge.
@@ -30,10 +32,25 @@ export function initToolbar(win: Window): () => void {
   refresh();
   const timer = setInterval(refresh, REFRESH_MS);
   const unsubscribe = transferMonitor.subscribe(refresh);
+  const count = () => {
+    openConflictCount().then((found) => {
+      for (const element of Array.from(doc.querySelectorAll<HTMLElement>(".zotcloud-conflicts"))) {
+        set(element, "hidden", found === 0);
+        if (!found) continue;
+        const label = tr("zotcloud-toolbar-conflicts", { count: found });
+        set(element, "textContent", `\u21c4 ${found}`);
+        set(element, "title", label);
+        element.setAttribute("aria-label", label);
+      }
+    }).catch(err => logError("Could not count conflicts", err));
+  };
+  count();
+  const countTimer = setInterval(count, 3000);
 
   return () => {
     clearInterval(timer);
     unsubscribe();
+    clearInterval(countTimer);
     for (const container of Array.from(doc.querySelectorAll(`#${CONTAINER_ID}`))) {
       container.remove();
     }
@@ -90,9 +107,17 @@ function addBadge(doc: Document, toolbar: Element): void {
   details.setAttribute("aria-label", tr("zotcloud-toolbar-details"));
   details.addEventListener("click", () => openProgressWindow());
 
+  // Only a count; the list opens when this is clicked.
+  const conflicts = part(doc, "button", "zotcloud-conflicts",
+    "flex-shrink:0;margin-left:4px;padding:2px 8px;border:1px solid #ba7517;border-radius:6px;" +
+    "background:#faeeda;color:#854f0b;cursor:pointer;");
+  conflicts.hidden = true;
+  conflicts.addEventListener("click", () => openConflictsWindow());
+
   const container = part(doc, "div", CONTAINER_ID, "display:flex;align-items:center;flex-shrink:0;");
   container.appendChild(badge);
   container.appendChild(details);
+  container.appendChild(conflicts);
   // Before the search field: at the end it is cut off when the window is narrow.
   const search = toolbar.querySelector("#zotero-tb-search-spinner, .zotero-tb-search-spinner");
   if (search?.parentNode === toolbar) toolbar.insertBefore(container, search);

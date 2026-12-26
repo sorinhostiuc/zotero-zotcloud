@@ -7,7 +7,8 @@ import { describe, expect, it, vi } from "vitest";
 import { deterministicZip } from "../../scripts/deterministic-zip.mjs";
 import { initToolbar } from "../../src/modules/ui/toolbar";
 import { localizeForm, tr } from "../../src/modules/utils/l10n";
-import { log } from "../../src/modules/utils/logger";
+import { log, logError } from "../../src/modules/utils/logger";
+import { TransferCancelledError } from "../../src/modules/core/transfer-monitor";
 
 const root = join(__dirname, "../..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -94,4 +95,11 @@ describe("packaging", () => {
     expect(readFileSync(join(dir, "1.zip")).equals(readFileSync(join(dir, "2.zip")))).toBe(true);
     expect(execFileSync("unzip", ["-p", join(dir, "1.zip"), "sub/a.txt"]).toString()).toBe("aaaa".repeat(100));
   });
+});
+
+it("a cancelled request is not reported as an error (F-09)", () => {
+  const Z = (globalThis as any).Zotero;
+  Z.log.mockClear();
+  logError("Attachment upload failed", new TransferCancelledError());
+  expect(Z.log).not.toHaveBeenCalled();
 });

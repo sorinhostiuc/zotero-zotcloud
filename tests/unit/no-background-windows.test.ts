@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 const ALLOWED: Record<string, string> = {
   "hooks.ts": "menu commands: settings and cloud browser",
   "modules/ui/progress-window.ts": "menu item / toolbar button",
-  "modules/ui/conflict-dialog.ts": "currently unused; must stay user-initiated",
+  "modules/ui/conflicts-window.ts": "menu item / toolbar count",
   "modules/ui/preferences.ts": "settings pane",
   "modules/providers/oauth-helper.ts": "sign-in, reached only with { interactive: true }",
 };
@@ -27,6 +27,11 @@ describe("background work opens no windows", () => {
   it("nothing uses Zotero's popup progress window", () => {
     const users = files.filter(file => /ProgressWindow\(\{/.test(readFileSync(join(root, file), "utf8")));
     expect(users).toEqual([]);
+  });
+
+  it("only menu commands and the toolbar open the conflicts window", () => {
+    const users = files.filter(file => /openConflictsWindow\b/.test(readFileSync(join(root, file), "utf8")));
+    expect(users.sort()).toEqual(["hooks.ts", "modules/ui/conflicts-window.ts", "modules/ui/toolbar.ts"]);
   });
 
   it("only the settings pane signs in interactively", () => {

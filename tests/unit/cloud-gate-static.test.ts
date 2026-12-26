@@ -133,6 +133,23 @@ describe("no way around the gate", () => {
     expect(engine.match(/this\.connections\.push\(/g)).toHaveLength(1);
   });
 
+  it("the interface reaches a cloud folder only through the engine's connections", () => {
+    // Files of the interface that know providers at all. A new one has to be looked at first.
+    const knows = sources.filter(f => /^src\/modules\/ui\//.test(f)).filter(f => /providers\/|\bcreateProvider\b/.test(read(f)));
+    expect(knows.sort()).toEqual(["browser-connection", "encryption-settings", "preferences"].map(n => `src/modules/ui/${n}.ts`));
+    const scripts = list("addon", /\.(html|xhtml|js)$/);
+    expect(scripts).toContain("addon/chrome/content/browser-main.js");
+    expect(scripts).toContain("addon/chrome/content/conflicts-window.js");
+    for (const file of scripts) {
+      const code = read(file).replace(/^\s*\/\/.*$/gm, "");
+      expect(code, file).not.toMatch(/createProvider|new \w*Provider\(|\.sealWith\b/);
+      // Whatever holds a provider there got it from a connection, or from the gate made for the form.
+      for (const [, value] of code.matchAll(/\b\w*[pP]rovider = ([^\n]+)/g)) {
+        expect(value, file).toMatch(/^(null;|conn\.provider;|await Zotero\.ZotCloud\.openWebDAVFolder\(\{)/);
+      }
+    }
+  });
+
   it("the gate does not hand its provider out", () => {
     const gate = read("src/modules/providers/cloud-gate.ts");
     expect(gate).not.toMatch(/return this\.#inner;|=> this\.#inner[;,)]/);
@@ -170,7 +187,7 @@ describe("no way around the gate", () => {
 });
 
 it("what the Cloud Browser calls on the add-on is there", () => {
-  const called = [...read("addon/chrome/content/browser.html").matchAll(/Zotero\.ZotCloud\.(\w+)\(/g)].map(m => m[1]);
+  const called = [...read("addon/chrome/content/browser-main.js").matchAll(/Zotero\.ZotCloud\.(\w+)\(/g)].map(m => m[1]);
   expect(called).toContain("openWebDAVFolder");
   for (const name of called) expect(read("src/hooks.ts")).toMatch(new RegExp(`\\.${name} = `));
 });

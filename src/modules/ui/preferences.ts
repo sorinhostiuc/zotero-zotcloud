@@ -21,6 +21,7 @@ import { transferMonitor } from "../core/transfer-monitor";
 import { say } from "../crypto/messages";
 import { confirmPlan, ConfirmPlan } from "./confirm-plan";
 import { encryptionForm, encryptionStatus } from "./encryption-settings";
+import { appendFileActions, prepareDelete, preparePush } from "./file-actions";
 import { actionOutcome } from "./outcome";
 
 /** Connections being set up, across settings windows: blocks a double Connect. */
@@ -110,20 +111,6 @@ function buildPlan(
     groups: groups.filter(group => group.names.length > 0),
     irreversible: tr(`zotcloud-confirm-${kind}-irreversible`),
   };
-}
-
-function pushGroups(plan: PushPlan): ConfirmPlan["groups"] {
-  return [
-    { title: tr("zotcloud-plan-items-replaced"), names: plan.replaces.itemsOnlyInCloud },
-    { title: tr("zotcloud-plan-files-kept"), names: plan.attachmentsOnlyInCloud.map(f => f.name) },
-  ];
-}
-
-function deleteGroups(plan: RemovalPlan): ConfirmPlan["groups"] {
-  return [
-    { title: tr("zotcloud-plan-removed"), names: plan.connections.flatMap(c => c.remove) },
-    { title: tr("zotcloud-plan-foreign"), names: plan.connections.flatMap(c => c.foreign) },
-  ];
 }
 
 // --- Helpers ---
@@ -1380,27 +1367,26 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
   const push = tr("zotcloud-actions-push");
   const pushBtn = styledButton(doc, push, true);
   pushBtn.id = "zotcloud-push";
-  pushBtn.addEventListener("click", async () => {
-    let plan: PushPlan | null = null;
-    pushBtn.disabled = true;
-    syncStatus.style.color = "#6b6b6b";
-    syncStatus.textContent = tr("zotcloud-plan-checking");
-    try {
-      plan = await syncEngine.planPush();
-      if (plan.blockers.length) throw new Error(plan.blockers.join("\n"));
+  const pushNow = async () => {
+    let run: (() => Promise<string>) | null = () => syncEngine.pushToCloud();
+    if (connections().length > 0) {
+      pushBtn.disabled = true;
+      syncStatus.style.color = "#6b6b6b";
+      syncStatus.textContent = tr("zotcloud-plan-checking");
+      try {
+        run = await preparePush(doc, syncEngine, buildPlan("push", connections()));
+      } catch (err) {
+        syncStatus.style.color = "#a32d2d";
+        syncStatus.textContent = "\u2717 " + ((err as { message?: string })?.message || String(err));
+        return;
+      } finally {
+        pushBtn.disabled = false;
+      }
       syncStatus.textContent = "";
-      if (!await confirmPlan(doc, buildPlan("push", connections(), pushGroups(plan)))) return;
-    } catch (err) {
-      syncStatus.style.color = "#a32d2d";
-      syncStatus.textContent = "\u2717 " + ((err as { message?: string })?.message || String(err));
-      return;
-    } finally {
-      pushBtn.disabled = false;
     }
-    const approved = plan;
-    await runSyncAction(pushBtn, push, tr("zotcloud-actions-pushing"),
-      () => syncEngine.pushToCloud({ plan: approved }));
-  });
+    if (run) await runSyncAction(pushBtn, push, tr("zotcloud-actions-pushing"), run);
+  };
+  pushBtn.addEventListener("click", pushNow);
 
   // Pull from cloud button
   const pull = tr("zotcloud-actions-pull");
@@ -1433,30 +1419,35 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
   exportStatus.setAttribute("role", "status");
 
   const deleteLabel = tr("zotcloud-settings-delete-cloud");
-  const deleteBtn = dangerButton(doc, deleteLabel, async () => {
+  const deleteNow = async () => {
     const all = syncEngine.getConnections();
     if (all.length === 0) return;
+    const failed = (text: string) => {
+      deleteBtn.textContent = tr("zotcloud-action-failed");
+      deleteBtn.disabled = false;
+      syncStatus.style.color = "#a32d2d";
+      syncStatus.textContent = "\u2717 " + text;
+    };
     deleteBtn.disabled = true;
     syncStatus.textContent = "";
     try {
-      const plan = await syncEngine.planDeleteCloudData();
-      if (plan.blockers.length) throw new Error(plan.blockers.join("\n"));
-      if (!await confirmPlan(doc, buildPlan("delete", all, deleteGroups(plan)))) {
+      const run = await prepareDelete(doc, syncEngine, buildPlan("delete", all));
+      if (!run) {
         deleteBtn.disabled = false;
         return;
       }
       deleteBtn.textContent = tr("zotcloud-actions-deleting");
-      await syncEngine.deleteAllCloudData(plan);
+      const summary = await run();
+      const outcome = summary ? actionOutcome(summary) : null;
+      if (outcome && !outcome.ok) return failed(outcome.text);
       deleteBtn.textContent = tr("zotcloud-actions-deleted");
       setTimeout(() => { deleteBtn.textContent = deleteLabel; deleteBtn.disabled = false; }, 2000);
     } catch (err) {
-      deleteBtn.textContent = tr("zotcloud-action-failed");
-      deleteBtn.disabled = false;
-      syncStatus.style.color = "#a32d2d";
-      syncStatus.textContent = "\u2717 " + ((err as { message?: string })?.message || String(err));
+      failed((err as { message?: string })?.message || String(err));
       logError("Delete cloud data failed", err);
     }
-  });
+  };
+  const deleteBtn = dangerButton(doc, deleteLabel, deleteNow);
   deleteBtn.id = "zotcloud-delete";
 
   const exportBtn = styledButton(doc, tr("zotcloud-settings-export-log"), false);
@@ -1489,6 +1480,11 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
   dangerActions.appendChild(exportBtn);
   section.appendChild(dangerActions);
   section.appendChild(exportStatus);
+  // Above the danger zone, next to the sync actions it repeats.
+  const files = el(doc, "div");
+  section.insertBefore(files, dangerTitle);
+  appendFileActions(files, doc, syncEngine, label => styledButton(doc, label, false),
+    { push: pushNow, delete: deleteNow });
   root.appendChild(section);
 }
 

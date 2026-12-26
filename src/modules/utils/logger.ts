@@ -9,6 +9,11 @@ export function log(message: string, ...args: any[]) {
 }
 
 export function logError(message: string, error?: unknown) {
+  // A cancelled request is what was asked for, not a fault.
+  if (error instanceof Error && error.name === "TransferCancelledError") {
+    log(`${message}: cancelled`);
+    return;
+  }
   Zotero.log(`${PREFIX} ERROR: ${message}`, "error");
   if (error instanceof Error) {
     Zotero.log(`${PREFIX} ${error.stack || error.message}`, "error");

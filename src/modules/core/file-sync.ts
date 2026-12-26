@@ -7,6 +7,7 @@ import { activeLibraryItems } from "./snapshot";
 import { query } from "./store";
 import { TransferCancelledError, transferMonitor } from "./transfer-monitor";
 import { getPref } from "../utils/prefs";
+import { tr } from "../utils/l10n";
 import { errorMessage } from "../utils/transfer";
 import { log, logError } from "../utils/logger";
 
@@ -405,8 +406,7 @@ export async function recoverMissingFiles(
 export async function showFileConflicts(): Promise<void> {
   const count = (await FileState.conflicts()).length;
   if (count) {
-    transferMonitor.notice("file-conflicts",
-      `${count} file(s) were changed here and on another device: this computer keeps its version, the other one is in the cloud`);
+    transferMonitor.notice("file-conflicts", tr("zotcloud-notice-file-conflicts", { count }));
   } else transferMonitor.clearNotice("file-conflicts");
 }
 

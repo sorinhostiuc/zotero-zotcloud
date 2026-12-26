@@ -232,18 +232,3 @@ export interface ConflictRecord {
 }
 
 export type ConflictChoice = "local" | "remote" | "both";
-
-/** Only for ui/conflict-dialog.ts, which is not connected to anything yet. */
-export interface SyncConflict {
-  entityKey: string;
-  entityType: string;
-  fieldName: string;
-  localValue: any;
-  remoteValue: any;
-  localDeviceId: string;
-  remoteDeviceId: string;
-  localTimestamp: number;
-  remoteTimestamp: number;
-}
-
-export type ConflictResolution = "keep-local" | "keep-remote" | "keep-both";

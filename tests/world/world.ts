@@ -309,7 +309,7 @@ function machine(client: Client): any {
     Item, Collection,
     version: "7.0.32",
     log: (text: string) => { client.output.push(text); }, debug() {},
-    Prefs: { get: (name: string) => client.prefs.get(name), set: (name: string, value: any) => client.prefs.set(name, value) },
+    Prefs: { get: (name: string) => client.prefs.get(name), set: (name: string, value: any) => client.prefs.set(name, value), clear: (name: string) => client.prefs.delete(name) },
     DataDirectory: { dir: "/data" },
     DBConnection: class { constructor() { return database(client.syncDB) as any; } },
     DB: database(client.zoteroDB),
