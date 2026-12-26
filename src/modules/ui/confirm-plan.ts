@@ -31,7 +31,7 @@ export function confirmPlan(doc: Document, plan: ConfirmPlan): Promise<boolean> 
 
   const dialog = make("dialog",
     "width:min(460px,90%);max-height:90%;padding:16px 18px;border:1px solid #8a8a85;border-radius:8px;" +
-    "background:#ffffff;color:#1a1a1a;font-size:12px;line-height:1.5;overflow-y:auto;") as HTMLDialogElement;
+    "background:#ffffff;color:#1a1a1a;font:12px/1.5 system-ui,sans-serif;overflow-y:auto;") as HTMLDialogElement;
   dialog.id = "zotcloud-confirm";
   dialog.setAttribute("role", "alertdialog");
   dialog.setAttribute("aria-labelledby", "zotcloud-confirm-title");
@@ -61,7 +61,7 @@ export function confirmPlan(doc: Document, plan: ConfirmPlan): Promise<boolean> 
 
   const buttons = make("div", "display:flex;gap:8px;justify-content:flex-end;margin-top:14px;");
   const buttonStyle = "font-size:12px;padding:5px 14px;border-radius:4px;cursor:pointer;background:#ffffff;";
-  const cancel = make("button", buttonStyle + "border:1px solid #6b6b6b;color:#1a1a1a;",
+  const cancel = make("button", buttonStyle + "border:1px solid #6b6b6b;color:#1a1a1a;outline:2px solid #378add;outline-offset:1px;",
     tr("zotcloud-confirm-cancel"));
   cancel.id = "zotcloud-confirm-cancel";
   cancel.setAttribute("autofocus", "autofocus");
