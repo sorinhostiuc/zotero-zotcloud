@@ -1,7 +1,7 @@
 {
   "name": "zotero-zotcloud",
   "type": "module",
-  "version": "0.1.12-rc.1",
+  "version": "0.1.12-rc.2",
   "description": "Sync your Zotero library to cloud storage providers (Google Drive, Dropbox, pCloud, WebDAV)",
   "config": {
     "addonName": "ZotCloud",
