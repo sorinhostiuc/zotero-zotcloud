@@ -18,6 +18,7 @@ async function engine() {
   const provider = {
     getName: () => "t",
     download: vi.fn(async (): Promise<ArrayBuffer> => { throw new Error("File not found: manifest"); }),
+    list: vi.fn(async () => []),
     mkdir: vi.fn(),
   };
   e.addProvider("webdav", provider, "/ZotCloud");

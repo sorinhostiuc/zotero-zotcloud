@@ -47,7 +47,7 @@ describe("connection form", () => {
     tick();
     type("zotcloud-passphrase", PASS);
     type("zotcloud-passphrase-again", PASS);
-    expect(await made.prepare(cloud.provider(), "webdav", F)).toEqual({ folder: F, warning: "" });
+    expect(await made.prepare(cloud.provider(), "webdav", F)).toMatchObject({ folder: F, encrypted: true, warning: "" });
     expect(folderRecord("webdav")!.state).toBe("encrypted");
     expect(input("zotcloud-passphrase").value + input("zotcloud-passphrase-again").value).toBe("");
   });
@@ -79,8 +79,31 @@ describe("connection form", () => {
     profile.logins.broken = true;
     const made = form({ ownFolder: F, ticked: true });
     type("zotcloud-passphrase", PASS); type("zotcloud-passphrase-again", PASS);
-    expect(await made.prepare(cloud.provider(), "dropbox", F)).toEqual({ folder: `${F}-encrypted`, warning: "zotcloud-enc-session-only" });
+    expect(await made.prepare(cloud.provider(), "dropbox", F)).toMatchObject({ folder: `${F}-encrypted`, encrypted: true, warning: "zotcloud-enc-session-only" });
     expect(JSON.stringify([...profile.prefs])).not.toContain("cuvinte");
+  });
+});
+
+describe("a connection that fails after its folder was prepared", () => {
+  it.each([true, false])("leaves the former decision as it was (encrypted: %s)", async (encrypted) => {
+    const before = form();
+    if (encrypted) { tick(); type("zotcloud-passphrase", PASS); type("zotcloud-passphrase-again", PASS); }
+    await before.prepare(cloud.provider(), "webdav", F);
+    const [prefs, logins] = [new Map(profile.prefs), profile.logins.all().map((l: any) => l.password)];
+    document.body.textContent = "";
+    const next = form({ ticked: true });
+    type("zotcloud-passphrase", "cu totul alta fraza de acces"); type("zotcloud-passphrase-again", "cu totul alta fraza de acces");
+    const { undo } = await next.prepare(cloud.provider(), "webdav", "/New");
+    expect(folderRecord("webdav")).toMatchObject({ folder: "/New" });
+    await undo();
+    expect(profile.prefs).toEqual(prefs);
+    expect(profile.logins.all().map((l: any) => l.password)).toEqual(logins);
+    await gated(cloud.provider(), "webdav", F).upload(`${F}/x`, "ok");
+  });
+  it("spaces around the folder name are not part of it", async () => {
+    const made = form();
+    const { folder, encrypted } = await made.prepare(cloud.provider(), "webdav", " /ZotCloud ");
+    expect([folder, encrypted]).toEqual([F, false]);
   });
 });
 

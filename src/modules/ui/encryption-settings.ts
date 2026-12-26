@@ -6,11 +6,12 @@ import { STILL_LOCKED, unlockStore } from "../core/credentials";
 import { EncryptionError, PassphraseError } from "../crypto/errors";
 import {
   awaitsDecision, continueUnencrypted, createEncryptedFolder, enterPassphrase, folderRecord, inspectFolder,
-  joinEncryptedFolder, unlockFolder, usePlainFolder,
+  joinEncryptedFolder, rememberFolder, unlockFolder, usePlainFolder,
 } from "../crypto/folder";
 import { say } from "../crypto/messages";
 import type { CloudGate } from "../providers/cloud-gate";
 import type { CloudProvider } from "../providers/provider";
+import { normalizeCloudFolder } from "../utils/remote-path";
 import { errorMessage } from "../utils/transfer";
 
 const SMALL = "font-size:11px;line-height:1.4;margin-bottom:8px;";
@@ -50,9 +51,18 @@ export interface EncryptionForm {
   element: HTMLElement;
   /**
    * After signing in and before the connection is added: create, join or refuse
-   * the folder. Returns the folder to use, and a warning to show, if any.
+   * the folder. If the connection fails afterwards, undo() puts back what was
+   * decided for the former one.
    */
-  prepare(provider: CloudProvider, key: string, cloudFolder: string): Promise<{ folder: string; warning: string }>;
+  prepare(provider: CloudProvider, key: string, cloudFolder: string): Promise<PreparedFolder>;
+}
+
+export interface PreparedFolder {
+  folder: string;
+  encrypted: boolean;
+  /** To be shown, if any. */
+  warning: string;
+  undo(): Promise<void>;
 }
 
 /** `ownFolder`: for forms without a folder field of their own (OAuth). */
@@ -82,7 +92,7 @@ export function encryptionForm(doc: Document, options: { ownFolder?: string; tic
   return {
     element,
     async prepare(provider, key, cloudFolder) {
-      const folder = box.checked && folderInput ? folderInput.value : cloudFolder;
+      const folder = normalizeCloudFolder(box.checked && folderInput ? folderInput.value : cloudFolder);
       if (!box.checked) {
         if (await inspectFolder(provider, folder) === "encrypted") {
           box.checked = true;
@@ -90,17 +100,19 @@ export function encryptionForm(doc: Document, options: { ownFolder?: string; tic
           show();
           throw new PassphraseError(say("zotcloud-enc-needs-passphrase"));
         }
+        const undo = await rememberFolder(key);
         await usePlainFolder(provider, key, folder);
-        return { folder, warning: "" };
+        return { folder, encrypted: false, warning: "", undo };
       }
       if (await unlockStore() === "cancelled") throw new PassphraseError(STILL_LOCKED);
       const kind = await inspectFolder(provider, folder);
       if (kind === "data") throw new EncryptionError(say("zotcloud-enc-folder-not-empty"));
+      const undo = await rememberFolder(key);
       const saved = kind === "encrypted"
         ? await joinEncryptedFolder(provider, key, folder, passphrase.value)
         : await createEncryptedFolder(provider, key, folder, passphrase.value, again.value);
       passphrase.value = again.value = "";
-      return { folder, warning: saved ? "" : say("zotcloud-enc-session-only") };
+      return { folder, encrypted: true, warning: saved ? "" : say("zotcloud-enc-session-only"), undo };
     },
   };
 }
@@ -138,10 +150,11 @@ export function encryptionStatus(
   if (record?.state === "closed") problem.textContent = say("zotcloud-enc-closed");
   if (!conn.provider.encrypted || record?.state !== "encrypted") return element;
 
-  if (conn.provider.rollbackSeen) {
-    problem.textContent = say("zotcloud-enc-rollback", { path: conn.provider.rollbackSeen });
+  const shown = conn.provider.olderVersions;
+  if (shown.length) {
+    problem.textContent = say("zotcloud-enc-rollback", { path: shown.map(v => v.path).join(", ") });
     button(element, "zotcloud-enc-accept", async () => {
-      await conn.provider.acceptCurrentVersions();
+      await conn.provider.acceptCurrentVersions(shown);
       actions.changed();
     });
   }

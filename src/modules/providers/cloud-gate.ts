@@ -9,9 +9,10 @@
  */
 import type { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { transferMonitor, TransferCancelledError } from "../core/transfer-monitor";
-import { EncryptionError, PassphraseError, RollbackError } from "../crypto/errors";
+import { EncryptedDataError, EncryptionError, PassphraseError, RollbackError } from "../crypto/errors";
 import {
-  awaitsDecision, checkHeader, FolderRecord, folderRecord, forgetFolder, SeenVersions, unlockFolder,
+  awaitsDecision, checkHeader, decidedFor, FolderRecord, folderRecord, forgetFolder, isOwnFile, plainName, SeenVersions,
+  unlockFolder,
 } from "../crypto/folder";
 import {
   contentSize, FolderKeys, HEADER_NAME, openBytes, openName, openObject, sealBytes, sealName, sealObject, storedSize,
@@ -38,23 +39,31 @@ export type WireProvider = CloudProvider & {
 /** How long the header of a folder is trusted to be as it was last seen. */
 const HEADER_TTL_MS = 5 * 60000;
 const MAX_WRITE_ATTEMPTS = 5;
+/** An answer older than one before may be a copy that is brought up to date a moment later. */
+const STALE_WAIT_MS = 1500;
+
+/** A list that came back older than before. */
+export interface OlderVersion { path: string; sequence: number }
 
 /** Lists that every device rewrites in place: an old copy of these must be noticed. */
 const isRewritten = (path: string) => /(^|\/)_?manifest\.json$/.test(path);
 
 export class CloudGate implements CloudProvider {
   readonly #inner: WireProvider;
-  readonly #record: FolderRecord | null;
+  /** Only an encrypted folder: this object never changes between encrypting and not. */
+  readonly #record: Extract<FolderRecord, { state: "encrypted" }> | null;
   /** Without a trailing slash; "" is the root. */
   readonly #folder: string;
+  /** The same as the engine writes it: an encrypted folder is stored without spaces around its name. */
+  readonly #given: string;
   #keys: Promise<FolderKeys> | null = null;
   #checked: { at: number; done: Promise<void> } | null = null;
   #seen: SeenVersions | null = null;
   #names = new Map<string, string>();
   #foreign = new Map<string, number>();
   #sealed = false;
-  /** Path of a list that came back older than before, for the settings. */
-  rollbackSeen = "";
+  /** Lists that are older in the cloud than they were, by path. */
+  #older = new Map<string, number>();
 
   /** Streaming from and to the disk, when that is possible. */
   uploadFile?: FileTransfer;
@@ -63,11 +72,10 @@ export class CloudGate implements CloudProvider {
   constructor(inner: CloudProvider, readonly key: string, cloudFolder: string) {
     if (inner instanceof CloudGate) throw new Error("This provider is behind a gate already");
     this.#inner = inner as WireProvider;
-    this.#folder = cleanRemotePath(cloudFolder).replace(/^\/$/, "");
+    this.#given = cleanRemotePath(cloudFolder).replace(/^\/$/, "");
     const record = folderRecord(key);
-    // Settings of another folder say nothing about this one.
-    this.#record = record && record.state !== "closed" && record.folder !== this.#folder
-      ? { state: "closed" } : record;
+    this.#record = record?.state === "encrypted" && decidedFor(record, cloudFolder) ? record : null;
+    this.#folder = this.#record ? plainName(cloudFolder) : this.#given;
     if (this.encrypted) {
       this.uploadFile = (remote, local, options) => this.#uploadFile(remote, local, options);
       this.downloadFile = (remote, local, options) => this.#downloadFile(remote, local, options);
@@ -89,7 +97,7 @@ export class CloudGate implements CloudProvider {
 
   /** Names on the server say nothing: patterns for folders and file names are pointless here. */
   get encrypted(): boolean {
-    return this.#record?.state === "encrypted";
+    return !!this.#record;
   }
 
   get atomicVersions(): boolean {
@@ -123,10 +131,23 @@ export class CloudGate implements CloudProvider {
     seal(this.#inner);
   }
 
-  /** The user accepts what the cloud holds now, although it is older than before. */
-  async acceptCurrentVersions(): Promise<void> {
-    (await this.#open()).seen.forget();
-    this.rollbackSeen = "";
+  /** What is older in the cloud now than this computer has seen it, for the settings. */
+  get olderVersions(): OlderVersion[] {
+    return Array.from(this.#older, ([path, sequence]) => ({ path, sequence }));
+  }
+
+  get rollbackSeen(): string {
+    return Array.from(this.#older.keys()).join(", ");
+  }
+
+  /** The user accepts these versions, although they are older. Anything older still is refused as before. */
+  async acceptCurrentVersions(shown = this.olderVersions): Promise<void> {
+    const { seen } = await this.#open();
+    for (const { path, sequence } of shown) {
+      if (this.#older.get(path) !== sequence) continue; // changed since it was shown
+      seen.accept(path, sequence);
+      this.#older.delete(path);
+    }
   }
 
   // --- State of the folder ---
@@ -143,22 +164,37 @@ export class CloudGate implements CloudProvider {
 
   /** Before any use of a folder that is not encrypted. */
   async #plain(): Promise<void> {
-    if (this.#record?.state === "closed") throw new EncryptionError(say("zotcloud-enc-closed"));
+    this.#mustBeOpen();
     await this.#checkHeader(null);
   }
 
+  /** What is decided about this connection now, not when this object was made. Settings of another folder do not count. */
+  #mustBeOpen(): void {
+    const record = folderRecord(this.key);
+    const here = decidedFor(record, this.#given) && record!.state === (this.#record ? "encrypted" : "plain");
+    const undecided = !this.#record && (!record || awaitsDecision(this.key, this.#given));
+    if (!here && !undecided) throw new EncryptionError(say("zotcloud-enc-closed"));
+  }
+
+  #mustBeDecided(): void {
+    if (awaitsDecision(this.key, this.#given)) throw new PassphraseError(say("zotcloud-enc-decide"));
+  }
+
   async #plainWrite(...paths: string[]): Promise<void> {
-    if (awaitsDecision(this.key, this.#folder)) throw new PassphraseError(say("zotcloud-enc-decide"));
     if (paths.some(path => cleanRemotePath(path) === `${this.#folder}/${HEADER_NAME}`)) {
       throw new EncryptionError(say("zotcloud-enc-reserved"));
     }
     await this.#plain();
+    // Last, right before the request: the user may have decided meanwhile.
+    this.#mustBeDecided();
+    this.#mustBeOpen();
   }
 
   /** Before any use of an encrypted folder. */
   async #open(): Promise<{ keys: FolderKeys; seen: SeenVersions }> {
     if (this.#sealed) throw new TransferCancelledError();
-    const record = this.#record as Extract<FolderRecord, { state: "encrypted" }>;
+    this.#mustBeOpen();
+    const record = this.#record!;
     if (!this.#keys) {
       const keys = unlockFolder(this.key, record.header);
       this.#keys = keys;
@@ -172,7 +208,8 @@ export class CloudGate implements CloudProvider {
 
   /** Path inside the folder, "" for the folder itself. */
   #relative(path: string): string {
-    const clean = cleanRemotePath(path);
+    let clean = cleanRemotePath(path);
+    if (clean === this.#given || clean.startsWith(`${this.#given}/`)) clean = this.#folder + clean.slice(this.#given.length);
     if (clean === this.#folder) return "";
     if (!clean.startsWith(`${this.#folder}/`)) throw new EncryptionError(say("zotcloud-enc-outside", { path }));
     return clean.slice(this.#folder.length + 1);
@@ -201,6 +238,16 @@ export class CloudGate implements CloudProvider {
     } catch (err) {
       if (isNotFoundError(err)) throw new NotFoundError(path);
       if (err instanceof ConflictError) throw new ConflictError(path);
+      throw err;
+    }
+  }
+
+  /** A damaged object is reported with its name on the server too. */
+  async #named<T>(stored: string, opening: Promise<T>): Promise<T> {
+    try {
+      return await opening;
+    } catch (err) {
+      if (err instanceof EncryptedDataError) throw new EncryptedDataError(err.path, stored);
       throw err;
     }
   }
@@ -246,15 +293,18 @@ export class CloudGate implements CloudProvider {
     for (let attempt = 1; ; attempt++) {
       const expected = seen.get(relative); // before asking: this computer may write meanwhile
       const { data, version } = await this.#as(path, get(stored));
-      const { content, sequence } = await openBytes(keys, relative, new Uint8Array(data), options?.token);
+      const { content, sequence } = await this.#named(stored, openBytes(keys, relative, new Uint8Array(data), options?.token));
       if (sequence >= expected) {
+        this.#older.delete(relative);
         if (sequence > 0) seen.raise(relative, sequence);
         return { data: content.buffer as ArrayBuffer, version, sequence };
       }
       if (attempt > 1) {
-        this.rollbackSeen = relative;
+        this.#older.set(relative, sequence);
         throw new RollbackError(relative);
       }
+      await new Promise(resolve => setTimeout(resolve, STALE_WAIT_MS));
+      options?.token?.throwIfCancelled();
     }
   }
 
@@ -289,7 +339,7 @@ export class CloudGate implements CloudProvider {
     for (const entry of await this.#as(remotePath, this.#inner.list(await this.#stored(keys, relative)))) {
       const name = await openName(keys, relative, entry.name);
       if (name !== null) entries.push(this.#describe(`${this.#folder}/${relative}/${name}`, entry));
-      else if (relative || entry.name !== HEADER_NAME) foreign++;
+      else if (relative || !isOwnFile(entry.name)) foreign++;
     }
     this.#noteForeign(relative, foreign);
     return entries;
@@ -396,6 +446,7 @@ export class CloudGate implements CloudProvider {
     const stored = await this.#stored(keys, relative);
     const version = await this.#as(path, this.#inner.writeVersioned(stored, sealed.buffer as ArrayBuffer, expected));
     if (numbered) seen.raise(relative, sequence);
+    this.#older.delete(relative);
     return version;
   }
 
@@ -490,8 +541,8 @@ export class CloudGate implements CloudProvider {
       await this.#inner.downloadFile!(stored, temporary, this.#scaled(options));
       const size = (await IOUtils.stat(temporary)).size ?? 0;
       try {
-        await openObject(keys, relative, size,
-          (offset, maxBytes) => IOUtils.read(temporary, { offset, maxBytes }), appendTo(localPath), options?.token);
+        await this.#named(stored, openObject(keys, relative, size,
+          (offset, maxBytes) => IOUtils.read(temporary, { offset, maxBytes }), appendTo(localPath), options?.token));
       } catch (err) {
         await IOUtils.remove(localPath, { ignoreAbsent: true });
         throw err;

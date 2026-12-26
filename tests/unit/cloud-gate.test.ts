@@ -13,7 +13,10 @@ const PASS = "patru cuvinte fara legatura";
 const F = "/ZotCloud";
 const KEY = "webdav";
 const HEADER = `${F}/encryption.json`;
+const CLAIM = /^\/ZotCloud\/encryption-claim-[0-9a-f-]+\.json$/;
 const LEGACY = "extensions.zotcloud.encryptData";
+
+vi.setConfig({ testTimeout: 30000 }); // an older answer is read again after a while
 
 let cloud: MemoryCloud, a: Profile, b: Profile, notices: Map<string, string>;
 
@@ -87,11 +90,36 @@ describe("making an encrypted folder", () => {
     await gated(cloud.provider(), "webdav", F).upload(`${F}/a`, "one");
     expect(str(await gated(cloud.provider(), "dropbox", F).download(`${F}/a`))).toBe("one");
   });
+  it.each([true, false])("two at once with different passphrases, on a server that ignores create-only: one header, never replaced (versions: %s)", async (atomic) => {
+    const careless = () => {
+      const p = cloud.provider({ atomic });
+      p.writeVersioned = async (path: string, data: any) => { await p.upload(path, data); return "v"; };
+      return p;
+    };
+    const results = await Promise.allSettled([["webdav", PASS], ["dropbox", "cu totul alta fraza de acces"]].map(([key, pass]) =>
+      createEncryptedFolder(careless(), key, F, pass, pass, { settleMs: 30 })));
+    expect(results.filter(r => r.status === "fulfilled").length).toBeLessThanOrEqual(1);
+    expect(cloud.writes().filter(w => w === `PUT ${HEADER}`).length).toBeLessThanOrEqual(1);
+    expect(cloud.writes()).not.toContain(`DELETE ${HEADER}`);
+    for (const key of ["webdav", "dropbox"]) {
+      const record = folderRecord(key) as any;
+      if (record) expect(record.header).toBe(str(cloud.get(HEADER)));
+    }
+  });
+  it("the claim of an interrupted device stays, and nobody creates over it", async () => {
+    cloud.before = (op, path) => { if (op === "PUT" && path === HEADER) throw new Error("timeout"); };
+    await fails(createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS), "timeout");
+    cloud.before = () => {};
+    expect(cloud.paths()).toEqual([expect.stringMatching(CLAIM)]);
+    await fails(createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS, { settleMs: 1 }), "zotcloud-enc-being-created");
+    await fails(usePlainFolder(cloud.provider(), KEY, F), "zotcloud-enc-being-created");
+    expect(cloud.paths()).toHaveLength(1);
+  });
   it("without create-only writes, the header that arrives last is the one used", async () => {
     const other = (await createHeader(PASS)).text;
     let sent = false;
-    cloud.before = (op) => {
-      if (op !== "PUT" || sent) return;
+    cloud.before = (op, path) => {
+      if (op !== "PUT" || sent || path !== HEADER) return;
       sent = true;
       setTimeout(() => cloud.put(HEADER, other), 20); // the other device's request is still under way
     };
@@ -100,15 +128,16 @@ describe("making an encrypted folder", () => {
   });
   it("the second device with another passphrase is told so and never replaces the header", async () => {
     const other = (await createHeader("cu totul alta fraza de acces")).text;
-    cloud.before = (op) => { if (op === "PUT" && !cloud.files.has(HEADER)) cloud.put(HEADER, other); };
+    cloud.before = (op, path) => { if (op === "PUT" && path === HEADER) cloud.put(HEADER, other); };
     await fails(createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS), "zotcloud-enc-created-elsewhere");
     expect(str(cloud.get(HEADER))).toBe(other);
     expect(folderRecord(KEY)).toBeNull();
   });
-  it("takes the header back if unencrypted data arrives meanwhile", async () => {
+  it("refuses if unencrypted data arrives meanwhile, and deletes nothing", async () => {
     cloud.before = (op, path) => { if (op === "PUT" && path === HEADER) cloud.put(`${F}/manifest.json`, "MARKER"); };
-    await fails(createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS), "zotcloud-enc-folder-not-empty");
-    expect(cloud.paths()).toEqual([`${F}/manifest.json`]);
+    await fails(createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS), "zotcloud-enc-plain-arrived");
+    expect(cloud.paths()).toEqual([HEADER, `${F}/manifest.json`]);
+    expect(cloud.writes().filter(w => /DELETE/.test(w) && !w.includes("encryption-claim-"))).toEqual([]);
     expect(folderRecord(KEY)).toBeNull();
   });
   it("joins only with the right passphrase", async () => {
@@ -154,10 +183,10 @@ describe("two devices share a folder", () => {
       .toEqual(["Popescu.pdf", "_manifest.json", "abcdef0123456789.pdf"]);
 
     // The header and the folder chosen by the user are the only readable names.
-    const names = cloud.received.map(r => Buffer.from(r).toString("latin1")).filter(n => n !== HEADER);
+    const names = cloud.received.map(r => Buffer.from(r).toString("latin1")).filter(n => n !== HEADER && !CLAIM.test(n));
     expect(names.length).toBeGreaterThan(30);
     for (const name of names) for (const marker of markers) expect(name).not.toContain(marker);
-    for (const { path } of cloud.requests) expect(path).toMatch(/^\/ZotCloud(\/encryption\.json|(\/[\w-]{128})*)$/);
+    for (const { path } of cloud.requests) expect(path).toMatch(/^\/ZotCloud(\/encryption(-claim-[0-9a-f-]+)?\.json|(\/[\w-]{128})*)$/);
     for (const path of cloud.paths().filter(p => p !== HEADER)) expect(str(cloud.get(path).slice(0, 6))).toBe("ZCLENC");
     expect(notices.size).toBe(0);
   });
@@ -250,6 +279,37 @@ describe("a server that lies", () => {
     expect(str(await gated(copy.provider(), "dropbox", F).download(`${F}/manifest.json`))).toBe("1");
     expect(str(await gate.download(`${F}/manifest.json`))).toBe("2");
   });
+  it("accepting covers the files that were shown, and only as they were shown", async () => {
+    const { gate } = await encrypted();
+    const names = ["manifest.json", "attachments/_manifest.json"];
+    const at = (n: string) => `${F}/${n.split("/").map((part, i, all) => referenceName(reference(), all.slice(0, i).join("/"), part)).join("/")}`;
+    const old: Record<string, Uint8Array> = {};
+    for (const n of names) { await gate.upload(`${F}/${n}`, "1"); old[n] = cloud.get(at(n)); await gate.upload(`${F}/${n}`, "2"); }
+    cloud.put(at(names[0]), old[names[0]]);
+    await fails(gate.download(`${F}/${names[0]}`), "zotcloud-enc-rollback");
+    const shown = gate.olderVersions;
+    expect(shown.map(v => v.path)).toEqual([names[0]]);
+    cloud.put(at(names[1]), old[names[1]]);
+    await fails(gate.download(`${F}/${names[1]}`), "zotcloud-enc-rollback");
+    await gate.acceptCurrentVersions(shown);
+    expect(str(await gate.download(`${F}/${names[0]}`))).toBe("1");
+    await fails(gate.download(`${F}/${names[1]}`), "zotcloud-enc-rollback");
+    expect(gate.rollbackSeen).toBe(names[1]);
+    await gate.upload(`${F}/${names[0]}`, "3");
+    await gate.acceptCurrentVersions(shown); // clicked late: nothing of it is shown any more
+    cloud.put(at(names[0]), old[names[0]]);
+    await fails(gate.download(`${F}/${names[0]}`), "zotcloud-enc-rollback");
+  });
+  it("a damaged object is reported with its name on the server", async () => {
+    const { gate } = await encrypted();
+    await gate.upload(`${F}/a`, "x");
+    const stored = `${F}/${referenceName(reference(), "", "a")}`;
+    cloud.put(stored, "garbage");
+    const error = vi.spyOn(await import("../../src/modules/crypto/messages"), "say");
+    await fails(gate.download(`${F}/a`), "zotcloud-enc-damaged-stored");
+    expect(error.mock.calls.pop()).toEqual(["zotcloud-enc-damaged-stored", { path: "a", stored }]);
+    expect(cloud.files.has(stored)).toBe(true);
+  });
   it("an unnumbered object in place of a list counts as older", async () => {
     const { gate } = await encrypted();
     await gate.upload(`${F}/manifest.json`, "new");
@@ -303,7 +363,7 @@ describe("the header", () => {
     await encrypted();
     cloud.put(HEADER, (await createHeader(PASS)).text);
     for (const [, call] of all(restart(a))) await fails(call(), "zotcloud-enc-header-changed");
-    expect(cloud.writes().filter(w => !w.includes("encryption.json") && w !== `MKDIR ${F}`)).toEqual([]);
+    expect(cloud.writes().filter(w => !/\/encryption(-claim-[0-9a-f-]+)?\.json$/.test(w) && w !== `MKDIR ${F}`)).toEqual([]);
   });
   it("is looked at again while running", async () => {
     const { gate } = await encrypted();
@@ -419,6 +479,22 @@ describe("a folder that is not encrypted", () => {
     for (const [, call] of all(gated(cloud.provider({ streams: true }), KEY, F))) await fails(call(), "zotcloud-enc-folder-is-encrypted");
     expect(cloud.writes()).toEqual([]);
   });
+  it.each([128, 171, 214, 235])("holds names of the encrypted form (%i characters) but no header: refused, also while running", async (length) => {
+    cloud.put(`${F}/${"aB-_".repeat(60).slice(0, length)}`, "x");
+    cloud.dirs.add(F);
+    await fails(inspectFolder(cloud.provider(), F), "zotcloud-enc-header-hidden");
+    await fails(usePlainFolder(cloud.provider(), KEY, F), "zotcloud-enc-header-hidden");
+    await fails(createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS), "zotcloud-enc-header-hidden");
+    await fails(gated(cloud.provider(), KEY, F).upload(`${F}/a`, "MARKER"), "zotcloud-enc-header-hidden"); // connected by an earlier version
+    expect(cloud.writes()).toEqual([]);
+    expect(folderRecord(KEY)).toBeNull();
+  });
+  it("a listing that fails is not an empty folder", async () => {
+    cloud.before = (op) => { if (op === "LIST") throw new Error("503"); };
+    await fails(usePlainFolder(cloud.provider(), KEY, F), "503");
+    await fails(gated(cloud.provider(), KEY, F).upload(`${F}/a`, "MARKER"), "503");
+    expect(cloud.writes()).toEqual([]);
+  });
   it("gets encrypted by another device while this one runs", async () => {
     const gate = gated(cloud.provider(), KEY, F);
     await gate.upload(`${F}/a`, "x");
@@ -464,6 +540,25 @@ describe("a profile that believed the old option", () => {
     continueUnencrypted(KEY, F);
     await gate.upload(`${F}/y`, "ok");
     await fails(gated(cloud.provider(), "dropbox", F).upload(`${F}/z`, "MARKER"), "zotcloud-enc-decide");
+  });
+  it("a decision while the write waits for the server counts", async () => {
+    const gate = gated(cloud.provider(), KEY, F);
+    continueUnencrypted(KEY, F);
+    cloud.before = async (op, path) => {
+      if (op !== "GET" || path !== HEADER) return;
+      cloud.before = () => {};
+      await createEncryptedFolder(cloud.provider(), KEY, "/New", PASS, PASS);
+    };
+    await fails(gate.upload(`${F}/y`, "MARKER"), "zotcloud-enc-decide");
+    await fails(gate.upload(`${F}/y`, "MARKER"), "zotcloud-enc-decide");
+    expect(cloud.files.has(`${F}/y`)).toBe(false);
+  });
+  it("without the old option as well, a connection that was replaced writes nothing more to the former folder", async () => {
+    a.prefs.delete(LEGACY);
+    const gate = gated(cloud.provider(), KEY, F);
+    await gate.upload(`${F}/y`, "ok");
+    await createEncryptedFolder(cloud.provider(), KEY, "/New", PASS, PASS);
+    await fails(gate.upload(`${F}/z`, "MARKER"), "zotcloud-enc-closed");
   });
   it("second choice: a new encrypted folder; the old one stays as it is", async () => {
     const p = cloud.provider();

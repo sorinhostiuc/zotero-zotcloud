@@ -25,8 +25,9 @@ export class PassphraseError extends AuthRequiredError {
 
 /** Not written by a device that knows the passphrase, or not for this place. */
 export class EncryptedDataError extends Error {
-  constructor(path: string) {
-    super(say("zotcloud-enc-damaged", { path }));
+  /** `stored`: the name on the server, the only one the user can look for there. */
+  constructor(readonly path: string, stored = "") {
+    super(say(stored ? "zotcloud-enc-damaged-stored" : "zotcloud-enc-damaged", { path, stored }));
     this.name = "EncryptedDataError";
   }
 }
