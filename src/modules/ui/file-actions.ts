@@ -1,0 +1,205 @@
+/**
+ * Buttons for the file operations of the engine (lot FILES): approving the
+ * removal of cloud-only files with a Push, missing files, and interrupted
+ * operations. Each appears only if the engine offers the call behind it.
+ * There is deliberately no cloud cleanup button.
+ */
+import { logError } from "../utils/logger";
+import { tr } from "../utils/l10n";
+import { ConfirmPlan, confirmPlan } from "./confirm-plan";
+
+/** The parts of the engine used here, as lot FILES declares them. */
+interface CloudFile { name: string }
+interface PushPlan {
+  replaces: { itemsOnlyInCloud: string[] };
+  attachmentsOnlyInCloud: CloudFile[];
+  blockers: string[];
+}
+interface MissingFile {
+  id: string;
+  title: string;
+  fileName: string;
+  reason: string;
+  error?: string;
+  inCloud: boolean;
+}
+interface Operation {
+  kind: "push" | "cleanup" | "delete";
+  connection: string;
+  startedAt: number;
+  data: { remove: Array<{ path: string }> };
+}
+interface FileEngine {
+  planPush?(): Promise<PushPlan>;
+  pushToCloud(options?: { plan: PushPlan; deleteAttachments: boolean }): Promise<string>;
+  listMissingFiles?(): Promise<MissingFile[]>;
+  recoverMissingFiles?(ids: string[]): Promise<{ done: number; total: number }>;
+  listInterruptedOperations?(): Promise<Operation[]>;
+  resumeOperation?(op: Operation): Promise<string>;
+  abandonOperation?(op: Operation): Promise<void>;
+}
+
+const message = (err: unknown) => (err as { message?: string })?.message || String(err);
+
+/**
+ * Ask before a Push. Returns the push to run, or null if the user gave up.
+ * `general` is the confirmation without its lists.
+ */
+export async function preparePush(
+  doc: Document, engine: unknown, general: ConfirmPlan,
+): Promise<(() => Promise<string>) | null> {
+  const files = engine as FileEngine;
+  if (!files.planPush) {
+    return await confirmPlan(doc, general) ? () => files.pushToCloud() : null;
+  }
+  const plan = await files.planPush();
+  if (plan.blockers.length) throw new Error(plan.blockers.join("\n"));
+  const cloudOnly = plan.attachmentsOnlyInCloud.map(file => file.name);
+  const confirm: ConfirmPlan = {
+    ...general,
+    groups: [
+      { title: tr("zotcloud-plan-items-replaced"), names: plan.replaces.itemsOnlyInCloud },
+      { title: tr("zotcloud-plan-cloud-only"), names: cloudOnly },
+    ].filter(group => group.names.length > 0),
+    option: cloudOnly.length ? { label: tr("zotcloud-plan-remove-files") } : undefined,
+  };
+  if (!await confirmPlan(doc, confirm)) return null;
+  const deleteAttachments = !!confirm.option?.checked;
+  return () => files.pushToCloud({ plan, deleteAttachments });
+}
+
+/** The "Files and interrupted operations" part of the settings. */
+export function appendFileActions(
+  parent: HTMLElement,
+  doc: Document,
+  engine: unknown,
+  button: (label: string) => HTMLButtonElement,
+): void {
+  const files = engine as FileEngine;
+  if (!files.listMissingFiles && !files.listInterruptedOperations) return;
+
+  const make = (tag: string, style: string, text = "") => {
+    const element = doc.createElement(tag);
+    element.style.cssText = style;
+    element.textContent = text;
+    return element;
+  };
+  const section = make("div", "margin:12px 0 16px;");
+  section.id = "zotcloud-files";
+  section.appendChild(make("h2", "color:#1a1a1a;margin-bottom:8px;", tr("zotcloud-files-title")));
+  const operations = make("div", "");
+  const missing = make("div", "font-size:11px;max-height:180px;overflow:auto;overflow-wrap:anywhere;");
+  const status = make("div", "font-size:11px;color:#6b6b6b;margin-top:6px;white-space:pre-wrap;");
+  status.id = "zotcloud-files-status";
+  status.setAttribute("role", "status");
+
+  /** Run one action with its button disabled, and say how it ended. */
+  const run = async (control: HTMLButtonElement, action: () => Promise<string | void>) => {
+    control.disabled = true;
+    status.style.color = "#6b6b6b";
+    status.textContent = "";
+    try {
+      status.textContent = await action() || "";
+    } catch (err) {
+      status.style.color = "#a32d2d";
+      status.textContent = message(err);
+      logError("File action failed", err);
+    } finally {
+      control.disabled = false;
+    }
+  };
+
+  const showOperations = async () => {
+    const open = await files.listInterruptedOperations?.() ?? [];
+    operations.replaceChildren(...open.map((op) => {
+      const row = make("div", "display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px;font-size:11px;");
+      row.appendChild(make("span", "", tr(`zotcloud-operation-${op.kind}`, {
+        time: new Date(op.startedAt).toLocaleString(), connection: op.connection,
+      })));
+      // Finishing a cleanup would run the removal that is not offered yet.
+      if (op.kind !== "cleanup") {
+        const finish = button(tr("zotcloud-operation-resume"));
+        finish.dataset.action = "resume";
+        finish.addEventListener("click", () => run(finish, async () => {
+          const approved = await confirmPlan(doc, {
+            title: tr("zotcloud-confirm-resume-title"),
+            action: tr("zotcloud-confirm-resume-action"),
+            targets: [],
+            summary: tr("zotcloud-confirm-resume-summary"),
+            groups: op.data.remove.length
+              ? [{ title: tr("zotcloud-plan-removed"), names: op.data.remove.map(file => file.path) }]
+              : [],
+            irreversible: tr("zotcloud-confirm-resume-irreversible"),
+          });
+          if (!approved) return;
+          try { return await files.resumeOperation!(op); }
+          finally { await showOperations(); }
+        }));
+        row.appendChild(finish);
+      }
+      const abandon = button(tr("zotcloud-operation-abandon"));
+      abandon.dataset.action = "abandon";
+      abandon.addEventListener("click", () => run(abandon, async () => {
+        await files.abandonOperation!(op);
+        await showOperations();
+        return tr("zotcloud-operation-abandoned");
+      }));
+      row.appendChild(abandon);
+      return row;
+    }));
+  };
+
+  section.appendChild(operations);
+
+  if (files.listMissingFiles) {
+    const show = button(tr("zotcloud-missing-show"));
+    show.id = "zotcloud-missing-show";
+    const recover = button(tr("zotcloud-missing-recover"));
+    recover.id = "zotcloud-missing-recover";
+    recover.style.marginLeft = "8px";
+    recover.hidden = true;
+
+    const list = async () => {
+      const found = await files.listMissingFiles!();
+      missing.replaceChildren(...found.map((file) => {
+        const row = make("label", "display:flex;gap:6px;align-items:flex-start;padding:2px 0;");
+        const box = make("input", "margin:1px 0 0;") as HTMLInputElement;
+        box.type = "checkbox";
+        box.value = file.id;
+        box.disabled = !file.inCloud;
+        row.appendChild(box);
+        const reason = [
+          tr(`zotcloud-missing-reason-${file.reason}`),
+          file.error,
+          file.inCloud ? "" : tr("zotcloud-missing-not-in-cloud"),
+        ].filter(Boolean).join("; ");
+        row.appendChild(make("span", "", `${file.title} (${file.fileName}): ${reason}`));
+        return row;
+      }));
+      recover.hidden = !found.some(file => file.inCloud);
+      return found.length;
+    };
+
+    show.addEventListener("click", () => run(show, async () =>
+      await list() ? "" : tr("zotcloud-missing-none")));
+    recover.addEventListener("click", () => run(recover, async () => {
+      const ids = Array.from(missing.querySelectorAll("input"))
+        .filter(box => box.checked).map(box => box.value);
+      if (!ids.length) return;
+      status.textContent = tr("zotcloud-missing-recovering");
+      try {
+        const result = await files.recoverMissingFiles!(ids);
+        return tr("zotcloud-missing-recovered", { done: result.done, total: result.total });
+      } finally {
+        await list();
+      }
+    }));
+    section.appendChild(show);
+    section.appendChild(recover);
+    section.appendChild(missing);
+  }
+
+  section.appendChild(status);
+  parent.appendChild(section);
+  showOperations().catch(err => logError("Could not read interrupted operations", err));
+}

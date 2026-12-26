@@ -15,6 +15,8 @@ export interface ConfirmPlan {
   groups: Array<{ title: string; names: string[] }>;
   /** What cannot be undone. */
   irreversible: string;
+  /** An extra the user may approve, unchecked at first. `checked` holds the answer. */
+  option?: { label: string; checked?: boolean };
 }
 
 const HTML = "http://www.w3.org/1999/xhtml";
@@ -57,6 +59,18 @@ export function confirmPlan(doc: Document, plan: ConfirmPlan): Promise<boolean> 
     list.setAttribute("tabindex", "0");
     dialog.appendChild(list);
   }
+  const option = plan.option;
+  let box: HTMLInputElement | null = null;
+  if (option) {
+    option.checked = false;
+    const label = make("label", "display:flex;gap:6px;align-items:flex-start;margin-top:8px;");
+    box = make("input", "margin:2px 0 0;") as HTMLInputElement;
+    box.id = "zotcloud-confirm-option";
+    box.setAttribute("type", "checkbox");
+    label.appendChild(box);
+    label.appendChild(make("span", "", option.label));
+    dialog.appendChild(label);
+  }
   dialog.appendChild(make("div", "margin-top:8px;color:#a32d2d;font-weight:500;", plan.irreversible));
 
   const buttons = make("div", "display:flex;gap:8px;justify-content:flex-end;margin-top:14px;");
@@ -77,6 +91,7 @@ export function confirmPlan(doc: Document, plan: ConfirmPlan): Promise<boolean> 
     const finish = (answer: boolean) => {
       if (done) return;
       done = true;
+      if (option) option.checked = answer && !!box?.checked;
       dialog.remove();
       resolve(answer);
     };

@@ -15,6 +15,7 @@ import { getPref } from "../utils/prefs";
 import { localizeForm, tr } from "../utils/l10n";
 import { transferMonitor } from "../core/transfer-monitor";
 import { confirmPlan, ConfirmPlan } from "./confirm-plan";
+import { appendFileActions, preparePush } from "./file-actions";
 import { actionOutcome } from "./outcome";
 
 /**
@@ -1274,7 +1275,7 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
 
   const connections = () => syncEngine.getConnections().filter(c => c.enabled);
   /** Nothing to confirm without a connection: the action itself explains. */
-  const confirmed = async (kind: "push" | "pull") =>
+  const confirmed = async (kind: "pull") =>
     connections().length === 0 || confirmPlan(doc, buildPlan(kind, connections()));
 
   // Push to cloud button
@@ -1282,8 +1283,22 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
   const pushBtn = styledButton(doc, push, true);
   pushBtn.id = "zotcloud-push";
   pushBtn.addEventListener("click", async () => {
-    if (!await confirmed("push")) return;
-    await runSyncAction(pushBtn, push, tr("zotcloud-actions-pushing"), () => syncEngine.pushToCloud());
+    let run: (() => Promise<string>) | null = () => syncEngine.pushToCloud();
+    if (connections().length > 0) {
+      pushBtn.disabled = true;
+      syncStatus.style.color = "#6b6b6b";
+      syncStatus.textContent = "";
+      try {
+        run = await preparePush(doc, syncEngine, buildPlan("push", connections()));
+      } catch (err) {
+        syncStatus.style.color = "#a32d2d";
+        syncStatus.textContent = "\u2717 " + ((err as { message?: string })?.message || String(err));
+        return;
+      } finally {
+        pushBtn.disabled = false;
+      }
+    }
+    if (run) await runSyncAction(pushBtn, push, tr("zotcloud-actions-pushing"), run);
   });
 
   // Pull from cloud button
@@ -1306,6 +1321,7 @@ function appendDangerSection(root: HTMLElement, doc: Document, syncEngine: SyncE
   syncActions.appendChild(forceBtn);
   section.appendChild(syncActions);
   section.appendChild(syncStatus);
+  appendFileActions(section, doc, syncEngine, label => styledButton(doc, label, false));
 
   // --- Danger zone ---
   const dangerTitle = el(doc, "h2", "color:#a32d2d;margin-bottom:8px;", tr("zotcloud-settings-danger-zone"));
