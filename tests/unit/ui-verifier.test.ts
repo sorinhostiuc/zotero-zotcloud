@@ -52,10 +52,12 @@ describe("attachment size limit (U-01)", () => {
       key: "BIG1", libraryID: 1, isAttachment: () => true,
       getDisplayTitle: () => "Big paper", getFilePathAsync: async () => "/x/big.pdf",
     };
-    expect(await sync.uploadAttachment(item)).toBeNull();
+    // Where the size is checked: readForUpload once lot FILES is merged.
+    const check = () => ((sync as any).readForUpload || sync.uploadAttachment).call(sync, item);
+    expect(["too-large", null]).toContain(await check());
     expect(texts()).toMatch(/Big paper was not uploaded: 200 MB/);
     set("maxAttachmentSize", 0);
-    await sync.uploadAttachment(item).catch(() => {}); // goes on past the size check
+    await check().catch(() => {}); // goes on past the size check
     expect(texts()).not.toContain("Big paper");
   });
 });
