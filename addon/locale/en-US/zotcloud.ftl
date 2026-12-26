@@ -302,3 +302,5 @@ zotcloud-conflict-file-was-local = Kept this computer's file, { $time }
 zotcloud-conflict-file-was-remote = Kept the cloud file, { $time }
 zotcloud-conflict-file-added = The other version was added as a second attachment.
 zotcloud-conflict-file-unavailable = The item or the connection is no longer there.
+zotcloud-conflict-column-before = Before Restore
+zotcloud-conflict-column-after = Restored

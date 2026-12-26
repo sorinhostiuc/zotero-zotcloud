@@ -309,3 +309,5 @@ zotcloud-conflict-file-was-local = Păstrat fișierul acestui calculator, { $tim
 zotcloud-conflict-file-was-remote = Păstrat fișierul din cloud, { $time }
 zotcloud-conflict-file-added = Cealaltă versiune a fost adăugată ca al doilea atașament.
 zotcloud-conflict-file-unavailable = Elementul sau conexiunea nu mai există.
+zotcloud-conflict-column-before = Înainte de restaurare
+zotcloud-conflict-column-after = Restaurat

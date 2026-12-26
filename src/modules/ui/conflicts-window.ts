@@ -120,11 +120,13 @@ export function initConflictsWindow(win: Window): void {
 
   const table = (record: ConflictRecord) => {
     const element = make("table");
+    // The record of a Restore compares what was there with what came back.
+    const restored = record.resolution === "restored";
     const head = make("tr");
     for (const text of [
       tr("zotcloud-conflict-column-field"),
-      tr("zotcloud-conflict-column-local", { device: record.local.deviceName }),
-      tr("zotcloud-conflict-column-remote", { device: record.remote.deviceName }),
+      restored ? tr("zotcloud-conflict-column-before") : tr("zotcloud-conflict-column-local", { device: record.local.deviceName }),
+      restored ? tr("zotcloud-conflict-column-after") : tr("zotcloud-conflict-column-remote", { device: record.remote.deviceName }),
     ]) {
       const cell = make("th", text);
       cell.setAttribute("scope", "col");
@@ -135,7 +137,7 @@ export function initConflictsWindow(win: Window): void {
     const label = make("th", tr("zotcloud-conflict-changed"));
     label.setAttribute("scope", "row");
     dates.append(label, make("td", when(record.local.date)), make("td", when(record.remote.date)));
-    element.appendChild(dates);
+    if (!restored) element.appendChild(dates);
     for (const field of record.fields) {
       const row = make("tr");
       const name = make("th", fieldLabel(field.name, field.label));

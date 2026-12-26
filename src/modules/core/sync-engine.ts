@@ -868,7 +868,7 @@ export class SyncEngine {
         },
         snapshot: async () => snapshot!,
         manifest: previous => this.cloudLog.withOwnEntry(
-          previous && structuredClone(previous), snapshot!.meta.vectorClock![this.stateManager.deviceId], snapshot!.itemCount),
+          previous && JSON.parse(JSON.stringify(previous)), snapshot!.meta.vectorClock![this.stateManager.deviceId], snapshot!.itemCount),
       },
       done: async () => {
         // Published by an earlier attempt: the next sync finds out what is in the folder.

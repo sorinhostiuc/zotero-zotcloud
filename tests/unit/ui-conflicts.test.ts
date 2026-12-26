@@ -65,6 +65,16 @@ describe("conflicts window", () => {
     expect(document.getElementById("status")!.textContent).toBe("Restored.");
   });
 
+  it("shows the record of a Restore as before and after, not as two devices", async () => {
+    engine.listConflicts = vi.fn(async (options: any = {}) =>
+      options.resolved ? [record("R1", { status: "resolved", resolution: "restored" })] : []);
+    initConflictsWindow(window);
+    await tick();
+    const card = document.querySelector('[data-decided="R1"]')!;
+    expect(card.textContent).toContain("Before Restore");
+    expect(card.textContent).not.toContain("Desktop");
+  });
+
   it("says why a choice failed", async () => {
     engine.resolveConflict.mockRejectedValue(new Error("This library is read-only"));
     initConflictsWindow(window);
