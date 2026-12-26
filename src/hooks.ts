@@ -4,6 +4,7 @@ import { SyncEngine, ProviderConnectionConfig } from "./modules/core/sync-engine
 import { initToolbar, destroyToolbar } from "./modules/ui/toolbar";
 import { initPreferences } from "./modules/ui/preferences";
 import { transferMonitor } from "./modules/core/transfer-monitor";
+import { openWebDAVFolder } from "./modules/ui/browser-connection";
 import { initProgressWindow, openProgressWindow, closeProgressWindow } from "./modules/ui/progress-window";
 import { CloudProvider } from "./modules/providers/provider";
 import { runMigrations } from "./modules/utils/migration";
@@ -65,6 +66,8 @@ async function onStartup() {
     // The Cloud Browser asks for the login here, so it never travels in a URL.
     (Zotero.ZotCloud as any).getWebDAVLogin = async (key: string) =>
       ({ ...webdavSettings(key), password: await webdavPassword(key) });
+    (Zotero.ZotCloud as any).openWebDAVFolder = (login: Parameters<typeof openWebDAVFolder>[1]) =>
+      openWebDAVFolder(syncEngine, login);
     // Move secrets left in preferences to the password manager
     await prepareCredentials()
       .catch(err => logError("Could not prepare the saved sign-ins", err));
