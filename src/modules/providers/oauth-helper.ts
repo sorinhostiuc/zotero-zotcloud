@@ -1,6 +1,7 @@
 import { AuthToken } from "../core/types";
 import { log, logError } from "../utils/logger";
 import { generateUUID } from "../utils/uuid";
+import { AuthRequiredError } from "../utils/transfer";
 
 /**
  * Shared OAuth 2.0 helper for cloud providers.
@@ -384,8 +385,24 @@ async function exchangeCodeForTokens(
   };
 }
 
-/** Refresh an access token using a refresh token */
-export async function refreshAccessToken(
+const refreshesInFlight = new Map<string, Promise<AuthToken>>();
+
+/** Refresh an access token; parallel downloads share a single request. */
+export function refreshAccessToken(
+  config: OAuthConfig,
+  refreshToken: string,
+): Promise<AuthToken> {
+  const key = `${config.tokenUrl} ${refreshToken}`;
+  let refresh = refreshesInFlight.get(key);
+  if (!refresh) {
+    refresh = requestTokenRefresh(config, refreshToken)
+      .finally(() => refreshesInFlight.delete(key));
+    refreshesInFlight.set(key, refresh);
+  }
+  return refresh;
+}
+
+async function requestTokenRefresh(
   config: OAuthConfig,
   refreshToken: string,
 ): Promise<AuthToken> {
@@ -406,6 +423,10 @@ export async function refreshAccessToken(
   });
 
   if (!response.ok) {
+    // 400/401: the grant was revoked or expired. Anything else is temporary.
+    if (response.status === 400 || response.status === 401) {
+      throw new AuthRequiredError(config.providerName);
+    }
     throw new Error(`Token refresh failed: ${response.status}`);
   }
 

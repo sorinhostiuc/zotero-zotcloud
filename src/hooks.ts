@@ -3,11 +3,14 @@ import { StateManager } from "./modules/core/state-manager";
 import { SyncEngine, ProviderConnectionConfig } from "./modules/core/sync-engine";
 import { initToolbar, destroyToolbar } from "./modules/ui/toolbar";
 import { initPreferences } from "./modules/ui/preferences";
-import { showError, showSuccess } from "./modules/ui/progress";
+import { transferMonitor } from "./modules/core/transfer-monitor";
+import { initProgressWindow, openProgressWindow, closeProgressWindow } from "./modules/ui/progress-window";
+import { CloudProvider } from "./modules/providers/provider";
 import { runMigrations } from "./modules/utils/migration";
 import { WebDAVProvider } from "./modules/providers/webdav";
 import { createProvider, isWebDAVProvider, ProviderType } from "./modules/providers/factory";
 import { log, logError } from "./modules/utils/logger";
+import { errorMessage } from "./modules/utils/transfer";
 
 let changeTracker: ChangeTracker | null = null;
 let stateManager: StateManager | null = null;
@@ -51,9 +54,12 @@ async function onStartup() {
     (Zotero.ZotCloud as any).changeTracker = changeTracker;
     (Zotero.ZotCloud as any).syncEngine = syncEngine;
     (Zotero.ZotCloud as any).initPreferences = initPreferences;
-
+    (Zotero.ZotCloud as any).transferMonitor = transferMonitor;
+    (Zotero.ZotCloud as any).initProgressWindow = initProgressWindow;
     // Auto-restore provider from saved prefs
     await restoreProvider(syncEngine);
+    syncEngine.showPendingFailures()
+      .catch(err => logError("Could not read pending downloads", err));
 
     log("Plugin started, device: " + stateManager.deviceId);
 
@@ -99,6 +105,7 @@ async function restoreProvider(engine: SyncEngine) {
       restoredCount++;
     } catch (err) {
       logError(`Failed to restore provider ${config.key}`, err);
+      transferMonitor.notice(`sync:${config.key}`, `${config.key}: ${errorMessage(err)}`);
       // Don't clear the saved provider — user can reconnect manually
     }
   }
@@ -138,6 +145,19 @@ async function restoreProvider(engine: SyncEngine) {
   }
 }
 
+/**
+ * Sign in at startup. Never opens the sign-in page, and a failure keeps the
+ * connection, so being offline at login heals on the next sync.
+ */
+async function signIn(provider: CloudProvider, key: string): Promise<void> {
+  try {
+    await provider.authenticate();
+  } catch (err) {
+    logError(`${key} is not signed in yet`, err);
+    transferMonitor.notice(`sync:${key}`, `${key}: ${errorMessage(err)}`);
+  }
+}
+
 /** Restore a single provider connection */
 async function restoreSingleProvider(
   engine: SyncEngine,
@@ -155,13 +175,13 @@ async function restoreSingleProvider(
     }
     const provider = new WebDAVProvider();
     log(`WebDAV restore: authenticating to ${url}...`);
-    await provider.authenticate();
+    await signIn(provider, config.key);
     engine.addProvider(config.key, provider, config.cloudFolder);
     log(`WebDAV provider restored: ${config.key}`);
   } else {
     // OAuth providers (google-drive, dropbox, pcloud)
     const provider = createProvider(providerType);
-    await provider.authenticate();
+    await signIn(provider, config.key);
     engine.addProvider(config.key, provider, config.cloudFolder);
     log(`${config.key} provider restored from saved config`);
   }
@@ -169,6 +189,8 @@ async function restoreSingleProvider(
 
 function onShutdown() {
   syncEngine?.stop();
+  transferMonitor.dispose();
+  closeProgressWindow();
   changeTracker?.unregister();
   destroyToolbar();
 
@@ -178,6 +200,8 @@ function onShutdown() {
     if (win) {
       const ids = [
         "zotcloud-menu-sync",
+        "zotcloud-menu-progress",
+        "zotcloud-menu-force-sync",
         "zotcloud-menu-browser",
         "zotcloud-menu-settings",
         "zotcloud-toolbar-container",
@@ -229,8 +253,19 @@ function setupUI(win: Window) {
     );
     syncItem.id = "zotcloud-menu-sync";
     syncItem.setAttribute("label", "ZotCloud - Sync Now");
-    syncItem.addEventListener("command", () => syncEngine?.syncNow());
+    syncItem.addEventListener("command", () => syncEngine?.syncNow({ manual: true }));
     menuTools.appendChild(syncItem);
+
+    // Transfer progress — the only way (with the toolbar button) to open it
+    const progressItem = doc.createElementNS(
+      "http://www.mozilla.org/keymaster/gatekeeper/there.is" +
+        ".only.xul",
+      "menuitem",
+    );
+    progressItem.id = "zotcloud-menu-progress";
+    progressItem.setAttribute("label", "ZotCloud - Transfer Progress");
+    progressItem.addEventListener("command", () => openProgressWindow());
+    menuTools.appendChild(progressItem);
 
     // Force Full Sync
     const forceSyncItem = doc.createElementNS(
@@ -242,10 +277,13 @@ function setupUI(win: Window) {
     forceSyncItem.setAttribute("label", "ZotCloud - Force Full Sync");
     forceSyncItem.addEventListener("command", () => {
       syncEngine?.forceFullSync()
-        .then((summary) => showSuccess(summary || "Force full sync completed"))
+        // It may finish long after the click, so report without a popup.
+        .then((summary) => {
+          transferMonitor.clearNotice("force-sync");
+          transferMonitor.record("info", summary || "Force full sync completed");
+        })
         .catch((err) => {
-          logError("Force full sync failed", err);
-          showError("Force full sync failed: " + (err?.message || String(err)));
+          transferMonitor.notice("force-sync", "Force full sync failed: " + errorMessage(err));
         });
     });
     menuTools.appendChild(forceSyncItem);

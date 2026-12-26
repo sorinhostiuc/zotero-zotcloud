@@ -1,4 +1,4 @@
-import { CloudProvider } from "./provider";
+import { AuthOptions, CloudProvider } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
   OAuthConfig,
@@ -9,6 +9,7 @@ import {
   removeTokens,
 } from "./oauth-helper";
 import { log } from "../utils/logger";
+import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
 
 /**
  * Dropbox provider.
@@ -40,7 +41,7 @@ export class DropboxProvider implements CloudProvider {
     Zotero.Prefs.set("extensions.zotcloud.dropbox.clientId", clientId);
   }
 
-  async authenticate(): Promise<AuthToken> {
+  async authenticate(options: AuthOptions = {}): Promise<AuthToken> {
     this.oauthConfig.clientId =
       (Zotero.Prefs.get("extensions.zotcloud.dropbox.clientId") as string) || "";
 
@@ -59,8 +60,12 @@ export class DropboxProvider implements CloudProvider {
         this.token = await refreshAccessToken(this.oauthConfig, stored.refreshToken);
         storeTokens("Dropbox", this.token);
         return this.token;
-      } catch { /* fall through */ }
+      } catch (err) {
+        // Offline or expired: a background sync must never open the browser.
+        if (!options.interactive) throw err;
+      }
     }
+    if (!options.interactive) throw new AuthRequiredError("Dropbox");
 
     this.token = await startOAuthFlow(this.oauthConfig);
     storeTokens("Dropbox", this.token);
@@ -119,18 +124,18 @@ export class DropboxProvider implements CloudProvider {
     return this.toFileMetadata(result);
   }
 
-  async download(remotePath: string): Promise<ArrayBuffer> {
+  async download(remotePath: string, options: TransferOptions = {}): Promise<ArrayBuffer> {
     await this.ensureAuth();
 
     const dropboxArg = JSON.stringify({ path: remotePath });
 
-    const response = await fetch(`${CONTENT_BASE}/files/download`, {
+    const response = await guard(fetch(`${CONTENT_BASE}/files/download`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${this.token!.accessToken}`,
         "Dropbox-API-Arg": dropboxArg,
       },
-    });
+    }), options.token);
 
     if (response.status === 409) {
       throw new Error(`File not found: ${remotePath}`);
@@ -139,7 +144,7 @@ export class DropboxProvider implements CloudProvider {
       throw new Error(`Dropbox download failed: ${response.status}`);
     }
 
-    return response.arrayBuffer();
+    return readBody(response, options);
   }
 
   async delete(remotePath: string): Promise<void> {

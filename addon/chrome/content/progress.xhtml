@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <title>ZotCloud Transfers</title>
+  <style>
+    :root { color-scheme: light; }
+    html, body { margin: 0; height: 100%; background-color: #ffffff; color: #1a1a1a; }
+    body { display: flex; flex-direction: column; gap: 10px; padding: 16px; box-sizing: border-box; font: 13px system-ui, sans-serif; }
+    #summary { font-weight: 600; }
+    #bar { width: 100%; }
+    #buttons { display: flex; gap: 8px; }
+    h2 { font-size: 12px; margin: 0 0 4px; }
+    [id$="-section"][hidden] { display: none; }
+    #problems { color: #a32d2d; max-height: 120px; overflow-y: auto; }
+    #journal-section { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+    #journal { flex: 1; overflow-y: auto; font-size: 11px; color: #555555; }
+    #active div, #problems div, #journal div { overflow-wrap: anywhere; padding: 1px 0; }
+  </style>
+</head>
+<body>
+  <div id="summary"></div>
+  <progress id="bar" value="0" max="1"></progress>
+  <div id="buttons">
+    <button id="cancel">Cancel</button>
+    <button id="sync">Sync now</button>
+    <button id="retry">Retry failed</button>
+  </div>
+  <div id="active-section"><h2>In progress</h2><div id="active"></div></div>
+  <div id="problems-section"><h2>Problems</h2><div id="problems"></div></div>
+  <div id="journal-section"><h2>Journal</h2><div id="journal"></div></div>
+  <script type="text/javascript"><![CDATA[
+    window.addEventListener("load", function() {
+      window.arguments[0].Zotero.ZotCloud.initProgressWindow(window);
+    });
+  ]]></script>
+</body>
+</html>

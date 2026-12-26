@@ -1,6 +1,7 @@
 import { CloudProvider } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { log, logError } from "../utils/logger";
+import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
 
 /**
  * WebDAV provider implementation.
@@ -144,10 +145,10 @@ export class WebDAVProvider implements CloudProvider {
     };
   }
 
-  async download(remotePath: string): Promise<ArrayBuffer> {
+  async download(remotePath: string, options?: TransferOptions): Promise<ArrayBuffer> {
     const url = this.resolvePath(remotePath);
 
-    const xhr = await this.rawRequest("GET", url, undefined, {}, "arraybuffer");
+    const xhr = await this.rawRequest("GET", url, undefined, {}, "arraybuffer", options);
 
     if (xhr.status === 404) {
       throw new Error(`File not found: ${remotePath}`);
@@ -445,6 +446,7 @@ export class WebDAVProvider implements CloudProvider {
     body?: Uint8Array | string,
     extraHeaders?: Record<string, string>,
     responseType?: XMLHttpRequestResponseType,
+    transfer?: TransferOptions,
   ): Promise<XMLHttpRequest> {
     // Send credentials in an Authorization: Basic header, NOT embedded in the
     // URL. URL-embedded credentials get written verbatim — password included —
@@ -464,6 +466,7 @@ export class WebDAVProvider implements CloudProvider {
         body: body || undefined,
         responseType: responseType || "text",
         timeout: 30000,
+        ...(transfer ? this.transferRequestOptions(transfer) : {}),
         successCodes: false, // Accept ANY status code — we handle errors ourselves
       });
       log(`${method} ${url} → ${response.status}`);
@@ -476,6 +479,7 @@ export class WebDAVProvider implements CloudProvider {
       }
       return response;
     } catch (err: any) {
+      transfer?.token?.throwIfCancelled();
       // Log the FULL error for diagnosis
       const errMsg = err?.message || String(err);
       const errName = err?.name || "";
@@ -509,6 +513,42 @@ export class WebDAVProvider implements CloudProvider {
       }
       throw new Error(`Network error: ${method} ${url}: ${errMsg}`);
     }
+  }
+
+  /**
+   * File transfers: report progress, stop on cancel, and time out only when no
+   * data arrives (a fixed limit would kill large files on slow connections).
+   */
+  private transferRequestOptions(transfer: TransferOptions): Record<string, unknown> {
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelRequest = () => {};
+    const stopTimer = () => {
+      if (stallTimer !== null) clearTimeout(stallTimer);
+      stallTimer = null;
+    };
+    const armTimer = () => {
+      stopTimer();
+      stallTimer = setTimeout(() => cancelRequest(), STALL_TIMEOUT_MS);
+    };
+    return {
+      timeout: 0,
+      requestObserver: (xhr: XMLHttpRequest) => {
+        const unregister = transfer.token?.onCancel(() => cancelRequest());
+        xhr.addEventListener("progress", (event: ProgressEvent) => {
+          armTimer();
+          transfer.onProgress?.(event.loaded, event.lengthComputable ? event.total : 0);
+        });
+        xhr.addEventListener("loadend", () => {
+          stopTimer();
+          unregister?.();
+        });
+        armTimer();
+      },
+      cancellerReceiver: (cancel: () => void) => {
+        cancelRequest = cancel;
+        if (transfer.token?.cancelled) cancel();
+      },
+    };
   }
 
   /**

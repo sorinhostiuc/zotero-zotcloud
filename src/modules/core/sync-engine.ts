@@ -4,13 +4,16 @@ import { ChangeTracker } from "./change-tracker";
 import { ChangeLog } from "./change-log";
 import { ConflictResolver } from "./conflict-resolver";
 import { QueueManager } from "./queue-manager";
-import { AttachmentSync } from "./attachment-sync";
+import { AttachmentSync, DownloadJob } from "./attachment-sync";
+import { PendingDownload, PendingDownloads } from "./pending-downloads";
+import { TransferCancelledError, transferMonitor } from "./transfer-monitor";
 import { Snapshot, activeLibraryItems } from "./snapshot";
 import { orderDependencies } from "./event-order";
 import { CloudProvider } from "../providers/provider";
 import { Encryption } from "../crypto/encryption";
 import { debounce } from "../utils/debounce";
 import { log, logError } from "../utils/logger";
+import { errorMessage, isNotFoundError } from "../utils/transfer";
 import { generateUUID } from "../utils/uuid";
 
 /**
@@ -47,6 +50,9 @@ export interface ProviderConnectionConfig {
  * PUSH: collect local ChangeEvents → batch JSON → upload to /changelog/{deviceId}/
  * PULL: read manifest → compare vector clocks → download new batches → apply
  */
+/** Providers already checked for files that earlier versions left missing. */
+const MISSING_CHECKED_PREF = "extensions.zotcloud.missingFilesChecked";
+
 export class SyncEngine {
   private stateManager: StateManager;
   private changeTracker: ChangeTracker;
@@ -137,6 +143,10 @@ export class SyncEngine {
 
     log(`Provider removed: ${key}`);
     this.saveConnectionState();
+    transferMonitor.clearNotice(`sync:${key}`);
+    // The queue is kept: reconnecting continues where the downloads stopped.
+    this.showPendingFailures()
+      .catch(err => logError("Could not read pending downloads", err));
   }
 
   /**
@@ -204,6 +214,138 @@ export class SyncEngine {
     this.queueManager.stop();
   }
 
+  // --- Background attachment downloads ---
+
+  /** Key of the connection currently swapped in as active. */
+  private activeKey(): string {
+    return this.connections.find(c => c.attachmentSync === this.attachmentSync)?.key || "default";
+  }
+
+  /** Show stored failures of the connected providers in the indicator. */
+  async showPendingFailures(): Promise<void> {
+    const failed = (await PendingDownloads.withErrors())
+      .filter(entry => this.connections.some(c => c.key === entry.provider));
+    const keys = new Set(failed.map(entry => AttachmentSync.downloadKey(entry.itemKey)));
+    for (const { key } of transferMonitor.getState().failures) {
+      if (key.startsWith(AttachmentSync.downloadKey("")) && !keys.has(key)) {
+        transferMonitor.clearFailure(key);
+      }
+    }
+    for (const entry of failed) {
+      const item = Zotero.Items.getByLibraryAndKey(entry.libraryID, entry.itemKey) as any;
+      const name = item?.getDisplayTitle?.() || entry.itemKey;
+      transferMonitor.setFailure(AttachmentSync.downloadKey(entry.itemKey), `${name}: ${entry.lastError}`);
+    }
+  }
+
+  /**
+   * Download the active provider's queued files. Files that fail stay queued
+   * and are retried later with growing delays; `force` retries them now.
+   */
+  private async drainDownloads(force = false): Promise<{ failed: number; total: number; stoppedBy?: Error }> {
+    if (!this.attachmentSync || !Zotero.Prefs.get("extensions.zotcloud.syncAttachments")) {
+      return { failed: 0, total: 0 };
+    }
+
+    const jobs: Array<DownloadJob & { entry: PendingDownload }> = [];
+    for (const entry of await PendingDownloads.due(this.activeKey(), force)) {
+      const item = Zotero.Items.getByLibraryAndKey(entry.libraryID, entry.itemKey) as any;
+      if (item && item.isAttachment()) jobs.push({ item, hash: entry.hash, entry });
+      else {
+        await PendingDownloads.remove(entry); // deleted meanwhile
+        transferMonitor.clearFailure(AttachmentSync.downloadKey(entry.itemKey));
+      }
+    }
+    if (jobs.length === 0) return { failed: 0, total: 0 };
+
+    const summary = await this.attachmentSync.downloadAll(jobs, async (job, outcome) => {
+      const { entry } = job as DownloadJob & { entry: PendingDownload };
+      if (outcome instanceof Error) await PendingDownloads.postpone(entry, errorMessage(outcome));
+      else if (outcome === "unavailable") await PendingDownloads.postpone(entry, null);
+      else await PendingDownloads.remove(entry);
+    });
+    return { failed: summary.failed, total: jobs.length, stoppedBy: summary.stoppedBy };
+  }
+
+  /** Queue every file the cloud manifest lists that is missing locally. */
+  private async queueMissingFiles(files: Record<string, any>): Promise<void> {
+    const libraryID = Zotero.Libraries.userLibraryID;
+    // An edited file leaves its older versions in the manifest; keep the newest.
+    const newest = new Map<string, string>();
+    for (const [hash, file] of Object.entries(files)) {
+      const owners = new Set<string>([...(file.itemKeys || []), ...(file.itemKey ? [file.itemKey] : [])]);
+      for (const key of owners) {
+        const other = newest.get(key);
+        if (!other || (file.uploadedAt || "") >= (files[other].uploadedAt || "")) newest.set(key, hash);
+      }
+    }
+    for (const [itemKey, hash] of newest) {
+      const item = Zotero.Items.getByLibraryAndKey(libraryID, itemKey) as any;
+      if (!item || !item.isAttachment()) continue;
+      if (item.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_FILE) continue;
+      try {
+        const filePath = await item.getFilePathAsync();
+        if (filePath && await IOUtils.exists(filePath)) continue;
+      } catch { /* no local file */ }
+      // A queued version the cloud still has comes from the item itself: trust it.
+      const queued = await PendingDownloads.queuedHash(this.activeKey(), libraryID, itemKey);
+      if (queued && files[queued]) continue;
+      await PendingDownloads.add(this.activeKey(), libraryID, itemKey, hash);
+    }
+  }
+
+  /** Queue and download now. A cancelled download stays queued and is not an error. */
+  private async downloadMissingFiles(files: Record<string, any>): Promise<void> {
+    await this.queueMissingFiles(files);
+    const { failed, total, stoppedBy } = await this.drainDownloads(true);
+    if (stoppedBy) {
+      transferMonitor.notice(`sync:${this.activeKey()}`, `${this.activeKey()}: ${errorMessage(stoppedBy)}`);
+    }
+    if (failed > 0) throw new Error(`${failed}/${total} attachments could not be downloaded`);
+  }
+
+  /** The cloud may hold the only copy of a file that is still waiting here. */
+  private async refuseToEraseUndownloadedFiles(): Promise<void> {
+    let waiting = 0;
+    for (const conn of this.connections) {
+      if (!conn.enabled) continue;
+      this.provider = conn.provider;
+      this._activeCloudFolder = conn.cloudFolder;
+      this.attachmentSync = conn.attachmentSync;
+      await this.queueFilesMissedEarlier();
+      for (const entry of await PendingDownloads.due(conn.key, true)) {
+        const notInCloud = entry.lastError === null ? entry.attempts > 0 : isNotFoundError(new Error(entry.lastError));
+        if (!notInCloud && Zotero.Items.getByLibraryAndKey(entry.libraryID, entry.itemKey)) waiting++;
+      }
+    }
+    if (waiting > 0) {
+      throw new Error(
+        `Refusing to push: ${waiting} file(s) have not been downloaded from the cloud yet and would be deleted there. ` +
+        "Open Tools > ZotCloud - Transfer Progress and use Sync now or Retry failed first.",
+      );
+    }
+  }
+
+  /**
+   * Once per provider: find files that earlier versions failed to download.
+   * They never retried them, and a normal sync does not look for them.
+   */
+  private async queueFilesMissedEarlier(): Promise<void> {
+    if (!this.provider || !Zotero.Prefs.get("extensions.zotcloud.syncAttachments")) return;
+    const checked = String(Zotero.Prefs.get(MISSING_CHECKED_PREF) || "").split(",").filter(Boolean);
+    if (checked.includes(this.activeKey())) return;
+    try {
+      const data = await this.provider.download(`${this.getCloudFolder()}/attachments/_manifest.json`);
+      await this.queueMissingFiles(JSON.parse(this.decodeBuffer(data)).files || {});
+    } catch (err) {
+      if (!isNotFoundError(err)) {
+        logError("Could not check for missing files, will try at the next sync", err);
+        return;
+      }
+    }
+    Zotero.Prefs.set(MISSING_CHECKED_PREF, [...checked, this.activeKey()].join(","));
+  }
+
   // --- Initial sync ---
 
   /**
@@ -233,6 +375,7 @@ export class SyncEngine {
    * - If manifest exists: download snapshot, apply changelogs, register device
    */
   async initialSync(): Promise<void> {
+    transferMonitor.resume(); // explicit user action
     if (!this.provider) throw new Error("No provider configured");
 
     this.stateManager.status = "syncing";
@@ -278,7 +421,13 @@ export class SyncEngine {
    * Execute a full incremental sync cycle now.
    * Syncs with ALL connected providers sequentially.
    */
-  async syncNow(): Promise<void> {
+  async syncNow(options: { manual?: boolean; retryFailed?: boolean } = {}): Promise<void> {
+    if (options.manual) transferMonitor.resume();
+    if (transferMonitor.paused) {
+      log("Automatic sync paused by the user, skipping");
+      return;
+    }
+
     log(`syncNow called (connections: ${this.connections.length}, provider: ${!!this.provider}, isSyncing: ${this._isSyncing})`);
 
     if (this.connections.length === 0 && !this.provider) {
@@ -320,10 +469,21 @@ export class SyncEngine {
           try {
             log(`Syncing with ${conn.key}...`);
             const latestTimestamp = await this.pushSince(conn.lastSyncedTimestamp);
-            await this.pull();
+            let stoppedBy: Error | undefined;
+            try {
+              await this.pull();
+              await this.queueFilesMissedEarlier();
+            } finally {
+              // Files whose metadata has landed do not wait for the rest.
+              ({ stoppedBy } = await this.drainDownloads(options.retryFailed));
+            }
             if (latestTimestamp > 0) conn.lastSyncedTimestamp = latestTimestamp;
+            if (stoppedBy) throw stoppedBy;
+            transferMonitor.clearNotice(`sync:${conn.key}`);
           } catch (err) {
+            if (err instanceof TransferCancelledError) throw err;
             failures.push(conn.key);
+            transferMonitor.notice(`sync:${conn.key}`, `${conn.key}: ${errorMessage(err)}`);
             logError(`Sync failed for ${conn.key}`, err);
           }
         }
@@ -335,12 +495,19 @@ export class SyncEngine {
         // Single-provider backward compat (no connections array)
         await this.pushSince(0);
         await this.pull();
+        const { stoppedBy } = await this.drainDownloads(options.retryFailed);
+        if (stoppedBy) throw stoppedBy;
       }
 
       if (failures.length) throw new Error(`Sync incomplete for: ${failures.join(", ")}`);
 
       // Update state
       const unresolved = this.conflictResolver.getUnresolved();
+      if (unresolved.length > 0) {
+        transferMonitor.notice("conflicts", `${unresolved.length} conflict(s): your local version was kept, the remote change was not applied`);
+      } else {
+        transferMonitor.clearNotice("conflicts");
+      }
       this.stateManager.status =
         unresolved.length > 0 ? "conflict" : "idle";
       this.stateManager.lastSyncTimestamp = Date.now();
@@ -349,9 +516,15 @@ export class SyncEngine {
 
       log("Sync completed successfully");
     } catch (err) {
-      this.stateManager.status = "error";
-      logError("Sync failed", err);
+      if (err instanceof TransferCancelledError) {
+        this.stateManager.status = "idle";
+        log("Sync cancelled by the user");
+      } else {
+        this.stateManager.status = "error";
+        logError("Sync failed", err);
+      }
     } finally {
+      transferMonitor.endRun();
       this.flushApplyErrors();
       this._isSyncing = false;
     }
@@ -364,6 +537,7 @@ export class SyncEngine {
    * 3. Update manifest and create fresh snapshot
    */
   async forceFullSync(): Promise<string> {
+    transferMonitor.resume(); // explicit user action
     if (this.connections.length === 0 && !this.provider) {
       throw new Error("No cloud provider connected. Connect a provider in Settings first.");
     }
@@ -535,31 +709,13 @@ export class SyncEngine {
       log(`Applied ${appliedFromCloud} items/collections from cloud to local`);
     }
 
-    // 4. Download attachments for items that came from cloud
-    if (this.attachmentSync && appliedFromCloud > 0) {
+    // 4. Download missing files, also for items that were already here
+    if (this.attachmentSync) {
       try {
         const attachManifestPath = `${cloudFolder}/attachments/_manifest.json`;
         const attachManifestData = await this.provider.download(attachManifestPath);
         const attachManifest = JSON.parse(this.decodeBuffer(attachManifestData));
-        const files = attachManifest.files || {};
-
-        const toDownload: Array<{ item: any; hash: string }> = [];
-        for (const hash of Object.keys(files)) {
-          const entry = files[hash];
-          if (!entry.itemKey) continue;
-          const item = Zotero.Items.getByLibraryAndKey(libraryID, entry.itemKey);
-          if (!item || !item.isAttachment()) continue;
-          try {
-            const filePath = await item.getFilePathAsync();
-            if (filePath && await IOUtils.exists(filePath)) continue;
-          } catch { /* no local file */ }
-          toDownload.push({ item, hash });
-        }
-
-        if (toDownload.length > 0) {
-          log(`Downloading ${toDownload.length} missing attachments...`);
-          await this.attachmentSync.downloadMissing(toDownload);
-        }
+        await this.downloadMissingFiles(attachManifest.files || {});
       } catch (err) {
         logError("Attachment download during reconciliation failed (non-fatal)", err);
       }
@@ -585,6 +741,7 @@ export class SyncEngine {
         if (attachmentEvents.length > 0) {
           log(`Uploading ${attachmentEvents.length} attachments...`);
           let uploaded = 0;
+          transferMonitor.beginRun("Uploading attachments", attachmentEvents.length, false);
           for (const event of attachmentEvents) {
             try {
               const item = Zotero.Items.getByLibraryAndKey(event.libraryID, event.entityKey);
@@ -599,6 +756,7 @@ export class SyncEngine {
               logError(`Attachment upload failed for ${event.entityKey}`, err);
             }
           }
+          transferMonitor.endRun();
           log(`Attachment upload: ${uploaded}/${attachmentEvents.length}`);
         }
       }
@@ -624,6 +782,7 @@ export class SyncEngine {
    * Wipes cloud changelogs/snapshots and re-uploads everything from local.
    */
   async pushToCloud(): Promise<string> {
+    transferMonitor.resume(); // explicit user action
     if (this.connections.length === 0 && !this.provider) {
       throw new Error("No cloud provider connected. Connect a provider in Settings first.");
     }
@@ -657,6 +816,7 @@ export class SyncEngine {
     let pushedTo = 0;
 
     try {
+      await this.refuseToEraseUndownloadedFiles();
       await ChangeLog.init();
       this.stateManager.resetClock();
       try { await Zotero.DB.queryAsync("DELETE FROM zotcloudChangeLog"); } catch {}
@@ -674,6 +834,7 @@ export class SyncEngine {
 
         // Delete existing cloud data
         await this.deleteCloudFolder(cloudFolder);
+        this.attachmentSync?.startEmptyManifest();
 
         // Re-create and push
         await this.firstDeviceSetup();
@@ -771,6 +932,7 @@ export class SyncEngine {
   }
 
   async pullFromCloud(): Promise<string> {
+    transferMonitor.resume(); // explicit user action
     if (this.connections.length === 0 && !this.provider) {
       throw new Error("No cloud provider connected. Connect a provider in Settings first.");
     }
@@ -811,8 +973,6 @@ export class SyncEngine {
         } catch (err) {
           throw new Error(`${label}: cannot read ${cloudFolder}/manifest.json — ${em(err)}`);
         }
-
-        const libraryID = Zotero.Libraries.userLibraryID;
 
         // Apply a list of ChangeEvents in dependency order (collections →
         // parent items → child items). Returns counts for reporting.
@@ -921,25 +1081,7 @@ export class SyncEngine {
               attachManifestData = await this.provider.download(manifestEntry.path);
             }
             const attachManifest = JSON.parse(this.decodeBuffer(attachManifestData));
-            const files = attachManifest.files || {};
-
-            const toDownload: Array<{ item: any; hash: string }> = [];
-            for (const hash of Object.keys(files)) {
-              const entry = files[hash];
-              if (!entry.itemKey) continue;
-              const item = Zotero.Items.getByLibraryAndKey(libraryID, entry.itemKey);
-              if (!item || !item.isAttachment()) continue;
-              try {
-                const filePath = await item.getFilePathAsync();
-                if (filePath && await IOUtils.exists(filePath)) continue;
-              } catch {}
-              toDownload.push({ item, hash });
-            }
-
-            if (toDownload.length > 0) {
-              log(`Downloading ${toDownload.length} attachments from cloud...`);
-              await this.attachmentSync.downloadMissing(toDownload);
-            }
+            await this.downloadMissingFiles(attachManifest.files || {});
           } catch (err) {
             warnings.push(`${label}: attachment download skipped — ${em(err)}`);
             log(`Attachment download skipped for ${label} (non-fatal): ${em(err)}`);
@@ -1071,11 +1213,14 @@ export class SyncEngine {
         if (conn) {
           this.provider = conn.provider;
           this._activeCloudFolder = conn.cloudFolder;
+          this.attachmentSync = conn.attachmentSync;
         }
         if (!this.provider) return;
 
         const cloudFolder = this.getCloudFolder();
         await this.deleteCloudFolder(cloudFolder);
+        // Some deletions may have failed, so trust only what is still there.
+        this.attachmentSync?.forgetManifest();
         log(`Deleted cloud data from ${cloudFolder}`);
       };
 
@@ -1174,6 +1319,7 @@ export class SyncEngine {
         log(`Found ${attachmentEvents.length} attachment events to upload`);
         let uploadedCount = 0;
         let failedCount = 0;
+        transferMonitor.beginRun("Uploading attachments", attachmentEvents.length, false);
         for (let i = 0; i < attachmentEvents.length; i++) {
           const event = attachmentEvents[i];
           try {
@@ -1198,6 +1344,7 @@ export class SyncEngine {
             log(`Attachment upload progress: ${i + 1}/${attachmentEvents.length} (${uploadedCount} uploaded, ${failedCount} skipped)`);
           }
         }
+        transferMonitor.endRun();
         log(`Attachment upload complete: ${uploadedCount} uploaded, ${failedCount} skipped/failed`);
       }
 
@@ -1248,37 +1395,7 @@ export class SyncEngine {
         const attachManifestPath = `${cloudFolder}/attachments/_manifest.json`;
         const attachManifestData = await this.provider.download(attachManifestPath);
         const attachManifest = JSON.parse(this.decodeBuffer(attachManifestData));
-        const files = attachManifest.files || {};
-        const hashes = Object.keys(files);
-        log(`Attachment manifest has ${hashes.length} files`);
-
-        if (hashes.length > 0) {
-          const libraryID = Zotero.Libraries.userLibraryID;
-          const attachmentEvents: Array<{ item: any; hash: string }> = [];
-
-          for (const hash of hashes) {
-            const entry = files[hash];
-            // Find the Zotero item by key
-            const itemKey = entry.itemKey;
-            if (!itemKey) continue;
-
-            const item = Zotero.Items.getByLibraryAndKey(libraryID, itemKey);
-            if (!item || !item.isAttachment()) continue;
-
-            // Check if file already exists locally
-            try {
-              const filePath = await item.getFilePathAsync();
-              if (filePath && await IOUtils.exists(filePath)) continue;
-            } catch { /* no local file */ }
-
-            attachmentEvents.push({ item, hash });
-          }
-
-          log(`${attachmentEvents.length} attachments need downloading`);
-          if (attachmentEvents.length > 0) {
-            await this.attachmentSync.downloadMissing(attachmentEvents);
-          }
-        }
+        await this.downloadMissingFiles(attachManifest.files || {});
       } catch (err) {
         logError("Attachment download during join failed", err);
         throw err;
@@ -1553,18 +1670,23 @@ export class SyncEngine {
       );
       if (attachmentEvents.length > 0) {
         log(`Uploading ${attachmentEvents.length} attachments...`);
+        const token = transferMonitor.token;
+        transferMonitor.beginRun("Uploading attachments", attachmentEvents.length, true);
         for (const event of attachmentEvents) {
+          // Nothing is published yet, so the next sync simply starts over.
+          token.throwIfCancelled();
           const item = Zotero.Items.getByLibraryAndKey(
             event.libraryID,
             event.entityKey,
           );
           if (item) {
-            const hash = await this.attachmentSync.uploadAttachment(item);
+            const hash = await this.attachmentSync.uploadAttachment(item, token);
             if (hash) {
               event.data.attachmentHash = hash;
             }
           }
         }
+        transferMonitor.endRun();
       }
 
       const deleteEvents = events.filter(
@@ -1807,6 +1929,16 @@ export class SyncEngine {
           } catch { /* some annotation props may not be settable */ }
         }
 
+        // Queue the file before the item exists: if Zotero quits in between, the
+        // queue entry is dropped later, whereas a missing entry would never be
+        // noticed. The transfer itself runs after all metadata is applied.
+        if (event.data.attachmentHash && this.attachmentSync && item.isAttachment() &&
+            Zotero.Prefs.get("extensions.zotcloud.syncAttachments")) {
+          await PendingDownloads.add(
+            this.activeKey(), event.libraryID, event.entityKey, event.data.attachmentHash,
+          );
+        }
+
         await item.saveTx({ skipNotifier: true });
 
         // Collection membership — set AFTER the item exists (setCollections on an
@@ -1823,13 +1955,6 @@ export class SyncEngine {
               await item.saveTx({ skipNotifier: true });
             } catch { /* non-fatal */ }
           }
-        }
-
-        if (event.data.attachmentHash && this.attachmentSync && item.isAttachment()) {
-          await this.attachmentSync.downloadAttachment(
-            item,
-            event.data.attachmentHash,
-          );
         }
         break;
       }

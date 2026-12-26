@@ -23,6 +23,10 @@ Optional AES-256 encryption protects files before upload. Naming and folder patt
 
 The built-in browser shows files, linked Zotero items, devices, and synchronization history.
 
+## Background transfers
+
+Synchronization runs in the background and never opens a window by itself. The toolbar indicator shows progress and problems. Open **Tools > ZotCloud - Transfer Progress** (or the `⋯` button next to the indicator) for active files, the journal, errors, **Cancel** and **Retry failed**. Cancel also pauses automatic synchronization until you resume it or restart Zotero.
+
 ## Installation
 
 1. Download the latest `.xpi` from [Releases](https://github.com/sorinhostiuc/zotero-zotcloud/releases/latest).

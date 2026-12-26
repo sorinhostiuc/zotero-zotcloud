@@ -661,7 +661,7 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
       statusDiv.style.color = "#6b6b6b";
 
       const provider = createProvider(type);
-      await provider.authenticate();
+      await provider.authenticate({ interactive: true });
       // Multi-provider: add connection (doesn't remove existing providers)
       const cloudFolder =
         (Zotero.Prefs.get("extensions.zotcloud.cloudFolderPath") as string) || "/ZotCloud";

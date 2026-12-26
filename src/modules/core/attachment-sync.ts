@@ -1,7 +1,8 @@
 import { CloudProvider } from "../providers/provider";
 import { StateManager } from "./state-manager";
-import { computeFileHash } from "../crypto/hashing";
-import { showProgress, hideProgress } from "../ui/progress";
+import { computeFileHash, computeHash } from "../crypto/hashing";
+import { CancelToken, TransferCancelledError, transferMonitor } from "./transfer-monitor";
+import { errorMessage, isAuthError, runPool, withRetry } from "../utils/transfer";
 import { log, logError } from "../utils/logger";
 
 /**
@@ -15,6 +16,30 @@ import { log, logError } from "../utils/logger";
  * - When pulling, download only files not already present locally
  * - Max attachment size preference enforced before upload
  */
+
+/** Files downloaded at the same time. */
+const MAX_PARALLEL_DOWNLOADS = 3;
+/** Give up on the run after this many files in a row fail (server down, disk full). */
+const MAX_CONSECUTIVE_FAILURES = 6;
+
+/**
+ * - done: downloaded, or already present with the same content
+ * - kept-local: the local file differs and was left alone
+ * - unavailable: the cloud manifest does not list this file (yet)
+ */
+export type DownloadOutcome = "done" | "kept-local" | "unavailable";
+
+export interface DownloadJob {
+  item: any;
+  hash: string;
+}
+
+export interface DownloadSummary {
+  failed: number;
+  cancelled: boolean;
+  /** Set when the whole run stopped: sign-in needed or the server is unreachable. */
+  stoppedBy?: Error;
+}
 
 /** Hash manifest: maps sha256 hash → cloud file info */
 interface AttachmentManifest {
@@ -94,6 +119,16 @@ export class AttachmentSync {
     this.cloudFolder = cloudFolder;
   }
 
+  /** The cloud folder is being replaced: nothing counts as already uploaded. */
+  startEmptyManifest(): void {
+    this.manifest = { files: {} };
+  }
+
+  /** Read the manifest again before its next use. */
+  forgetManifest(): void {
+    this.manifest = null;
+  }
+
   /** Load the attachment manifest from cloud */
   async loadManifest(): Promise<void> {
     const manifestPath = `${this.cloudFolder}/attachments/_manifest.json`;
@@ -157,8 +192,11 @@ export class AttachmentSync {
   /**
    * Upload an attachment to cloud if not already present (dedup by hash).
    * Returns the hash if uploaded/exists, or null if skipped (too large, no file, etc.)
+   *
+   * Pass a token only when the caller publishes nothing after a cancellation.
+   * Otherwise uploads run to the end, so the cloud never lists missing files.
    */
-  async uploadAttachment(item: any): Promise<string | null> {
+  async uploadAttachment(item: any, token = new CancelToken()): Promise<string | null> {
     if (!item.isAttachment()) return null;
 
     const syncAttachments = Zotero.Prefs.get(
@@ -234,14 +272,16 @@ export class AttachmentSync {
     const ext = this.getFileExtension(filePath);
 
     log(`Uploading attachment ${item.key} → ${cloudPath} (${this.formatSize(stat.size)})`);
-    showProgress(
-      `Uploading ${item.getDisplayTitle() || item.key}...`,
-      0,
-    );
+    const name = item.getDisplayTitle?.() || item.key;
+    const failureKey = `upload:${item.key}`;
+    const transfer = transferMonitor.startFile(name);
 
     try {
       const fileData = await IOUtils.read(filePath);
-      await this.provider.upload(remotePath, fileData.buffer as ArrayBuffer);
+      await withRetry(
+        () => this.provider.upload(remotePath, fileData.buffer as ArrayBuffer),
+        token,
+      );
 
       // Update manifest with cloud path and item key
       this.manifest!.files[hash] = {
@@ -257,162 +297,156 @@ export class AttachmentSync {
       };
       await this.saveManifest();
 
-      showProgress(`Uploaded ${item.getDisplayTitle() || item.key}`, 100);
+      transferMonitor.finishFile(transfer, failureKey);
       log(`Uploaded attachment ${item.key}: ${hash}${ext}`);
       return hash;
     } catch (err) {
+      if (err instanceof TransferCancelledError) {
+        transferMonitor.abandonFile(transfer);
+        throw err;
+      }
       logError(`Failed to upload attachment ${item.key}`, err);
-      hideProgress();
+      transferMonitor.finishFile(transfer, failureKey, errorMessage(err));
       return null;
     }
   }
 
   /**
-   * Download an attachment from cloud by hash and link it to a Zotero item.
+   * Download one attachment by hash and link it to its Zotero item.
+   * Throws on failure; the content is verified before anything is written.
    */
-  async downloadAttachment(
-    item: any,
-    hash: string,
-  ): Promise<boolean> {
-    const syncAttachments = Zotero.Prefs.get(
-      "extensions.zotcloud.syncAttachments",
-    );
-    if (!syncAttachments) return false;
-    if (!hash) return false;
-
-    if (!this.manifest) await this.loadManifest();
+  private async downloadAttachment(item: any, hash: string): Promise<DownloadOutcome> {
     const entry = this.manifest!.files[hash];
     if (!entry) {
       log(`Hash ${hash.slice(0, 12)}... not found in attachment manifest`);
-      return false;
+      transferMonitor.record("info", `${item.getDisplayTitle?.() || item.key}: not in the cloud yet, will check again`);
+      return "unavailable";
     }
 
-    // Check if file already exists locally
     const localPath = await this.getAttachmentPath(item);
-    if (localPath) {
-      const exists = await IOUtils.exists(localPath);
-      if (exists) {
-        const localHash = await computeFileHash(localPath);
-        if (localHash === hash) {
-          log(`Attachment ${item.key} already exists locally with matching hash`);
-          return true;
-        }
-        // Local file diverged from cloud (e.g. annotated locally). Do NOT
-        // overwrite/repoint it — that silently discards local changes.
-        log(`Attachment ${item.key} differs locally (local ${localHash.slice(0, 8)} vs cloud ${hash.slice(0, 8)}); keeping local copy`);
-        return false;
-      }
+    if (localPath && await IOUtils.exists(localPath)) {
+      const localHash = await computeFileHash(localPath);
+      if (localHash === hash) return "done";
+      // Local file diverged from cloud (e.g. annotated locally). Do NOT
+      // overwrite/repoint it — that silently discards local changes.
+      log(`Attachment ${item.key} differs locally (local ${localHash.slice(0, 8)} vs cloud ${hash.slice(0, 8)}); keeping local copy`);
+      return "kept-local";
     }
 
-    // Download from cloud — use cloudPath if available, fall back to hash-based path
+    // A linked file lives where the user put it, maybe on a disk that is not
+    // connected now. Pointing it at Zotero storage would break the link.
+    if (item.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_FILE) {
+      log(`Attachment ${item.key} is a linked file; leaving its path alone`);
+      return "kept-local";
+    }
+
+    // Use cloudPath if available, fall back to hash-based path
     const remotePath = entry.cloudPath
       ? `${this.cloudFolder}/${entry.cloudPath}`
       : `${this.cloudFolder}/attachments/${hash}${entry.extension}`;
 
-    log(
-      `Downloading attachment ${item.key} (${this.formatSize(entry.size)})`,
-    );
-    showProgress(
-      `Downloading ${item.getDisplayTitle() || item.key}...`,
-      0,
-    );
+    log(`Downloading attachment ${item.key} (${this.formatSize(entry.size)})`);
+    const token = transferMonitor.token;
+    const transfer = transferMonitor.startFile(item.getDisplayTitle?.() || entry.originalName || item.key);
+    const failureKey = AttachmentSync.downloadKey(item.key);
 
     try {
-      const data = await this.provider.download(remotePath);
+      const data = await withRetry(async () => {
+        const buffer = await this.provider.download(remotePath, {
+          token,
+          onProgress: (loaded, total) =>
+            transferMonitor.progressFile(transfer, loaded, total || entry.size),
+        });
+        // A truncated transfer or a cloud path collision must never reach the
+        // library, so check the content before writing it.
+        const gotHash = await computeHash(new Uint8Array(buffer));
+        if (gotHash !== hash) {
+          throw new Error(`Content mismatch (got ${gotHash.slice(0, 8)}, want ${hash.slice(0, 8)})`);
+        }
+        return new Uint8Array(buffer);
+      }, token, (attempt, err) =>
+        transferMonitor.record("info", `${entry.originalName}: retry ${attempt} after: ${errorMessage(err)}`));
 
-      // Determine local storage path
+      token.throwIfCancelled();
       const storageDir = this.getStorageDir(item.key);
       await IOUtils.makeDirectory(storageDir, { ignoreExisting: true });
-
       const targetPath = PathUtils.join(storageDir, entry.originalName);
-      await IOUtils.write(targetPath, new Uint8Array(data));
+      // Write to a temporary file and rename: quitting midway must not leave a
+      // partial file that later looks like a local edit.
+      await IOUtils.write(targetPath, data, { tmpPath: `${targetPath}.zotcloud-part` });
 
-      // Integrity check: what we wrote MUST match the requested hash. A cloud
-      // path collision could otherwise hand this item a different item's file.
-      try {
-        const gotHash = await computeFileHash(targetPath);
-        if (gotHash !== hash) {
-          try { await IOUtils.remove(targetPath); } catch { /* ignore */ }
-          logError(
-            `Attachment ${item.key} hash mismatch (got ${gotHash.slice(0, 8)}, want ${hash.slice(0, 8)}) — discarded`,
-            new Error("attachment hash mismatch"),
-          );
-          hideProgress();
-          return false;
-        }
-      } catch { /* hashing failed — keep the file (best effort) */ }
-
-      // Update item's attachment path if needed
       if (item.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_URL) {
         item.attachmentPath = `storage:${entry.originalName}`;
         await item.saveTx({ skipNotifier: true });
       }
 
-      showProgress(
-        `Downloaded ${item.getDisplayTitle() || item.key}`,
-        100,
-      );
-      log(`Downloaded attachment ${item.key} to ${targetPath}`);
-      return true;
+      transferMonitor.finishFile(transfer, failureKey);
+      return "done";
     } catch (err) {
-      logError(`Failed to download attachment ${item.key}`, err);
-      hideProgress();
-      return false;
-    }
-  }
-
-  /**
-   * Sync all attachments for a batch of items.
-   * Used during push: uploads any attachments with changes.
-   */
-  async uploadBatch(items: any[]): Promise<Map<string, string>> {
-    const hashMap = new Map<string, string>(); // itemKey → hash
-    const attachments = items.filter((i) => i.isAttachment());
-    if (attachments.length === 0) return hashMap;
-
-    if (!this.manifest) await this.loadManifest();
-
-    let completed = 0;
-    for (const item of attachments) {
-      const hash = await this.uploadAttachment(item);
-      if (hash) {
-        hashMap.set(item.key, hash);
+      if (err instanceof TransferCancelledError) {
+        transferMonitor.abandonFile(transfer);
+      } else {
+        transferMonitor.finishFile(transfer, failureKey, errorMessage(err));
       }
-      completed++;
-      showProgress(
-        `Uploading attachments (${completed}/${attachments.length})`,
-        Math.round((completed / attachments.length) * 100),
-      );
+      throw err;
     }
+  }
 
-    return hashMap;
+  static downloadKey(itemKey: string): string {
+    return `download:${itemKey}`;
   }
 
   /**
-   * Download all missing attachments from cloud.
-   * Used during pull: downloads attachments referenced in remote events.
+   * Download files in the background, a few at a time. Each result is reported
+   * through onResult as soon as it is known so the caller can persist it.
    */
-  async downloadMissing(
-    attachmentEvents: Array<{ item: any; hash: string }>,
-  ): Promise<void> {
-    if (attachmentEvents.length === 0) return;
+  async downloadAll(
+    jobs: DownloadJob[],
+    onResult: (job: DownloadJob, outcome: DownloadOutcome | Error) => Promise<void>,
+  ): Promise<DownloadSummary> {
+    const summary: DownloadSummary = { failed: 0, cancelled: false };
+    if (jobs.length === 0) return summary;
 
-    if (!this.manifest) await this.loadManifest();
+    // Other devices keep adding files, so a manifest cached earlier is stale.
+    await this.loadManifest();
 
-    let completed = 0;
-    let failed = 0;
-    for (const { item, hash } of attachmentEvents) {
-      const ok = await this.downloadAttachment(item, hash);
-      if (!ok) failed++;
-      completed++;
-      showProgress(
-        `Downloading attachments (${completed}/${attachmentEvents.length})`,
-        Math.round((completed / attachmentEvents.length) * 100),
-      );
+    let consecutiveFailures = 0;
+    transferMonitor.beginRun("Downloading attachments", jobs.length, true);
+    try {
+      await runPool(jobs, MAX_PARALLEL_DOWNLOADS, async (job) => {
+        if (transferMonitor.token.cancelled) {
+          summary.cancelled = true;
+          return false;
+        }
+        try {
+          const outcome = await this.downloadAttachment(job.item, job.hash);
+          consecutiveFailures = 0;
+          transferMonitor.clearFailure(AttachmentSync.downloadKey(job.item.key));
+          await onResult(job, outcome);
+          return true;
+        } catch (err) {
+          if (err instanceof TransferCancelledError) {
+            summary.cancelled = true;
+            return false;
+          }
+          const error = err instanceof Error ? err : new Error(String(err));
+          summary.failed++;
+          if (isAuthError(error)) {
+            summary.stoppedBy = error;
+            return false;
+          }
+          await onResult(job, error);
+          if (++consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+            summary.stoppedBy = error;
+            return false;
+          }
+          return !summary.stoppedBy;
+        }
+      });
+    } finally {
+      transferMonitor.endRun();
     }
-    if (failed > 0) {
-      throw new Error(`${failed}/${attachmentEvents.length} attachments could not be downloaded`);
-    }
+    return summary;
   }
 
   // --- Delete ---
@@ -507,12 +541,12 @@ export class AttachmentSync {
 
     const libraryID = Zotero.Libraries.userLibraryID;
     let movedCount = 0;
-    let total = Object.keys(this.manifest.files).length;
-    let processed = 0;
+    transferMonitor.beginRun(
+      "Reorganizing attachments", Object.keys(this.manifest.files).length, false,
+    );
 
     for (const [hash, entry] of Object.entries(this.manifest.files)) {
-      processed++;
-      showProgress(`Reorganizing attachments (${processed}/${total})`, Math.round((processed / total) * 100));
+      transferMonitor.skipFile();
 
       // Find the Zotero item associated with this hash
       const item = await this.findItemByHash(hash, libraryID);
@@ -543,7 +577,7 @@ export class AttachmentSync {
       await this.saveManifest();
     }
 
-    hideProgress();
+    transferMonitor.endRun();
     log(`Reorganization complete: ${movedCount} files moved`);
     return movedCount;
   }

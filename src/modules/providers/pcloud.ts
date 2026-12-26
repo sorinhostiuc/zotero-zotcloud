@@ -1,4 +1,4 @@
-import { CloudProvider } from "./provider";
+import { AuthOptions, CloudProvider } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
   OAuthConfig,
@@ -8,6 +8,7 @@ import {
   removeTokens,
 } from "./oauth-helper";
 import { log } from "../utils/logger";
+import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
 
 /**
  * pCloud provider.
@@ -38,7 +39,7 @@ export class PCloudProvider implements CloudProvider {
     Zotero.Prefs.set("extensions.zotcloud.pcloud.clientSecret", clientSecret);
   }
 
-  async authenticate(): Promise<AuthToken> {
+  async authenticate(options: AuthOptions = {}): Promise<AuthToken> {
     this.oauthConfig.clientId =
       (Zotero.Prefs.get("extensions.zotcloud.pcloud.clientId") as string) || "";
     this.oauthConfig.clientSecret =
@@ -49,11 +50,15 @@ export class PCloudProvider implements CloudProvider {
     }
 
     const stored = loadTokens("pCloud");
-    if (stored && stored.expiresAt > Date.now() + 60000) {
+    // pCloud tokens do not expire; expiresAt is only the generic one-hour default.
+    // Treating it as real reopened the sign-in page on every later start.
+    if (stored && (!options.interactive || stored.expiresAt > Date.now() + 60000)) {
       this.token = stored;
       await this.detectDatacenter();
       return stored;
     }
+
+    if (!options.interactive) throw new AuthRequiredError("pCloud");
 
     this.token = await startOAuthFlow(this.oauthConfig);
     storeTokens("pCloud", this.token);
@@ -114,20 +119,25 @@ export class PCloudProvider implements CloudProvider {
     };
   }
 
-  async download(remotePath: string): Promise<ArrayBuffer> {
+  async download(remotePath: string, options: TransferOptions = {}): Promise<ArrayBuffer> {
     await this.ensureAuth();
 
     // Get file link first
-    const linkResp = await this.api("getfilelink", { path: remotePath });
+    const linkResp = await guard(this.api("getfilelink", { path: remotePath }), options.token);
+    if (linkResp.status === 401) throw new AuthRequiredError("pCloud");
     const linkData = await linkResp.json();
 
+    if (linkData.result === 1000 || linkData.result === 2000) {
+      throw new AuthRequiredError("pCloud");
+    }
     if (linkData.error) {
       throw new Error(`pCloud download failed: ${linkData.error}`);
     }
 
     const downloadUrl = `https://${linkData.hosts[0]}${linkData.path}`;
-    const response = await fetch(downloadUrl);
-    return response.arrayBuffer();
+    const response = await guard(fetch(downloadUrl), options.token);
+    if (!response.ok) throw new Error(`pCloud download failed: ${response.status}`);
+    return readBody(response, options);
   }
 
   async delete(remotePath: string): Promise<void> {

@@ -1,4 +1,13 @@
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
+import { TransferOptions } from "../utils/transfer";
+
+export interface AuthOptions {
+  /**
+   * Only an explicit user action (Connect in Settings) may set this. Without
+   * it a provider must throw AuthRequiredError instead of opening a browser.
+   */
+  interactive?: boolean;
+}
 
 /**
  * CloudProvider is the abstract interface that all cloud storage providers implement.
@@ -12,7 +21,7 @@ export interface CloudProvider {
   // --- Lifecycle ---
 
   /** Authenticate with the cloud provider (OAuth flow or credentials) */
-  authenticate(): Promise<AuthToken>;
+  authenticate(options?: AuthOptions): Promise<AuthToken>;
 
   /** Refresh an expired access token */
   refreshToken(): Promise<AuthToken>;
@@ -29,7 +38,7 @@ export interface CloudProvider {
   upload(remotePath: string, data: ArrayBuffer | string): Promise<FileMetadata>;
 
   /** Download a file from a remote path */
-  download(remotePath: string): Promise<ArrayBuffer>;
+  download(remotePath: string, options?: TransferOptions): Promise<ArrayBuffer>;
 
   /** Delete a file at a remote path */
   delete(remotePath: string): Promise<void>;

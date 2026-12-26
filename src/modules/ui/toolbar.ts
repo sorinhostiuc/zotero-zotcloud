@@ -1,5 +1,7 @@
 import { StateManager } from "../core/state-manager";
 import { SyncEngine } from "../core/sync-engine";
+import { transferMonitor } from "../core/transfer-monitor";
+import { openProgressWindow } from "./progress-window";
 
 /**
  * Toolbar sync status badge.
@@ -8,6 +10,8 @@ import { SyncEngine } from "../core/sync-engine";
  */
 
 let updateInterval: ReturnType<typeof setInterval> | null = null;
+let unsubscribe: (() => void) | null = null;
+const COMPACT_BELOW_PX = 1300;
 
 export function initToolbar(doc: Document): void {
   const stateManager = (Zotero.ZotCloud as any).stateManager as StateManager;
@@ -22,7 +26,8 @@ export function initToolbar(doc: Document): void {
   badge.id = "zotcloud-sync-badge";
   badge.style.cssText =
     "display:flex;align-items:center;gap:6px;padding:4px 10px;" +
-    "border-radius:6px;cursor:pointer;margin-left:8px;font-size:12px;font-weight:500;";
+    "border-radius:6px;cursor:pointer;margin-left:8px;font-size:12px;font-weight:500;" +
+    "white-space:nowrap;";
 
   // Status indicator dot
   const dot = doc.createElement("span");
@@ -45,14 +50,29 @@ export function initToolbar(doc: Document): void {
 
   // Click to sync
   badge.addEventListener("click", () => {
-    syncEngine.syncNow();
+    syncEngine.syncNow({ manual: true });
   });
+
+  // Details on demand: progress, journal, errors, cancel
+  const details = doc.createElement("button");
+  details.id = "zotcloud-details";
+  details.textContent = "\u22ef";
+  details.title = "ZotCloud: transfer progress, journal and errors";
+  details.style.cssText =
+    "flex-shrink:0;margin-left:4px;padding:2px 8px;border:1px solid #c0c0b8;border-radius:6px;" +
+    "background:transparent;color:inherit;cursor:pointer;";
+  details.addEventListener("click", () => openProgressWindow());
 
   // Create container and append to toolbar
   const container = doc.createElement("div");
   container.id = "zotcloud-toolbar-container";
+  container.style.cssText = "display:flex;align-items:center;flex-shrink:0;";
   container.appendChild(badge);
-  toolbar.appendChild(container);
+  container.appendChild(details);
+  // Before the search field: at the end it is cut off when the window is narrow.
+  const search = doc.getElementById("zotero-tb-search-spinner");
+  if (search?.parentNode === toolbar) toolbar.insertBefore(container, search);
+  else toolbar.appendChild(container);
 
   // Start periodic status updates
   updateToolbarStatus(doc, stateManager);
@@ -60,9 +80,12 @@ export function initToolbar(doc: Document): void {
     () => updateToolbarStatus(doc, stateManager),
     5000,
   );
+  unsubscribe = transferMonitor.subscribe(() => updateToolbarStatus(doc, stateManager));
 }
 
 export function destroyToolbar(): void {
+  unsubscribe?.();
+  unsubscribe = null;
   if (updateInterval) {
     clearInterval(updateInterval);
     updateInterval = null;
@@ -78,6 +101,7 @@ function updateToolbarStatus(doc: Document, stateManager: StateManager): void {
   if (!dot || !text || !meta || !badge) return;
 
   const state = stateManager.getSyncState();
+  const transfers = transferMonitor.getState();
   const providerName = state.provider
     ? state.provider.charAt(0).toUpperCase() + state.provider.slice(1)
     : "";
@@ -92,7 +116,9 @@ function updateToolbarStatus(doc: Document, stateManager: StateManager): void {
       break;
     case "syncing":
       dot.style.background = "#378add";
-      text.textContent = "Syncing...";
+      text.textContent = transfers.label
+        ? `Syncing ${transfers.done}/${transfers.total}`
+        : "Syncing...";
       text.style.color = "#185fa5";
       badge.style.background = "#e6f1fb";
       badge.style.border = "1px solid #378add";
@@ -111,6 +137,34 @@ function updateToolbarStatus(doc: Document, stateManager: StateManager): void {
       badge.style.background = "#fcebeb";
       badge.style.border = "1px solid #a32d2d";
       break;
+  }
+
+  // Problems stay visible here instead of interrupting with a dialog.
+  const problems = transfers.failures.length + transfers.notices.length;
+  if (transfers.paused) {
+    text.textContent = "ZotCloud paused";
+    badge.title = "Automatic sync is paused. Click to resume and sync now.";
+  } else {
+    badge.title = transfers.notices.map(notice => notice.text).join("\n") || "Click to sync now";
+    if (problems > 0) {
+      if (state.status === "idle") {
+        dot.style.background = "#ba7517";
+        text.textContent = "ZotCloud";
+      }
+      text.textContent += ` (${problems} problem${problems > 1 ? "s" : ""})`;
+    }
+  }
+
+  // In a narrow window keep only the dot, unless there is something to report.
+  const compact = (doc.defaultView?.innerWidth || 0) < COMPACT_BELOW_PX;
+  const quiet = state.status === "idle" && !transfers.paused && problems === 0;
+  text.hidden = compact && quiet;
+  meta.hidden = compact;
+  if (compact) {
+    badge.title = `${text.textContent}\n${badge.title}`;
+    if (transfers.paused) text.textContent = "Paused";
+    else if (problems > 0) text.textContent = `\u26a0 ${problems}`;
+    else if (transfers.label) text.textContent = `${transfers.done}/${transfers.total}`;
   }
 
   // Time since last sync

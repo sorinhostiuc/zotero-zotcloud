@@ -4,11 +4,11 @@
  */
 
 export async function computeFileHash(filePath: string): Promise<string> {
-  // Read file as ArrayBuffer
-  const file = await IOUtils.read(filePath);
+  return computeHash(await IOUtils.read(filePath));
+}
 
-  // Compute SHA-256
-  const hashBuffer = await crypto.subtle.digest("SHA-256", file);
+export async function computeHash(data: Uint8Array): Promise<string> {
+  const hashBuffer = await crypto.subtle.digest("SHA-256", data as BufferSource);
   const hashArray = Array.from(new Uint8Array(hashBuffer));
   return hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
 }

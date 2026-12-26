@@ -1,0 +1,104 @@
+/**
+ * Persistent queue of attachment files that still have to be downloaded.
+ *
+ * Metadata is applied first and files follow in the background, so the queue
+ * must survive cancelling, quitting and crashes: a snapshot is applied only
+ * once and would not list the missing files again.
+ */
+
+export interface PendingDownload {
+  provider: string;
+  libraryID: number;
+  itemKey: string;
+  hash: string;
+  attempts: number;
+  lastError: string | null;
+}
+
+const TABLE = "zotcloudPendingDownloads";
+const RETRY_BASE_MS = 5 * 60 * 1000;
+const RETRY_MAX_MS = 24 * 60 * 60 * 1000;
+
+export class PendingDownloads {
+  private static initialized = false;
+
+  static async init(): Promise<void> {
+    if (this.initialized) return;
+    await Zotero.DB.queryAsync(`
+      CREATE TABLE IF NOT EXISTS ${TABLE} (
+        provider TEXT NOT NULL,
+        libraryID INTEGER NOT NULL,
+        itemKey TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        nextAttempt INTEGER NOT NULL DEFAULT 0,
+        lastError TEXT,
+        PRIMARY KEY (provider, libraryID, itemKey)
+      )
+    `);
+    this.initialized = true;
+  }
+
+  /** Hash queued for this file, if any. */
+  static async queuedHash(provider: string, libraryID: number, itemKey: string): Promise<string | null> {
+    await this.init();
+    const rows = await Zotero.DB.queryAsync(
+      `SELECT hash FROM ${TABLE} WHERE provider = ? AND libraryID = ? AND itemKey = ?`,
+      [provider, libraryID, itemKey],
+    );
+    return rows?.[0]?.hash ?? null;
+  }
+
+  /** Queue a file. Re-queuing the same content keeps its retry schedule. */
+  static async add(provider: string, libraryID: number, itemKey: string, hash: string): Promise<void> {
+    if (await this.queuedHash(provider, libraryID, itemKey) === hash) return;
+    await Zotero.DB.queryAsync(
+      `INSERT OR REPLACE INTO ${TABLE} (provider, libraryID, itemKey, hash) VALUES (?, ?, ?, ?)`,
+      [provider, libraryID, itemKey, hash],
+    );
+  }
+
+  /** Files ready to download now; `force` ignores the retry schedule. */
+  static async due(provider: string, force: boolean): Promise<PendingDownload[]> {
+    await this.init();
+    return this.toRecords(await Zotero.DB.queryAsync(
+      `SELECT * FROM ${TABLE} WHERE provider = ? AND nextAttempt <= ? ORDER BY attempts, rowid`,
+      [provider, force ? Number.MAX_SAFE_INTEGER : Date.now()],
+    ));
+  }
+
+  static async withErrors(): Promise<PendingDownload[]> {
+    await this.init();
+    return this.toRecords(await Zotero.DB.queryAsync(
+      `SELECT * FROM ${TABLE} WHERE lastError IS NOT NULL`,
+    ));
+  }
+
+  /** Reschedule with growing delays. A null error means "not in the cloud yet". */
+  static async postpone(entry: PendingDownload, error: string | null): Promise<void> {
+    const delay = Math.min(RETRY_BASE_MS * 2 ** entry.attempts, RETRY_MAX_MS);
+    await Zotero.DB.queryAsync(
+      `UPDATE ${TABLE} SET attempts = attempts + 1, nextAttempt = ?, lastError = ?
+       WHERE provider = ? AND libraryID = ? AND itemKey = ? AND hash = ?`,
+      [Date.now() + delay, error, entry.provider, entry.libraryID, entry.itemKey, entry.hash],
+    );
+  }
+
+  static async remove(entry: PendingDownload): Promise<void> {
+    await Zotero.DB.queryAsync(
+      `DELETE FROM ${TABLE} WHERE provider = ? AND libraryID = ? AND itemKey = ? AND hash = ?`,
+      [entry.provider, entry.libraryID, entry.itemKey, entry.hash],
+    );
+  }
+
+  private static toRecords(rows: any[] | undefined): PendingDownload[] {
+    return (rows || []).map((row: any) => ({
+      provider: row.provider,
+      libraryID: row.libraryID,
+      itemKey: row.itemKey,
+      hash: row.hash,
+      attempts: row.attempts,
+      lastError: row.lastError,
+    }));
+  }
+}

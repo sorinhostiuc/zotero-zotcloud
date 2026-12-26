@@ -1,4 +1,4 @@
-import { CloudProvider } from "./provider";
+import { AuthOptions, CloudProvider } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
   OAuthConfig,
@@ -9,6 +9,7 @@ import {
   removeTokens,
 } from "./oauth-helper";
 import { log, logError } from "../utils/logger";
+import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
 
 /**
  * Google Drive provider.
@@ -48,7 +49,7 @@ export class GoogleDriveProvider implements CloudProvider {
     Zotero.Prefs.set("extensions.zotcloud.gdrive.clientSecret", clientSecret);
   }
 
-  async authenticate(): Promise<AuthToken> {
+  async authenticate(options: AuthOptions = {}): Promise<AuthToken> {
     // Load credentials from prefs
     this.oauthConfig.clientId =
       (Zotero.Prefs.get("extensions.zotcloud.gdrive.clientId") as string) || "";
@@ -80,10 +81,13 @@ export class GoogleDriveProvider implements CloudProvider {
         storeTokens("GoogleDrive", this.token);
         log("Google Drive: refreshed token");
         return this.token;
-      } catch {
+      } catch (err) {
+        // Offline or expired: a background sync must never open the browser.
+        if (!options.interactive) throw err;
         log("Google Drive: refresh failed, starting new flow");
       }
     }
+    if (!options.interactive) throw new AuthRequiredError("Google Drive");
 
     // Start new OAuth flow
     this.token = await startOAuthFlow(this.oauthConfig);
@@ -168,7 +172,7 @@ export class GoogleDriveProvider implements CloudProvider {
     return this.toFileMetadata(result, remotePath);
   }
 
-  async download(remotePath: string): Promise<ArrayBuffer> {
+  async download(remotePath: string, options?: TransferOptions): Promise<ArrayBuffer> {
     await this.ensureAuth();
 
     const fileId = await this.resolveFileId(remotePath);
@@ -177,9 +181,12 @@ export class GoogleDriveProvider implements CloudProvider {
     const response = await this.apiRequest(
       `${API_BASE}/files/${fileId}?alt=media`,
       "GET",
+      undefined,
+      undefined,
+      options,
     );
 
-    return response.arrayBuffer();
+    return readBody(response, options);
   }
 
   async delete(remotePath: string): Promise<void> {
@@ -305,19 +312,24 @@ export class GoogleDriveProvider implements CloudProvider {
     method: string,
     body?: any,
     extraHeaders?: Record<string, string>,
+    transfer?: TransferOptions,
   ): Promise<Response> {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${this.token!.accessToken}`,
       ...extraHeaders,
     };
 
-    const response = await fetch(url, { method, headers, body });
+    const send = () => {
+      const request = fetch(url, { method, headers, body });
+      return transfer ? guard(request, transfer.token) : request;
+    };
+    let response = await send();
 
     if (response.status === 401) {
       // Token expired — refresh and retry
       await this.refreshToken();
       headers.Authorization = `Bearer ${this.token!.accessToken}`;
-      return fetch(url, { method, headers, body });
+      response = await send();
     }
 
     if (!response.ok && method !== "DELETE") {
