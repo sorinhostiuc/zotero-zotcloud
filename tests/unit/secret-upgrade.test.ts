@@ -119,8 +119,7 @@ describe("unlocked without notice (G-14)", () => {
   });
 
   it("moves everything at the next sync", async () => {
-    const { ChangeLog } = await import("../../src/modules/core/change-log");
-    vi.spyOn(ChangeLog, "init").mockResolvedValue();
+    // Nothing else of the sync works in this bare engine; the move comes first.
     const { SyncEngine } = await import("../../src/modules/core/sync-engine");
     const engine = new SyncEngine({ deviceId: "d" } as any, { drainEvents: () => [] } as any) as any;
     engine.provider = {};
