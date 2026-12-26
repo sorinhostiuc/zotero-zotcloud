@@ -20,7 +20,7 @@ describe("StateManager vector clock persistence", () => {
     const sm1 = new StateManager();
     await sm1.init();
     sm1.incrementClock();
-    sm1.incrementClock();              // dev-A -> 2
+    const { "dev-A": mine } = sm1.incrementClock();
     sm1.mergeClock({ "dev-B": 20307 }); // remember what we saw from dev-B
 
     // Simulate a Zotero restart: a fresh instance reads the same pref store.
@@ -28,7 +28,7 @@ describe("StateManager vector clock persistence", () => {
     await sm2.init();
 
     const clock = sm2.getClock();
-    expect(clock["dev-A"]).toBe(2);
+    expect(clock["dev-A"]).toBe(mine);
     expect(clock["dev-B"]).toBe(20307);
   });
 
@@ -50,12 +50,23 @@ describe("StateManager vector clock persistence", () => {
     expect(sm.getAppliedSnapshot("dev-B")).toBe(1000);
   });
 
-  it("resetClock clears remote counters and persists the reset", async () => {
+  it("numbers only grow, also when the computer's clock is set back (A-23)", async () => {
     const sm = new StateManager();
     await sm.init();
+    const now = vi.spyOn(Date, "now").mockReturnValue(5_000_000);
+    const first = sm.nextSeq();
+    now.mockReturnValue(1_000);
+    expect(sm.nextSeq()).toBe(first + 1);
+    now.mockRestore();
+  });
+
+  it("resetClock clears remote counters but keeps this device's own number (A-11)", async () => {
+    const sm = new StateManager();
+    await sm.init();
+    const own = sm.nextSeq();
     sm.mergeClock({ "dev-B": 9 });
     sm.resetClock();
-    expect(sm.getClock()).toEqual({ "dev-A": 0 });
+    expect(sm.getClock()).toEqual({ "dev-A": own });
 
     const sm2 = new StateManager();
     await sm2.init();

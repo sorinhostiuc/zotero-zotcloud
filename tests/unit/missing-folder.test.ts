@@ -20,7 +20,7 @@ describe("a manifest naming a device without a changelog folder (G-01, D-04)", (
   it("still applies the other devices' changes", async () => {
     await client.sync();
     expect([...client.items.keys()]).toEqual(["K"]);
-    expect(client.monitor.getState().notices.filter((n: any) => n.key.startsWith("sync:"))).toEqual([]);
+    expect(client.monitor.getState().notices.filter((n: any) => n.text.startsWith("webdav:"))).toEqual([]);
   });
 
   it("does not treat another listing failure as an empty folder", async () => {
