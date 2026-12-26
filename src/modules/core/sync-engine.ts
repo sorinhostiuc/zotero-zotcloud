@@ -4,7 +4,7 @@ import { StateManager } from "./state-manager";
 import { CloudChanges, CloudLog, PreparedSnapshot, Remote } from "./cloud-log";
 import { libOf, libraryIDOf, parseRef, refId } from "./entity";
 import { ApplyOptions, Replica } from "./replica";
-import { loadLibraries, loadLibrary } from "./library-data";
+import { loadLibraries, loadLibrary, titleOf } from "./library-data";
 import { transferSlots } from "./queue-manager";
 import { AttachmentSync } from "./attachment-sync";
 import { PendingDownloads } from "./pending-downloads";
@@ -353,7 +353,7 @@ export class SyncEngine {
     for (const [key, entry] of failed) {
       await loadLibrary(entry.libraryID);
       const item = Zotero.Items.getByLibraryAndKey(entry.libraryID, entry.itemKey) as any;
-      const name = item?.getDisplayTitle?.() || entry.itemKey;
+      const name = item ? titleOf(item) : entry.itemKey;
       transferMonitor.setFailure(key, `${name}: ${entry.lastError}`);
     }
     await showFileConflicts();

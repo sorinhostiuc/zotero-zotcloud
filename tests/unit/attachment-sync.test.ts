@@ -57,6 +57,28 @@ describe("reorganize", () => {
     void sync;
   });
 
+  it.skipIf(ENCRYPTED)("G-22: waits until Zotero has loaded the library, and tells of items it cannot read", async () => {
+    const { sha } = await import("./file-world");
+    const { cloud } = await world({});
+    cloud.put(LIST, JSON.stringify({ files: { [sha("data")]: entry({ itemKeys: ["A"] }) } }));
+    const client = await createClient(cloud, "d");
+    const item = client.add("A", "data");
+    let loaded = false, broken = false;
+    const getField = item.getField;
+    item.getField = (name: string) => {
+      if (!loaded || broken) throw Object.assign(new Error("'itemData' not loaded"), { name: "UnloadedDataException" });
+      return getField(name);
+    };
+    client.use();
+    (globalThis as any).Zotero.Libraries.get = () => ({ name: "My Library", waitForDataLoad: async () => { loaded = true; } });
+    const before = cloud.manifest().files[sha("data")].cloudPath;
+    broken = true;
+    await expect(client.engine.getAttachmentSync().reorganizeAttachments()).rejects.toThrow();
+    expect(cloud.manifest().files[sha("data")].cloudPath).toBe(before);
+    broken = loaded = false;
+    expect(await client.engine.getAttachmentSync().reorganizeAttachments()).toBe(1);
+  });
+
   it("moves files, and one interrupted between copy and manifest is still found", async () => {
     const { cloud } = await world({});
     const { sha } = await import("./file-world");

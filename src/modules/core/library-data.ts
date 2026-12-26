@@ -35,3 +35,12 @@ export async function loadLibraries(libraryIDs: Iterable<number | null>): Promis
 
 export const isUnloaded = (err: unknown): boolean =>
   (err as Error)?.name === "UnloadedDataException" || /UnloadedDataException|not (yet )?loaded/i.test(String(err));
+
+/** What to call an item in a message, also one that cannot be read. */
+export function titleOf(item: any): string {
+  try {
+    return item.getDisplayTitle?.() || item.key;
+  } catch {
+    return item.key;
+  }
+}
