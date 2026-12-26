@@ -19,6 +19,7 @@ const PROVIDER_REQUESTS = [
 /** Refuse all further requests of this provider instance. disconnect() stays. */
 export function sealProvider(provider: any): void {
   if (!provider) return;
+  provider.sealWith?.(sealProvider); // the one behind a gate as well
   for (const name of PROVIDER_REQUESTS) {
     if (typeof provider[name] === "function") {
       provider[name] = async () => { throw new TransferCancelledError(); };

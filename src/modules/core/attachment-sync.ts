@@ -510,7 +510,8 @@ export class AttachmentSync {
   ): Promise<string> {
     let wanted: string;
     try {
-      wanted = this.resolveCloudPath(item);
+      wanted = this.provider.encrypted
+        ? `attachments/${local.hash}${/\.\w{1,10}$/.exec(local.path)?.[0] || ""}` : this.resolveCloudPath(item);
     } catch (err) {
       // Fallback to flat hash-based path if metadata extraction fails
       wanted = `attachments/${local.hash}${this.getFileExtension(local.path)}`;
@@ -1059,6 +1060,7 @@ export class AttachmentSync {
 
   /** Remember that an item's file should be elsewhere under the current settings. */
   private planMove(item: any, hash: string, files: AttachmentManifest["files"], moves: Map<string, string>): void {
+    if (this.provider.encrypted) return; // names say nothing there
     const entry = files[hash];
     let wanted: string;
     try { wanted = this.resolveCloudPath(item); } catch { return; }
