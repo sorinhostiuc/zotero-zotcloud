@@ -16,7 +16,11 @@ export class NotFoundError extends Error {
   }
 }
 
-/** The service asked us to slow down. The retry policy belongs to the caller. */
+/**
+ * The service asked us to slow down. retryAfterMs is 0 if it only is
+ * unavailable for now (503) and did not name a time: that may concern one
+ * request, so the usual short waits apply. The retry policy belongs to the caller.
+ */
 export class RateLimitError extends Error {
   constructor(message: string, readonly retryAfterMs: number) {
     super(message);
@@ -72,7 +76,7 @@ export function httpError(
   const message = `${service} ${what} failed: ${status} ${detail}`.trim();
   if (status === 401) return new AuthRequiredError(service);
   if (status === 429 || status === 503) {
-    return new RateLimitError(message, parseRetryAfter(retryAfter));
+    return new RateLimitError(message, status === 503 && !retryAfter ? 0 : parseRetryAfter(retryAfter));
   }
   if (status === 507) return new QuotaError(message);
   if ([400, 403, 405, 410, 413, 415].includes(status)) return new PermanentError(message);

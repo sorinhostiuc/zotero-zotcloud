@@ -139,8 +139,10 @@ export function useDisk(): void {
   disk.clear();
   io.largest = 0;
   const seen = (n: number) => { io.largest = Math.max(io.largest, n); };
-  (globalThis as any).PathUtils = { tempDir: "/tmp", join: (...p: string[]) => p.join("/") };
+  (globalThis as any).PathUtils = { tempDir: "/tmp", profileDir: "/profile", join: (...p: string[]) => p.join("/") };
   (globalThis as any).IOUtils = {
+    // Only logins.json, of the profile in use.
+    readJSON: async () => ({ logins: (globalThis as any).Services.logins.disk }),
     stat: async (p: string) => ({ size: disk.get(p)!.length }),
     read: async (p: string, { offset = 0, maxBytes }: any = {}) => {
       const data = disk.get(p)!.slice(offset, maxBytes ? offset + maxBytes : undefined);

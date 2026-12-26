@@ -3,7 +3,8 @@ import { StateManager } from "./state-manager";
 import { computeFileHash, computeHash } from "../crypto/hashing";
 import { CancelToken, TransferCancelledError, transferMonitor } from "./transfer-monitor";
 import {
-  cancellable, classifyFailure, errorMessage, FailureKind, isNotFoundError, LocalDiskError, retryAfter, runPool, withRetry,
+  cancellable, cancellableDelay, classifyFailure, errorMessage, FailureKind, isNotFoundError, LocalDiskError, PoolPlace,
+  retryAfter, runPool, withRetry,
 } from "../utils/transfer";
 import { NotFoundError, PermanentError } from "../utils/errors";
 import { log, logError } from "../utils/logger";
@@ -72,6 +73,8 @@ export interface DownloadSummary {
   /** Set when the whole run stopped: sign-in needed, disk full or the server is unreachable. */
   stoppedBy?: Error;
 }
+
+type Pause = (ms: number, err: unknown) => Promise<void>;
 
 export interface UploadJob {
   item: any;
@@ -294,6 +297,21 @@ export class AttachmentSync {
     return `download:${connection}:${libraryID}:${itemKey}`;
   }
 
+  /**
+   * Run a transfer in a slot. `pause` is for the time before a retry: the slot
+   * and the place in the run go to other files. Only if the service itself
+   * names a time (429, Retry-After) do the others slow down too.
+   */
+  private inSlot<T>(token: CancelToken, place: PoolPlace, transfer: (pause: Pause) => Promise<T>): Promise<T> {
+    return transferSlots.run(this.connection, token, slot => transfer(async (ms, err) => {
+      const asked = retryAfter(err);
+      if (asked) transferSlots.throttle(this.connection, asked);
+      slot.release();
+      await place.pause(() => cancellableDelay(ms, token));
+      await slot.acquire();
+    }));
+  }
+
   // --- Upload ---
 
   /**
@@ -349,7 +367,7 @@ export class AttachmentSync {
         return failure;
       };
 
-      await runPool(jobs, MAX_PARALLEL_TRANSFERS, async (job) => {
+      await runPool(jobs, MAX_PARALLEL_TRANSFERS, async (job, place) => {
         if (token.cancelled) return false;
         const { item, entry } = job;
         const key = AttachmentSync.uploadKey(this.connection, item.libraryID, item.key);
@@ -384,9 +402,9 @@ export class AttachmentSync {
             transfer = transferMonitor.startFile(name, () => own.token.cancel());
             const id = transfer;
             log(`Uploading attachment ${item.key} → ${path} (${this.formatSize(local.size)})`);
-            await transferSlots.run(this.connection, own.token, async () => {
+            await this.inSlot(own.token, place, async (pause) => {
               await PendingUploads.mark(entry, "sending", local.hash, path);
-              await this.send(path, local.path, local, own.token, name,
+              await this.send(path, local.path, local, own.token, name, pause,
                 loaded => transferMonitor.progressFile(id, loaded, local.size));
               await PendingUploads.mark(entry, "sent", local.hash, path);
             });
@@ -399,7 +417,7 @@ export class AttachmentSync {
           let companions: CompanionFile[];
           try {
             cloudPath = await work;
-            companions = await this.sendCompanions(item, local, run.files, run.directories, own.token);
+            companions = await this.sendCompanions(item, local, run.files, run.directories, own.token, place);
           } finally {
             run.inFlight.delete(local.hash);
           }
@@ -544,7 +562,7 @@ export class AttachmentSync {
 
   /** Send one file and check what arrived. */
   private async send(
-    path: string, localPath: string, file: { hash: string; size: number }, token: CancelToken, name: string,
+    path: string, localPath: string, file: { hash: string; size: number }, token: CancelToken, name: string, pause: Pause,
     onProgress?: (loaded: number) => void,
   ): Promise<void> {
     const remotePath = `${this.cloudFolder}/${path}`;
@@ -559,7 +577,7 @@ export class AttachmentSync {
       }
       await this.verifyUpload(remotePath, localPath, file, token);
     }, token, (attempt, err) =>
-      transferMonitor.record("info", `${name}: retry ${attempt} after: ${errorMessage(err)}`));
+      transferMonitor.record("info", `${name}: retry ${attempt} after: ${errorMessage(err)}`), pause);
     // A file streamed from the disk may have been edited meanwhile.
     if (this.provider.uploadFile && await computeFileHash(localPath) !== file.hash) {
       throw new Error("The file changed during the upload");
@@ -610,6 +628,7 @@ export class AttachmentSync {
 
   private async sendCompanions(
     item: any, local: LocalFile, files: AttachmentManifest["files"], directories: CloudDirectories, token: CancelToken,
+    place: PoolPlace,
   ): Promise<CompanionFile[]> {
     const listed: CompanionFile[] = [];
     for (const { name, path } of await this.companionsOf(item, local.path)) {
@@ -617,7 +636,7 @@ export class AttachmentSync {
       const hash = await computeFileHash(path);
       const target = companionPath(hash);
       if (!await directories.has(target, size)) {
-        await transferSlots.run(this.connection, token, () => this.send(target, path, { hash, size }, token, name));
+        await this.inSlot(token, place, pause => this.send(target, path, { hash, size }, token, name, pause));
         await directories.add(target, size);
       }
       listed.push({ name, hash, size });
@@ -690,7 +709,7 @@ export class AttachmentSync {
    * Throws on failure; the content is verified before anything is written.
    */
   private async downloadAttachment(
-    { item, hash }: DownloadJob, { files, purged }: AttachmentManifest, runToken: CancelToken,
+    { item, hash }: DownloadJob, { files, purged }: AttachmentManifest, runToken: CancelToken, place: PoolPlace,
   ): Promise<DownloadOutcome> {
     const label = item.getDisplayTitle?.() || item.key;
     const entry = files[hash];
@@ -753,7 +772,7 @@ export class AttachmentSync {
       const name = localFileName(wantedName, !!Zotero.isWin);
       const storageDir = this.getStorageDir(item.key);
       const targetPath = PathUtils.join(storageDir, name);
-      await transferSlots.run(this.connection, own.token, async () => {
+      await this.inSlot(own.token, place, async (pause) => {
         // Before spending the bandwidth.
         await this.checkFolder(storageDir, entry.size);
         for (const companion of await this.missingCompanions(item, entry)) {
@@ -761,10 +780,11 @@ export class AttachmentSync {
           if (companion.name.includes("/")) {
             await IOUtils.makeDirectory(PathUtils.parent(target), { ignoreExisting: true });
           }
-          await this.fetchVerified([companionPath(companion.hash)], companion, target, own.token, companion.name);
+          await this.fetchVerified([companionPath(companion.hash)], companion, target, own.token, companion.name, { pause });
         }
         if (companionsOnly) return;
         const fetch = (paths: string[]) => this.fetchVerified(paths, { hash, size: entry.size }, targetPath, own.token, entry.originalName, {
+          pause,
           onProgress: (loaded, total) => transferMonitor.progressFile(transfer, loaded, total || entry.size),
           mayReplace: replace !== null,
           beforeWriting: async () => {
@@ -837,7 +857,7 @@ export class AttachmentSync {
    */
   private async fetchVerified(
     paths: string[], file: { hash: string; size: number }, targetPath: string, token: CancelToken, name: string,
-    options: { onProgress?: (loaded: number, total: number) => void; beforeWriting?: () => Promise<void>; mayReplace?: boolean } = {},
+    options: { onProgress?: (loaded: number, total: number) => void; beforeWriting?: () => Promise<void>; mayReplace?: boolean; pause?: Pause } = {},
   ): Promise<void> {
     // Short on purpose: the name of the file may already be as long as the system allows.
     const tmpPath = PathUtils.join(PathUtils.parent(targetPath), `.zc-${generateUUID().slice(0, 8)}.part`);
@@ -858,7 +878,7 @@ export class AttachmentSync {
       token.throwIfCancelled();
       await IOUtils.write(tmpPath, data);
     }, token, (attempt, err) =>
-      transferMonitor.record("info", `${name}: retry ${attempt} after: ${errorMessage(err)}`));
+      transferMonitor.record("info", `${name}: retry ${attempt} after: ${errorMessage(err)}`), options.pause);
 
     try {
       for (let i = 0; ; i++) {
@@ -951,14 +971,14 @@ export class AttachmentSync {
     transferMonitor.beginRun("Downloading attachments", jobs.length, true);
     try {
       const manifest = await withRetry(() => this.manifests.read(), token);
-      await runPool(jobs, MAX_PARALLEL_TRANSFERS, async (job) => {
+      await runPool(jobs, MAX_PARALLEL_TRANSFERS, async (job, place) => {
         if (token.cancelled) {
           summary.cancelled = true;
           return false;
         }
         const key = AttachmentSync.downloadKey(this.connection, job.item.libraryID, job.item.key);
         try {
-          const outcome = await this.downloadAttachment(job, manifest, token);
+          const outcome = await this.downloadAttachment(job, manifest, token, place);
           consecutiveFailures = 0;
           summary.done++;
           transferMonitor.clearFailure(key);
