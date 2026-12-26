@@ -623,6 +623,7 @@ export class SyncEngine {
             reconciled++;
             conn.lastSyncedTimestamp = Date.now();
           } catch (err) {
+            if (this._stopped) throw new TransferCancelledError();
             errors.push(`${conn.key}: ${em(err)}`);
             logError(`Force sync failed for ${conn.key}`, err);
           }

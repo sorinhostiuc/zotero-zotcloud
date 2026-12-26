@@ -180,6 +180,21 @@ describe("cancel never leaves the cloud incomplete", () => {
     expect(world.engine.stopped).toBe(true);
     expect(world.localFiles()).toEqual(["A1", "A2", "A3"]);
   });
+
+  it("plugin shutdown during Force Full Sync ends as cancelled, not as an error", async () => {
+    for (const key of ["A1", "A2", "A3"]) world.addItem(key, key);
+    const upload = world.provider.upload;
+    const log = (globalThis as any).Zotero.log;
+    world.provider.upload = async (p: string, data: any) => {
+      await upload(p, data);
+      if (p.endsWith(".pdf") && !world.engine.stopped) {
+        world.engine.stop();
+        log.mockClear(); // only what the shutdown itself reports matters
+      }
+    };
+    await expect(world.engine.forceFullSync()).rejects.toMatchObject({ name: "TransferCancelledError" });
+    expect(log.mock.calls.filter((call: any[]) => String(call[0]).includes("ERROR"))).toEqual([]);
+  });
 });
 
 it("a second Push local → Cloud uploads the files again", async () => {
