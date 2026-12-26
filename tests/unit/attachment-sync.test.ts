@@ -52,7 +52,7 @@ describe("reorganize", () => {
     await expect(client.engine.getAttachmentSync().reorganizeAttachments()).rejects.toThrow();
     expect(cloud.paths("f.pdf")).toHaveLength(1);
     expect(cloud.manifest().files[hash]).toMatchObject({ cloudPath: "attachments/f.pdf" });
-    expect(cloud.manifest().files[hash].movingTo).toBeUndefined();
+    expect(cloud.manifest().files[hash].movingTo).toBeTruthy(); // to be tried again
     void sync;
   });
 

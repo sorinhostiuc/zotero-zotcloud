@@ -170,6 +170,12 @@ export async function queueUnsyncedFiles(conn: FileConnection): Promise<void> {
     const wanted = current.get(item.key);
     if (wanted && wanted !== hash) await PendingDownloads.add(conn.key, libraryID, item.key, wanted);
   }
+  try {
+    await conn.attachmentSync.finishMoves(files);
+  } catch (err) {
+    if (err instanceof TransferCancelledError) throw err;
+    log(`Unfinished moves will be tried again: ${errorMessage(err)}`); // no reason to stop the sync
+  }
 }
 
 /**

@@ -49,6 +49,8 @@ export interface ManifestEntry {
   companions?: Record<string, CompanionFile[]>;
   /** The file is being moved here; after a crash it is at one of the two paths. */
   movingTo?: string;
+  /** The device that moves it, and that tries again after a failure. */
+  movingBy?: string;
   /**
    * Set by a cleanup: the file may be removed when this is old enough (see
    * cloud-plan.ts). Whoever needs the content of a marked entry must not count
@@ -107,11 +109,21 @@ export function allPaths(hash: string, entry: ManifestEntry): string[] {
 /** The entry's file is at `path` now. The former one stays known until it is removed. */
 export function setPath(hash: string, entry: ManifestEntry, path: string): void {
   const former = entryPath(hash, entry);
-  delete entry.movingTo;
+  endMove(entry, path);
   if (former === path) return;
   entry.cloudPath = path;
   entry.oldPaths = { ...entry.oldPaths, [former]: new Date().toISOString() };
   delete entry.oldPaths[path];
+}
+
+/** The file does not go to `movingTo`, or is there now. Whatever a copy left at another path stays known. */
+export function endMove(entry: ManifestEntry, path = ""): void {
+  const { movingTo } = entry;
+  delete entry.movingTo;
+  delete entry.movingBy;
+  if (movingTo && movingTo !== path) {
+    entry.oldPaths = { ...entry.oldPaths, [movingTo]: new Date().toISOString() };
+  }
 }
 
 export function dropOldPath(entry: ManifestEntry | undefined, path: string): boolean {

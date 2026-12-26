@@ -331,6 +331,24 @@ describe("cleanup and other devices", () => {
     expect(listedExists("same")).toBe(true);
   });
 
+  it("G-13: a file that only the database of this computer knows to be in use stays", async () => {
+    for (const where of ["synced", "local", "pending"]) {
+      cloud = new Cloud();
+      later(0);
+      const a = await due();
+      expect((await a.engine.planCloudCleanup()).connections[0].remove).toHaveLength(1);
+      a.add("NEW", "same"); // neither the list nor a change log names it
+      const { fileState, store } = a.modules;
+      const key = a.engine.connections[0].key;
+      if (where === "synced") await fileState.FileState.setSynced(key, 1, "NEW", { hash: sha("same"), origin: "local" });
+      if (where === "local") await fileState.FileState.setLocal(1, "NEW", { hash: sha("same"), size: 4, mtime: 1 });
+      if (where === "pending") {
+        await store.query("INSERT INTO pendingUploads (connection, libraryID, itemKey, hash) VALUES (?, 1, 'NEW', ?)", [key, sha("same")]);
+      }
+      expect((await a.engine.planCloudCleanup()).connections[0].files, where).toEqual([]);
+    }
+  });
+
   it("an owner that exists in a change log without a file blocks the removal", async () => {
     const a = await due();
     cloud.put(`${FOLDER}/changelog/devA/9999999999998-x.json`, JSON.stringify([
@@ -494,6 +512,30 @@ describe("an old list written back after a move", () => {
     expect(listedExists("A one")).toBe(true);
   });
 
+  it("G-13: the former file stays when the list names it again before the DELETE", async () => {
+    for (const how of ["an old list", "another content"]) {
+      cloud = new Cloud();
+      const a = await createClient(cloud, "devA");
+      a.add("P1", "A one"); await changed(a, "P1"); await a.sync();
+      const stale = cloud.manifest();
+      const old = entryOf("A one").cloudPath;
+      a.prefs.set("extensions.zotcloud.folderOrganization", "itemtype"); a.use();
+      let raced = false;
+      cloud.fault = ({ op, path }) => {
+        // The first look at the list after the new place was written.
+        if (raced || op !== "GET" || path !== LIST || entryOf("A one").cloudPath === old) return;
+        raced = true;
+        const list = how === "an old list" ? stale : cloud.manifest();
+        if (how === "another content") list.files[sha("other")] = { ...stale.files[sha("A one")], itemKey: "X", itemKeys: ["X"] };
+        cloud.put(LIST, JSON.stringify(list));
+      };
+      await a.engine.connections[0].attachmentSync.reorganizeAttachments();
+      expect(raced, how).toBe(true);
+      expect(cloud.files.has(`${FOLDER}/${old}`), how).toBe(true);
+      expect(listedExists("A one"), how).toBe(true);
+    }
+  });
+
   it("a crash at any request of a move leaves the file where the list says", async () => {
     let n = 0;
     for (let finished = false; !finished;) {
@@ -509,6 +551,114 @@ describe("an old list written back after a move", () => {
       expect(listedExists("A one"), `crash at ${n}`).toBe(true);
     }
     expect(n).toBeGreaterThan(8);
+  });
+});
+
+describe("G-12: a move while the storage is full", () => {
+  const files = () => cloud.paths("/attachments/").filter(p => p !== LIST);
+  const itemType = (c: Client, value: string) => { c.prefs.set("extensions.zotcloud.folderOrganization", value); c.use(); };
+  const reorganize = (c: Client) => c.engine.connections[0].attachmentSync.reorganizeAttachments();
+
+  /** Every copy arrives cut off, with an error; the list itself can still be written. */
+  async function full(count = 1) {
+    const a = await createClient(cloud, "devA");
+    for (let i = 1; i <= count; i++) { a.add(`P${i}`, `content ${i}`); await changed(a, `P${i}`); }
+    await a.sync();
+    itemType(a, "itemtype");
+    const copy = provider(a).copy;
+    const upload = provider(a).upload;
+    const tried: string[] = [];
+    provider(a).copy = async (_from: string, to: string) => { tried.push(to); cloud.put(to, "cut"); throw new a.modules.errors.QuotaError("507"); };
+    provider(a).upload = async (p: string, data: any) => {
+      if (isPdf(p)) throw new a.modules.errors.QuotaError("507");
+      return upload(p, data);
+    };
+    await expect(reorganize(a)).rejects.toThrow();
+    return { a, tried, room: () => { provider(a).copy = copy; provider(a).upload = upload; } };
+  }
+
+  it("the partial copy is recorded, reused and finished by a later sync, without a leftover", async () => {
+    const { a, room } = await full();
+    expect(files()).toHaveLength(2);
+    expect(listedExists("content 1")).toBe(true);
+    const { movingTo } = entryOf("content 1");
+    expect(files()).toContain(`${FOLDER}/${movingTo}`);
+    expect((await a.engine.planPush()).connections[0].foreign).toEqual([]);
+
+    await reorganize(a).catch(() => {});
+    expect(files(), "no second partial copy").toHaveLength(2);
+    await a.sync(); // still full: the sync itself goes on
+    expect(listedExists("content 1")).toBe(true);
+
+    room();
+    await a.sync();
+    expect(entryOf("content 1").movingTo, "not before an hour has passed").toBe(movingTo);
+    later(1);
+    await a.sync();
+    expect(entryOf("content 1").cloudPath).toBe(movingTo);
+    expect(entryOf("content 1").movingTo).toBeUndefined();
+    expect(entryOf("content 1").movingBy).toBeUndefined();
+    expect(listedExists("content 1")).toBe(true);
+    expect(files()).toHaveLength(1);
+  });
+
+  it("stops at the first file when there is no room, and moves all of them later", async () => {
+    const { a, tried, room } = await full(5);
+    expect(tried).toHaveLength(1);
+    room(); later(1);
+    await a.sync();
+    for (let i = 1; i <= 5; i++) {
+      expect(listedExists(`content ${i}`)).toBe(true);
+      expect(entryOf(`content ${i}`).movingTo).toBeUndefined();
+    }
+    expect(files()).toHaveLength(5);
+  });
+
+  it("the partial copy stays known when the settings change back", async () => {
+    const { a } = await full();
+    const { movingTo, cloudPath } = entryOf("content 1");
+    itemType(a, "none");
+    later(1);
+    await a.sync();
+    const entry = entryOf("content 1");
+    expect(entry.cloudPath).toBe(cloudPath);
+    expect(entry.movingTo).toBeUndefined();
+    expect(Object.keys(entry.oldPaths)).toEqual([movingTo]);
+    await cleanup(a);
+    later(32);
+    await cleanup(a);
+    expect(files()).toEqual([`${FOLDER}/${cloudPath}`]);
+    expect(listedExists("content 1")).toBe(true);
+  });
+
+  it("another device leaves an unfinished move alone, and a finished copy is not overwritten", async () => {
+    const { a, room } = await full();
+    const { movingTo, cloudPath } = entryOf("content 1");
+    const b = await createClient(cloud, "devB");
+    b.add("P1", "content 1");
+    itemType(b, "itemtype");
+    later(1);
+    await b.sync();
+    expect(entryOf("content 1")).toMatchObject({ cloudPath, movingTo });
+    a.use(); room();
+    // While this device sends the file again, the other one completes the move.
+    const download = provider(a).download;
+    provider(a).download = async (p: string, options: any) => {
+      const data = await download(p, options);
+      if (p.endsWith(cloudPath)) {
+        const list = cloud.manifest();
+        const entry = list.files[sha("content 1")];
+        entry.cloudPath = movingTo; delete entry.movingTo; delete entry.movingBy;
+        cloud.put(`${FOLDER}/${movingTo}`, "content 1");
+        cloud.put(LIST, JSON.stringify(list));
+      }
+      return data;
+    };
+    const version = () => cloud.files.get(`${FOLDER}/${movingTo}`)!.version;
+    const before = version();
+    await a.sync();
+    expect(version()).toBe(before + 1); // only the other device wrote it
+    expect(listedExists("content 1")).toBe(true);
   });
 });
 
