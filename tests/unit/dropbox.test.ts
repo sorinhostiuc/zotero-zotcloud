@@ -82,3 +82,14 @@ describe("Dropbox paths, errors and large files", () => {
     await expect(provider.writeVersioned("/Z/35.bin", "y".repeat(25), null)).rejects.toBeInstanceOf(ConflictError);
   });
 });
+
+describe("Dropbox guards (G-06)", () => {
+  it("a lost upload session is not a missing file", async () => {
+    (provider as any).chunkSize = 4;
+    dbx.state.fail = c => (c.url.endsWith("/upload_session/finish")
+      ? new Response('{"error_summary":"lookup_failed/not_found/.."}', { status: 409 }) : null);
+    const error = await provider.upload("/Z/a", "123456").catch(e => e);
+    expect(error).toBeInstanceOf(PermanentError);
+    expect(error).not.toBeInstanceOf(NotFoundError);
+  });
+});

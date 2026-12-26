@@ -192,3 +192,33 @@ describe("Drive folders with the same name (G-02)", () => {
     expect((await provider.list("/Z/a")).map(f => f.name).sort()).toEqual(["sub", "two.pdf"]);
   });
 });
+
+describe("Drive guards (G-06)", () => {
+  it("does not accept an incomplete search", async () => {
+    await provider.upload("/Z/a", "1");
+    drive.state.fail = c => (c.url.includes("?q=") ? json({ files: [], incompleteSearch: true }) : null);
+    await expect(provider.list("/Z")).rejects.toThrow("incomplete");
+    await expect(provider.download("/Z/a")).rejects.toThrow("incomplete");
+  });
+
+  it("does not send a file to an upload session on another host", async () => {
+    (provider as any).simpleLimit = 1;
+    drive.state.fail = c => (c.url.includes("uploadType=resumable")
+      ? new Response(null, { headers: { Location: "https://evil.example/session" } }) : null);
+    await expect(provider.upload("/Z/a", "123")).rejects.toThrow("upload session");
+    expect(drive.calls.some(c => c.url.includes("evil.example"))).toBe(false);
+  });
+
+  it("stops a resumable upload that makes no progress", async () => {
+    (provider as any).simpleLimit = 1;
+    (provider as any).chunkSize = 2;
+    let chunks = 0;
+    drive.state.fail = c => {
+      if (!c.url.includes("/session/")) return null;
+      // Ends even if the guard is missing.
+      return ++chunks > 5 ? json({}, 400) : new Response(null, { status: 308 });
+    };
+    await expect(provider.upload("/Z/a", "123456")).rejects.toThrow("no progress");
+    expect(chunks).toBe(1);
+  });
+});
