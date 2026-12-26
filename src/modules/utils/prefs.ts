@@ -15,6 +15,8 @@ export const PREF_DEFAULTS = {
   syncInterval: 300000,
   syncAttachments: true,
   maxAttachmentSize: 104857600,
+  /** Decided file conflicts, for Restore. */
+  decidedFileConflicts: "[]",
   syncOnStartup: true,
   syncOnChange: true,
   syncDebounceMs: 30000,

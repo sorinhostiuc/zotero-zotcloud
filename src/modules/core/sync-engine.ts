@@ -223,7 +223,7 @@ export class SyncEngine {
   private async showConflicts(): Promise<void> {
     const count = this.stateManager.conflictCount;
     if (count > 0) {
-      transferMonitor.notice("conflicts", `${count} conflict(s): changed here and on another device. Your local version was kept, the other one is stored`);
+      transferMonitor.notice("conflicts", tr("zotcloud-notice-conflicts", { count }));
     } else {
       transferMonitor.clearNotice("conflicts");
     }
