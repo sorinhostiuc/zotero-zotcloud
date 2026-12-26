@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { mode, sealed, testCrypto } from "./sealed-world";
 import { vi } from "vitest";
 
 /**
@@ -303,7 +304,8 @@ export async function createClient(cloud: Cloud, id: string, previous?: Client):
       (globalThis as any).PathUtils = paths;
       Object.defineProperty(globalThis, "crypto", { configurable: true, value: {
         randomUUID: () => createHash("sha1").update(String(++clock)).digest("hex").replace(/^(.{8})/, "$1-"),
-        subtle: { digest: async (_: any, data: Uint8Array) =>
+        ...(mode.encrypted ? { getRandomValues: testCrypto().getRandomValues } : {}),
+        subtle: mode.encrypted ? testCrypto().subtle : { digest: async (_: any, data: Uint8Array) =>
           Uint8Array.from(createHash("sha256").update(data).digest()).buffer },
       } });
       return client;
@@ -344,7 +346,7 @@ export async function createClient(cloud: Cloud, id: string, previous?: Client):
   await state.init();
   client.engine = new SyncEngine(state, new Replica(state));
   client.engine.state = state;
-  client.engine.addProvider("webdav", provider, FOLDER);
+  client.engine.addProvider("webdav", sealed(provider, FOLDER, "webdav", cloud), FOLDER);
   return client;
 }
 

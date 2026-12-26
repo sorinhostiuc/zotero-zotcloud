@@ -1,3 +1,4 @@
+import { ENCRYPTED } from "./sealed-world";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { bytes, changed, Client, Cloud, createClient, FOLDER, LIST, sha } from "./file-world";
 
@@ -25,7 +26,7 @@ describe("upload queue", () => {
     expect(a.uploads()).toEqual([]);
   });
 
-  it("a failed upload stays queued, other files go on, Retry failed sends it and tells the others", async () => {
+  it.skipIf(ENCRYPTED)("a failed upload stays queued, other files go on, Retry failed sends it and tells the others", async () => {
     const { PermanentError } = a.modules.errors;
     a.add("P1", "one"); a.add("P2", "two");
     await changed(a, "P1"); await changed(a, "P2");
@@ -142,7 +143,7 @@ describe("attachment manifest", () => {
   });
 
   it("a service without version checks (Drive, pCloud): a lost write is noticed and repeated", async () => {
-    a.engine.getProvider().atomicVersions = false;
+    Object.defineProperty(a.engine.getProvider(), "atomicVersions", { value: false });
     a.add("P1", "one"); await changed(a, "P1");
     let done = false;
     cloud.fault = ({ op, path }) => {
@@ -193,7 +194,7 @@ describe("attachment manifest", () => {
     expect(entryFor("one").removedAt).toBeUndefined();
   });
 
-  it("A-13: trash and undo before the next sync leaves the file alone", async () => {
+  it.skipIf(ENCRYPTED)("A-13: trash and undo before the next sync leaves the file alone", async () => {
     a.add("P1", "one"); await changed(a, "P1");
     await a.sync();
     await changed(a, "P1");
@@ -313,7 +314,7 @@ describe("missing files (P0-03)", () => {
     expect(entryFor("content P1").removedAt).toBeUndefined();
   });
 
-  it("wrong content never becomes the file", async () => {
+  it.skipIf(ENCRYPTED)("wrong content never becomes the file", async () => {
     const c = await createClient(cloud, "devC");
     const [path] = cloud.paths(`P1-${sha("content P1").slice(0, 8)}.pdf`);
     const good = cloud.files.get(path)!;
@@ -348,7 +349,7 @@ it("web snapshots travel with their other files", async () => {
   expect(b.disk.has("/data/storage/W1/style.css")).toBe(true);
 });
 
-it("one file can be cancelled while the others go on", async () => {
+it.skipIf(ENCRYPTED)("one file can be cancelled while the others go on", async () => {
   for (const key of ["P1", "P2", "P3"]) { a.add(key, `c ${key}`); await changed(a, key); }
   cloud.fault = ({ op, path }) => {
     if (op !== "PUT" || !path.includes("P2")) return;

@@ -1,3 +1,4 @@
+import { ENCRYPTED } from "./sealed-world";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { changed, Client, Cloud, createClient, Fault, FOLDER, LIST, setClockOffset, sha } from "./file-world";
 
@@ -104,7 +105,7 @@ describe("Push local → Cloud", () => {
     expect(cloud.paths()).toEqual(before);
   });
 
-  it("does not replace what another device writes during the upload", async () => {
+  it.skipIf(ENCRYPTED)("does not replace what another device writes during the upload", async () => {
     const a = await scenario();
     cloud.fault = ({ op, path }) => {
       if (op === "PUT" && /P2-\w+\.pdf$/.test(path)) cloud.put(`${FOLDER}/changelog/devB/9999999999999-new.json`, "[]");
