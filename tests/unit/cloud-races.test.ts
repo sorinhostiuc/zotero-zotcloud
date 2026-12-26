@@ -130,7 +130,8 @@ describe("cleanup and other devices", () => {
   }
 
   it("an item that only a change log or snapshot knows blocks the removal", async () => {
-    for (const path of ["changelog/devA/9999999999998-x.json", "snapshots/9999999999998.json"]) {
+    for (const path of ["changelog/devA/9999999999998-x.json", "changelog/devA/9999999999998-x.trash",
+      "changelog/devA/9999999999998-x.group", "snapshots/9999999999998.json", "snapshots/9999999999998.deleted"]) {
       cloud = new Cloud();
       const a = await due();
       const event = { type: "add", entityType: "item", entityKey: "ELSE", timestamp: Date.now(), data: { attachmentHash: sha("same") } };

@@ -333,6 +333,15 @@ export class Run {
     }
     const lost = [...this.entered].filter(([value]) => !present.has(value) && !this.replaced.has(value));
     expect(lost).toEqual([]);
+    // A cleanup of files must never take an item that lives somewhere for a gone one.
+    for (const client of this.clients) {
+      client.use();
+      const files = [...this.cloud.files.keys()].filter(path => /\/(changelog|snapshots)\//.test(path)).map(path => ({ path, size: 1 }));
+      const { items } = await new client.app.cloudPlan.CloudItems(client.app.engine.getConnection("webdav").provider).refresh(files);
+      for (const item of client.items.values()) {
+        if (!item.saved.deleted) expect(items.get(item.key)?.exists, `${client.name} ${item.key} is known`).toBe(true);
+      }
+    }
     const erased = this.clients.flatMap(client => client.erased.map(key => `${client.name} ${key}`));
     expect(erased.filter(key => !this.userErased.has(key)), "erased by the add-on").toEqual([]);
   }

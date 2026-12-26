@@ -134,6 +134,18 @@ describe("what the cloud says about an item, for deleting files of items that ar
     expect(await known(a, item.key)).toBe(true);
   });
 
+  it("an entry of an old version that was applied before the item was erased does not keep it", async () => {
+    const { cloud, a, known } = await set();
+    cloud.put(`${F}/changelog/x/7-a.json`, batch("FROMX000", 7));
+    names(cloud, { x: 7 });
+    await sync(a);
+    expect(a.item("FROMX000")).not.toBeNull();
+    expect(await known(a, "FROMX000")).toBe(true);
+    a.use(); await a.item("FROMX000").eraseTx();
+    await sync(a);
+    expect(await known(a, "FROMX000")).toBe(false);
+  });
+
   it("anything unreadable is an error", async () => {
     const { cloud, a, known } = await set();
     cloud.put(`${F}/changelog/x/1-a.json`, "[]");
