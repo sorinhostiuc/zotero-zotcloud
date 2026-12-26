@@ -252,7 +252,7 @@ zotcloud-plan-foreign = Files not created by ZotCloud, which stay
 zotcloud-operation-again-push = Push again
 zotcloud-operation-again-delete = Delete again
 zotcloud-confirm-abandon-title = Abandon the unfinished push?
-zotcloud-confirm-abandon-summary = The unfinished push left the files listed below in the cloud. Abandoning removes them. Any that other data uses by then is kept.
+zotcloud-confirm-abandon-summary = The unfinished push left the files listed below in the cloud. Abandoning removes them. Any that other data uses by then is kept. Attachments the push had already uploaded are not listed and stay in the cloud.
 zotcloud-confirm-abandon-irreversible = What was in the cloud before the push stays as it was.
 zotcloud-missing-files = { $count ->
         [one] { $count } file is in the cloud but not on this computer. Pull Cloud → Local downloads it.

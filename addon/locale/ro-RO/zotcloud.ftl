@@ -258,7 +258,7 @@ zotcloud-plan-foreign = Fișiere care nu sunt create de ZotCloud și rămân
 zotcloud-operation-again-push = Trimite din nou
 zotcloud-operation-again-delete = Șterge din nou
 zotcloud-confirm-abandon-title = Abandonați trimiterea neterminată?
-zotcloud-confirm-abandon-summary = Trimiterea neterminată a lăsat în cloud fișierele de mai jos. Abandonarea le elimină. Cele folosite între timp de alte date se păstrează.
+zotcloud-confirm-abandon-summary = Trimiterea neterminată a lăsat în cloud fișierele de mai jos. Abandonarea le elimină. Cele folosite între timp de alte date se păstrează. Atașamentele deja încărcate nu apar în listă și rămân în cloud.
 zotcloud-confirm-abandon-irreversible = Ce era în cloud înainte de trimitere rămâne neschimbat.
 zotcloud-missing-files = { $count ->
         [one] { $count } fișier este în cloud, dar nu pe acest calculator. Adu Cloud → Local îl descarcă.
