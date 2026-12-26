@@ -742,6 +742,14 @@ export class SyncEngine {
 
   /** Full comparison with one connection, see forceFullSync(). */
   private async reconcileWithCloud(remote: Remote): Promise<string[]> {
+    const lost = () => this.replica.store.getMeta<boolean>(`rebuild:${remote.key}`);
+    if (await lost()) {
+      try {
+        await this.connect(remote);
+      } catch (err) {
+        if (err instanceof TransferCancelledError || await lost()) throw err; // else: only files are missing, see below
+      }
+    }
     const manifest = await this.requireManifest(remote);
     const changes = await this.cloudLog.read(remote, manifest, true);
     await this.applyChanges(remote, changes, { ...await this.cloudLog.peers(remote, manifest), restore: true });
@@ -892,6 +900,7 @@ export class SyncEngine {
         await this.cloudLog.notePush(remote, await this.cloudLog.readManifest(remote));
         await this.replica.store.setMeta(`emptied:${conn.key}`, false);
         await this.replica.store.setMeta(`joined:${conn.key}`, true);
+        await this.replica.store.setMeta(`rebuild:${conn.key}`, false);
       },
     };
   }
@@ -1267,6 +1276,7 @@ export class SyncEngine {
     }
     await this.cloudLog.notePush(remote, manifest);
     await this.replica.store.setMeta(`emptied:${remote.key}`, false);
+    await this.replica.store.setMeta(`rebuild:${remote.key}`, false);
   }
 
   /** First device: create cloud structure and export full library */
@@ -1294,6 +1304,7 @@ export class SyncEngine {
     const changes = await this.cloudLog.read(remote, manifest, true);
     const { failed } = await this.applyChanges(remote, changes, {
       ...await this.cloudLog.peers(remote, manifest), joining: true,
+      rebuild: await this.replica.store.getMeta(`rebuild:${remote.key}`),
     });
     if (changes.incomplete) throw new Error(changes.problems.join(" | "));
 
@@ -1311,6 +1322,7 @@ export class SyncEngine {
     await this.cloudLog.publish(remote, { create: true });
     await this.cloudLog.updateManifest(remote, { create: true });
     await this.replica.store.setMeta(`joined:${remote.key}`, true);
+    await this.replica.store.setMeta(`rebuild:${remote.key}`, false);
     if (problem) throw problem;
     log(`Joined existing sync successfully${failed.length ? `, ${failed.length} entries will be tried again` : ""}`);
   }

@@ -6,8 +6,12 @@ import { ConflictRecord } from "./types";
 /**
  * Local sync state: the last known version of every entity, what each
  * connection still has to receive, which of its files have been applied, and
- * conflicts with both full versions. Losing it loses no data: it is rebuilt
- * from the library, like at the first start after the upgrade.
+ * conflicts with both full versions.
+ *
+ * It is the only place that knows which local edits and deletions are still
+ * unsent. If it is lost, every connection is compared with the cloud as at the
+ * first connect (see Replica.open): what differs is sent or becomes a conflict,
+ * and what was erased here without being sent comes back.
  */
 
 interface Row {

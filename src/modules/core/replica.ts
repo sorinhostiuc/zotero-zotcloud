@@ -5,7 +5,7 @@ import {
   libraryIDOf, OBJECT_KEY, identityOf, parseRef, readObject, readWritten, refId, sameValue, writeObject,
 } from "./entity";
 import {
-  alignGroupCopies, BASELINE, baselineState, conflictsOf, decide, edit, EntityState, hasOurEdits, isGone, isUntouched, localChanges, merge, mergeLegacy, newState,
+  alignGroupCopies, BASELINE, baselineState, conflictsOf, decide, edit, EntityState, hasOurEdits, isGone, isUntouched, localChanges, markEditedSince, merge, mergeLegacy, newState,
   oursGone, parseStamp, sharedForm, stampFor, withLibrary,
 } from "./conflict-resolver";
 import { ChangeLog } from "./change-log";
@@ -38,6 +38,8 @@ export interface ApplyOptions {
   cloudWins?: boolean;
   /** First contact with this folder: nobody has seen this library before. */
   joining?: boolean;
+  /** The local sync state was lost, see markEditedSince(). */
+  rebuild?: boolean;
   /** Create again what the library lacks, unless it was deleted. */
   restore?: boolean;
 }
@@ -94,6 +96,9 @@ export function mergeIncoming(
   }
   return state;
 }
+
+/** Kept outside zotcloud.sqlite, to notice when that file is gone. */
+const STORE_PREF = "extensions.zotcloud.storeCreated";
 
 /**
  * This device's copy of the synced library: turns local edits into versions,
@@ -168,7 +173,14 @@ export class Replica {
     const newest = await ChangeLog.newestTimestamp();
     const seeded = await this.store.getMeta<number>("seeded");
     if (seeded === undefined) {
-      if (this.targets.size) {
+      if (Zotero.Prefs.get(STORE_PREF)) {
+        // Not a first start: the database was deleted or damaged. Nobody knows
+        // any more what is unsent, so no connection counts as joined and the
+        // next sync compares the library with the whole cloud.
+        log("zotcloud.sqlite is missing, comparing everything with the cloud");
+        for (const conn of this.targets) await this.store.setMeta(`rebuild:${conn}`, true);
+        if (this.targets.size) transferMonitor.notice("rebuilt", tr("zotcloud-notice-rebuilt"), true);
+      } else if (this.targets.size) {
         const interrupted = await this.store.getMeta<number>("firstStart");
         if (interrupted === undefined) await this.store.setMeta("firstStart", Date.now());
         await this.upgrade();
@@ -183,6 +195,7 @@ export class Replica {
       await this.store.setMeta("seeded", newest);
     }
     await this.captureMissed();
+    Zotero.Prefs.set(STORE_PREF, true);
   }
 
   /**
@@ -625,6 +638,10 @@ export class Replica {
         }
       }
     }
+    if (options.rebuild && obj && state) {
+      const seen = mergeIncoming(undefined, incoming.filter(item => this.hadSeen(item)), ref, "");
+      if (seen) state = markEditedSince(state, seen, mergeIncoming(undefined, incoming, ref, "")!, this.me, this.stateManager.nextSeq());
+    }
     // Only for a deletion that would take effect now, not one seen before.
     if (hidden && state && !state.f.deleted && mergeIncoming(state, incoming, ref, this.me, options.joining)?.f.deleted) {
       state = edit(state, { deleted: undefined }, this.me, this.stateManager.nextSeq());
@@ -707,6 +724,18 @@ export class Replica {
     await this.trackConflict(ref, next, before);
     await this.captureTrashedAlong(ref, obj);
     return error;
+  }
+
+  /** The clock is kept in the preferences, so it outlives the database. */
+  private hadSeen(item: Incoming): boolean {
+    if (item.kind === "baseline") return false;
+    const [device, clock] = item.kind === "state" ? [item.device, item.clock] : [item.event.deviceId, item.event.vectorClock || {}];
+    const known = this.stateManager.getClock();
+    const reached = (id: string, number: number) => number > 0 && (known[id] || 0) >= number;
+    if (device === this.me || reached(device, Number(clock[device]) || 0)) return true;
+    // Written again later, for example in a new snapshot: is there a newer edit in it?
+    const edits = item.kind === "state" ? Object.entries(item.state.v) : [];
+    return edits.length > 0 && edits.every(([id, number]) => id === this.me || reached(id, number));
   }
 
   /** Keep a value edited with a newer version that an old device replaced. */

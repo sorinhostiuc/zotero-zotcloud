@@ -260,6 +260,26 @@ export function alignGroupCopies(mine: EntityState, theirs: EntityState, replace
   return [a, b];
 }
 
+/**
+ * The sync state was lost. `seen` is what this device is known to have received
+ * or sent, so where the library has something else, it was edited here and may
+ * be unsent, unless `cloud` names it as a version that came after the seen one. Marked as such, the user is asked instead of getting the cloud's
+ * value back. A tag or collection that is missing is not enough to say it was
+ * removed.
+ */
+export function markEditedSince(state: EntityState, seen: EntityState, cloud: EntityState, deviceId: string, seq: number): EntityState {
+  const out = clone(state);
+  const age = (name: string, value: any) => (cloud.o?.[name] || []).indexOf(hashValue(value));
+  for (const name of new Set([...Object.keys(state.f), ...Object.keys(seen.f)])) {
+    if (settlesItself(name) || stampFor(state, name) !== BASELINE) continue;
+    if (elements(seen, name).some(e => equivalent(name, e.v, state.f[name]))) continue;
+    if (age(name, seen.f[name]) >= 0 && age(name, state.f[name]) > age(name, seen.f[name])) continue;
+    out.s[name] = stampOf(deviceId, seq);
+    out.v[deviceId] = seq;
+  }
+  return normalize(out);
+}
+
 /** Nobody has edited it since it was first seen. */
 export const isUntouched = (state: EntityState): boolean =>
   stampFor(state, DEFAULT) === BASELINE && Object.values(state.s).every(stamp => stamp === BASELINE);
