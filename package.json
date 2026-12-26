@@ -13,6 +13,7 @@
     "start": "zotero-plugin serve",
     "build": "zotero-plugin build",
     "test": "vitest run",
+    "test:encrypted": "ZOTCLOUD_TEST_ENCRYPTED=1 vitest run --testTimeout=60000",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
   },

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { runPool } from "../../src/modules/utils/transfer";
 import { changed, Client, Cloud, createClient } from "./file-world";
+import { working } from "./sealed-world";
 
 /**
  * A file that waits for its next attempt must not hold back the others. Seen in
@@ -25,7 +26,7 @@ async function finish(work: Promise<unknown>, limitMs = 120000): Promise<void> {
   work.then(() => { done = true; }, err => { done = true; failure = err; });
   for (let ms = 0; !done; ms += 10) {
     if (ms > limitMs) throw new Error(`not finished after ${limitMs} ms`);
-    for (let i = 0; i < 4; i++) await new Promise(resolve => realTurn(resolve));
+    for (let quiet = 0; quiet < 4; quiet = working.now ? 0 : quiet + 1) await new Promise(resolve => realTurn(resolve));
     await vi.advanceTimersByTimeAsync(10);
   }
   if (failure) throw failure;

@@ -28,6 +28,12 @@ function prepareHeader(): void {
 
 // The same passphrase for hundreds of clients: derive it once.
 const derived = new Map<string, Promise<ArrayBuffer>>();
+/** Encryption takes real time. A test with a clock of its own must not let it run meanwhile. */
+export const working = { now: 0 };
+const counted = async (work: Promise<unknown>) => {
+  working.now++;
+  try { return await work; } finally { working.now--; }
+};
 const subtle: any = new Proxy(webcrypto.subtle, {
   get(target: any, name) {
     if (name === "deriveBits") {
@@ -38,7 +44,7 @@ const subtle: any = new Proxy(webcrypto.subtle, {
         return derived.get(id)!.then(b => b.slice(0));
       };
     }
-    return typeof target[name] === "function" ? target[name].bind(target) : target[name];
+    return typeof target[name] === "function" ? (...args: any[]) => counted(target[name](...args)) : target[name];
   },
 });
 export const testCrypto = (more: object = {}) =>
