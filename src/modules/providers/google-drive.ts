@@ -7,7 +7,9 @@ import {
   storeTokens,
   loadTokens,
   removeTokens,
+  tokenEpoch,
 } from "./oauth-helper";
+import { getSecret, removeSecret, SECRETS, setSecret } from "../core/credentials";
 import { log, logError } from "../utils/logger";
 import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
 
@@ -46,15 +48,14 @@ export class GoogleDriveProvider implements CloudProvider {
     this.oauthConfig.clientId = clientId;
     this.oauthConfig.clientSecret = clientSecret;
     Zotero.Prefs.set("extensions.zotcloud.gdrive.clientId", clientId);
-    Zotero.Prefs.set("extensions.zotcloud.gdrive.clientSecret", clientSecret);
+    void setSecret(SECRETS.gdriveClientSecret, clientSecret);
   }
 
   async authenticate(options: AuthOptions = {}): Promise<AuthToken> {
     // Load credentials from prefs
     this.oauthConfig.clientId =
       (Zotero.Prefs.get("extensions.zotcloud.gdrive.clientId") as string) || "";
-    this.oauthConfig.clientSecret =
-      (Zotero.Prefs.get("extensions.zotcloud.gdrive.clientSecret") as string) || "";
+    this.oauthConfig.clientSecret = (await getSecret(SECRETS.gdriveClientSecret)) || "";
 
     if (!this.oauthConfig.clientId) {
       throw new Error(
@@ -64,7 +65,8 @@ export class GoogleDriveProvider implements CloudProvider {
     }
 
     // Try loading existing tokens
-    const stored = loadTokens("GoogleDrive");
+    const epoch = tokenEpoch("GoogleDrive");
+    const stored = await loadTokens("GoogleDrive");
     if (stored && stored.expiresAt > Date.now() + 60000) {
       this.token = stored;
       log("Google Drive: using stored token");
@@ -78,7 +80,7 @@ export class GoogleDriveProvider implements CloudProvider {
           this.oauthConfig,
           stored.refreshToken,
         );
-        storeTokens("GoogleDrive", this.token);
+        await this.keepRefreshed(epoch);
         log("Google Drive: refreshed token");
         return this.token;
       } catch (err) {
@@ -91,7 +93,7 @@ export class GoogleDriveProvider implements CloudProvider {
 
     // Start new OAuth flow
     this.token = await startOAuthFlow(this.oauthConfig);
-    storeTokens("GoogleDrive", this.token);
+    await storeTokens("GoogleDrive", this.token);
     log("Google Drive: authenticated successfully");
     return this.token;
   }
@@ -100,16 +102,25 @@ export class GoogleDriveProvider implements CloudProvider {
     if (!this.token?.refreshToken) {
       return this.authenticate();
     }
+    const epoch = tokenEpoch("GoogleDrive");
     this.token = await refreshAccessToken(
       this.oauthConfig,
       this.token.refreshToken,
     );
-    storeTokens("GoogleDrive", this.token);
-    return this.token;
+    await this.keepRefreshed(epoch);
+    return this.token!;
+  }
+
+  /** Disconnect may have happened while the refresh was running. */
+  private async keepRefreshed(epoch: number): Promise<void> {
+    if (await storeTokens("GoogleDrive", this.token!, epoch)) return;
+    this.token = null;
+    throw new AuthRequiredError("Google Drive");
   }
 
   async disconnect(): Promise<void> {
-    removeTokens("GoogleDrive");
+    await removeTokens("GoogleDrive");
+    await removeSecret(SECRETS.gdriveClientSecret);
     this.token = null;
     this.folderCache.clear();
     log("Google Drive: disconnected");
