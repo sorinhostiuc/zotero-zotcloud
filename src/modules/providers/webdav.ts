@@ -10,7 +10,7 @@ import { cleanRemotePath, deletablePath } from "../utils/remote-path";
 /** After the last byte is sent the server may still be writing a large file. */
 const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
 import {
-  flushPrefs, getSecret, isUnsaved, readSecret, removeSecret, SECRETS, setProviderUpgrade, setSecret,
+  flushPrefs, getSecret, isUnsaved, isWritten, readSecret, removeSecret, SECRETS, setProviderUpgrade, setSecret,
   settleSecrets, unsavedOrigin, upgradeSecrets,
 } from "../core/credentials";
 import { transferMonitor } from "../core/transfer-monitor";
@@ -140,7 +140,7 @@ async function moveUrlPassword(): Promise<void> {
   if (typed.password) {
     // A password already saved is newer than the one in the URL.
     const saved = (await readSecret(SHARED.secret)).value
-      ? !isUnsaved(SHARED.secret)
+      ? !isUnsaved(SHARED.secret) && await isWritten(SHARED.secret)
       : await setSecret(SHARED.secret, typed.password, typed.username);
     if (!saved) return;
   }
