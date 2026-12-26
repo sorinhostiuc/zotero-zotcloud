@@ -1,5 +1,5 @@
 import { ChangeEvent, EventVersions, Sibling } from "./types";
-import { EntityType, Fields, isEmpty, ParsedData, sameValue } from "./entity";
+import { EntityType, Fields, fromData, isEmpty, ParsedData, sameValue } from "./entity";
 
 /**
  * What this device knows about one entity: the last synced state plus its own
@@ -312,6 +312,14 @@ export function oursGone(before: EntityState, after: EntityState): Fields {
     if (!elements(after, name).some(e => sameValue(e.v, before.f[name]))) gone[name] = before.f[name];
   }
   return gone;
+}
+
+/** The version with its history that came with an event, if there is a usable one. */
+export function stateOf(event: ChangeEvent): EntityState | null {
+  const { s, v, x, o, c } = event.sync || {} as EventVersions;
+  if (!s || typeof s !== "object" || typeof s["*"] !== "string" || !v || typeof v !== "object") return null;
+  const f = fromData(event.entityType as EntityType, event.entityKey, event.data).f;
+  return { f, s, v, ...(x ? { x } : {}), ...(o ? { o } : {}), ...(c ? { c } : {}) };
 }
 
 /** Erased, and nobody objects. */

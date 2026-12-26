@@ -350,32 +350,23 @@ export class GoogleDriveProvider implements CloudProvider {
     await this.ensureFolderPath(remotePath);
   }
 
-  async move(fromPath: string, toPath: string): Promise<boolean> {
+  async copy(fromPath: string, toPath: string): Promise<boolean> {
     await this.ensureAuth();
 
     const source = await this.find(fromPath);
     if (!source) return false;
-    const { id: fileId, parentId: oldParentId } = source;
 
     const newParentPath = toPath.substring(0, toPath.lastIndexOf("/"));
     const newName = toPath.split("/").pop() || "";
 
     const newParentId = await this.ensureFolderPath(newParentPath);
 
-    const params: string[] = [];
-    if (oldParentId && oldParentId !== newParentId) {
-      params.push(`addParents=${newParentId}`, `removeParents=${oldParentId}`);
-    }
-
     await this.apiRequest(
-      `${API_BASE}/files/${fileId}?${params.join("&")}`,
-      "PATCH",
-      JSON.stringify({ name: newName }),
+      `${API_BASE}/files/${source.id}/copy?fields=id`,
+      "POST",
+      JSON.stringify({ name: newName, parents: [newParentId] }),
       { "Content-Type": "application/json" },
     );
-
-    // Invalidate folder cache
-    this.folderCache.clear();
     return true;
   }
 

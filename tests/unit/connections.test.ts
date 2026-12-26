@@ -71,26 +71,28 @@ describe("two connections (contract 9)", () => {
   });
 });
 
-describe("knownItems(), for deleting files of items that are gone", () => {
+describe("what the cloud says about an item, for deleting files of items that are gone", () => {
   const set = async () => {
     const cloud = new Cloud();
     const a = new Client("A", cloud), b = new Client("B", cloud);
     await a.start(); await b.start();
     const item = await newItem(a, "book", i => i.setField("title", "T"));
     await connect(a); await connect(b);
-    const known = async (client: Client, key: string) => {
+    const items = async (client: Client) => {
       client.use();
-      return (await client.app.engine.knownItems("webdav"))(1, key);
+      const { CloudItems } = client.app.cloudPlan;
+      const files = [...cloud.files.keys()].filter(path => /changelog|snapshots/.test(path)).map(path => ({ path, size: 1 }));
+      return new CloudItems(client.app.engine.getConnection("webdav").provider).refresh(files);
     };
-    return { cloud, a, b, item, known };
+    const known = async (client: Client, key: string) => !!(await items(client)).items.get(key)?.exists;
+    return { cloud, a, b, item, items, known };
   };
 
-  it("an item in the library, in the Trash, or published and not read yet is known; an erased one is not", async () => {
+  it("an item in the library or the Trash is known, an erased one is not", async () => {
     const { a, b, item, known } = await set();
     expect(await known(a, item.key)).toBe(true);
     expect(await known(a, "NEVERWAS")).toBe(false);
     const fresh = await newItem(b, "book", i => i.setField("title", "new"));
-    expect(await known(a, fresh.key)).toBe(false); // nobody can know yet
     await sync(b);
     expect(await known(a, fresh.key)).toBe(true); // before A synced
     await change(a, item, i => { i.deleted = true; });
@@ -99,25 +101,42 @@ describe("knownItems(), for deleting files of items that are gone", () => {
     a.use(); await item.eraseTx();
     await sync(a);
     expect(await known(a, item.key)).toBe(false);
-    await sync(b);
-    expect(await known(b, item.key)).toBe(true); // still in B's Trash
   });
 
-  it("erased here, but edited elsewhere: known", async () => {
-    const { a, b, item, known } = await set();
-    await change(b, b.item(item.key), i => i.setField("title", "work"));
-    await sync(b);
-    a.use(); await item.eraseTx();
-    expect(await known(a, item.key)).toBe(true);
-    await sync(a);
+  it("erased here, but edited elsewhere: known, whatever the clocks say", async () => {
+    for (const skew of [0, -86400_000, 86400_000]) {
+      const { a, b, item, known } = await set();
+      b.skew = skew;
+      await change(b, b.item(item.key), i => i.setField("title", "work"));
+      a.use(); await item.eraseTx();
+      await sync(b); await sync(a);
+      expect(await known(a, item.key)).toBe(true);
+    }
+  });
+
+  it("both files of an open file conflict are in use, and items of groups count", async () => {
+    const { cloud, a, items } = await set();
+    const state = (hash: string, device: string) => ({
+      id: "1", deviceId: device, timestamp: 1, vectorClock: { [device]: 1 }, type: "modify", entityType: "item", entityKey: "FILEITEM", libraryID: 1,
+      data: { fields: { itemType: "attachment" }, attachmentHash: hash }, sync: { s: { "*": `${device}:1` }, v: { [device]: 1 } },
+    });
+    cloud.put(`${F}/changelog/x/1-a.json`, JSON.stringify([state("h1", "x")]));
+    cloud.put(`${F}/changelog/y/1-a.group`, JSON.stringify([{ ...state("h2", "y"), groupID: 7 }]));
+    const found = await items(a);
+    expect([...found.hashes].sort()).toEqual(["h1", "h2"]);
+    expect(found.items.get("FILEITEM")).toMatchObject({ exists: true, group: false });
+  });
+
+  it("a deletion by an old version that no history contains yet does not end an item", async () => {
+    const { cloud, a, item, known } = await set();
+    const event = { ...JSON.parse(batch(item.key, 1))[0], deviceId: "old", type: "delete", timestamp: Date.now(), data: {} };
+    cloud.put(`${F}/changelog/old/1-a.json`, JSON.stringify([{ ...event, vectorClock: { old: 1 } }]));
     expect(await known(a, item.key)).toBe(true);
   });
 
-  it("an item of a library this device cannot tell is known, and anything unreadable is an error", async () => {
+  it("anything unreadable is an error", async () => {
     const { cloud, a, known } = await set();
-    const event = JSON.parse(batch("INGROUP0", 1))[0];
-    cloud.put(`${F}/changelog/x/1-a.json`, JSON.stringify([{ ...event, libraryID: 4 }]));
-    expect(await known(a, "INGROUP0")).toBe(true);
+    cloud.put(`${F}/changelog/x/1-a.json`, "[]");
     a.onRequest = (_method, path) => { if (path.endsWith("/1-a.json")) throw new Error("503"); };
     await expect(known(a, "NEVERWAS")).rejects.toThrow("503");
     a.onRequest = () => {};

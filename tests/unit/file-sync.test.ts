@@ -200,7 +200,7 @@ describe("attachment manifest", () => {
     await changed(a, "P1");
     await a.sync();
     expect(entryFor("one").removedAt).toBeUndefined();
-    expect(cloud.paths("P1.pdf")).toHaveLength(1);
+    expect(cloud.paths(`P1-${sha("one").slice(0, 8)}.pdf`)).toHaveLength(1);
   });
 });
 
@@ -315,7 +315,7 @@ describe("missing files (P0-03)", () => {
 
   it("wrong content never becomes the file", async () => {
     const c = await createClient(cloud, "devC");
-    const [path] = cloud.paths("P1.pdf");
+    const [path] = cloud.paths(`P1-${sha("content P1").slice(0, 8)}.pdf`);
     const good = cloud.files.get(path)!;
     cloud.files.set(path, { data: bytes("<html>error</html>"), version: 9 });
     await c.sync();

@@ -93,3 +93,12 @@ describe("Dropbox guards (G-06)", () => {
     expect(error).not.toBeInstanceOf(NotFoundError);
   });
 });
+
+it("copy() keeps the source and never replaces a file", async () => {
+  await provider.upload("/Z/a.pdf", "content");
+  expect(await provider.copy("/Z/a.pdf", "/Z/sub/b.pdf")).toBe(true);
+  for (const path of ["/Z/a.pdf", "/Z/sub/b.pdf"]) expect(str(new Uint8Array(await provider.download(path)))).toBe("content");
+  await provider.upload("/Z/c.pdf", "other");
+  await expect(provider.copy("/Z/a.pdf", "/Z/c.pdf")).rejects.toThrow();
+  expect(str(new Uint8Array(await provider.download("/Z/c.pdf")))).toBe("other");
+});

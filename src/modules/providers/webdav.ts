@@ -420,7 +420,7 @@ export class WebDAVProvider implements CloudProvider {
     await this.ensureDirectory(remotePath);
   }
 
-  async move(fromPath: string, toPath: string): Promise<boolean> {
+  async copy(fromPath: string, toPath: string): Promise<boolean> {
     const fromUrl = this.resolvePath(fromPath);
     const toUrl = this.resolvePath(toPath);
 
@@ -430,17 +430,17 @@ export class WebDAVProvider implements CloudProvider {
       await this.ensureDirectory(parentPath);
     }
 
-    const xhr = await this.rawRequest("MOVE", fromUrl, undefined, {
+    const xhr = await this.rawRequest("COPY", fromUrl, undefined, {
       Destination: toUrl,
-      Overwrite: "T",
+      Overwrite: "F",
     });
 
     if (xhr.status >= 200 && xhr.status < 300) {
-      log(`WebDAV MOVE ${fromPath} → ${toPath}`);
+      log(`WebDAV COPY ${fromPath} → ${toPath}`);
       return true;
     }
 
-    logError(`WebDAV MOVE failed: ${xhr.status} ${xhr.statusText}`, new Error(`MOVE ${fromPath}`));
+    logError(`WebDAV COPY failed: ${xhr.status} ${xhr.statusText}`, new Error(`COPY ${fromPath}`));
     return false;
   }
 

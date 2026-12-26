@@ -1,5 +1,5 @@
 import { AttachmentSync, DownloadJob, TransferFailure, UploadJob, UploadSummary } from "./attachment-sync";
-import { AttachmentManifest, currentVersions, ownersOf } from "./attachment-manifest";
+import { AttachmentManifest, currentVersions, isMarked, olderVersions, ownersOf } from "./attachment-manifest";
 import { FileState, statFile } from "./file-state";
 import { PendingDownload, PendingDownloads } from "./pending-downloads";
 import { PendingUploads } from "./pending-uploads";
@@ -156,9 +156,8 @@ export async function queueUnsyncedFiles(conn: FileConnection): Promise<void> {
     }
     if (await existingPath(item)) unsynced.push({ item, hash: row.hash });
   }
-  if (!unsynced.length) return;
-
-  const { files } = await conn.attachmentSync.manifests.read();
+  const { files, purged } = await conn.attachmentSync.manifests.read();
+  await reclaimFiles(conn, files, purged || {});
   const current = currentVersions(files);
   for (const { item, hash } of unsynced) {
     const entry = files[hash];
@@ -170,6 +169,29 @@ export async function queueUnsyncedFiles(conn: FileConnection): Promise<void> {
     await FileState.setSynced(conn.key, libraryID, item.key, { hash, origin: own ? "local" : "remote" });
     const wanted = current.get(item.key);
     if (wanted && wanted !== hash) await PendingDownloads.add(conn.key, libraryID, item.key, wanted);
+  }
+}
+
+/**
+ * An item here uses a file that the cloud list gives up for removal, or that
+ * no longer names the item (an old version of ZotCloud wrote back an earlier
+ * list, or the item was erased elsewhere and kept here). Claim it again.
+ */
+async function reclaimFiles(
+  conn: FileConnection, files: AttachmentManifest["files"], purged: NonNullable<AttachmentManifest["purged"]>,
+): Promise<void> {
+  const libraryID = Zotero.Libraries.userLibraryID;
+  for (const [itemKey, { hash }] of await FileState.allSynced(conn.key, libraryID)) {
+    const entry = files[hash];
+    if (entry ? !isMarked(entry) && ownersOf(entry).includes(itemKey) : !purged[hash]) continue;
+    // A replaced version is given up on purpose.
+    if (Object.keys(files).some(newer => olderVersions(files, newer, itemKey).includes(hash))) continue;
+    const item = Zotero.Items.getByLibraryAndKey(libraryID, itemKey);
+    if (!item || item.deleted || !item.isAttachment() || !await existingPath(item)) continue;
+    const maxSize = getPref("maxAttachmentSize") || 0;
+    if (maxSize > 0 && ((await FileState.local(libraryID, itemKey))?.size || 0) > maxSize) continue;
+    log(`Attachment ${itemKey} is still used here; uploading it again if needed`);
+    await PendingUploads.add(conn.key, libraryID, itemKey, true);
   }
 }
 

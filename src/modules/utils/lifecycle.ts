@@ -10,7 +10,7 @@ import { TransferCancelledError } from "../core/transfer-monitor";
 /** Every method through which a provider talks to its server. */
 const PROVIDER_REQUESTS = [
   "authenticate", "refreshToken", "upload", "download", "delete", "list",
-  "mkdir", "move", "getFileInfo", "exists", "getQuota",
+  "mkdir", "move", "copy", "getFileInfo", "exists", "getQuota",
   "readVersioned", "writeVersioned",
   // WebDAV funnels every HTTP request through these.
   "rawRequest", "propfind", "propfindQuota", "ensureDirectory",

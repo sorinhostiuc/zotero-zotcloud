@@ -1,8 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { changed, Client, Cloud, createClient, Fault, FOLDER, LIST, sha } from "./file-world";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { changed, Client, Cloud, createClient, Fault, FOLDER, LIST, setClockOffset, sha } from "./file-world";
 
 let cloud: Cloud;
 const realSetTimeout = globalThis.setTimeout;
+const GRACE = 30 * 24 * 60 * 60 * 1000;
+afterEach(() => { setClockOffset(0); });
 beforeEach(() => {
   cloud = new Cloud();
   vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: any, ms = 0, ...args: any[]) =>
@@ -77,8 +79,15 @@ describe("Push local → Cloud", () => {
 
   it("removes files only the cloud has when the user approved that list, and nothing else", async () => {
     const a = await scenario();
+    await changed(a, "CLOUD", "delete"); // an absence alone is no deletion
     const plan = await a.engine.planPush();
     await a.engine.pushToCloud({ plan, deleteAttachments: true });
+    // Only marked: another device may be about to use it.
+    expect(cloud.hashes().has(sha("only in the cloud"))).toBe(true);
+    await a.engine.executeCloudCleanup(await a.engine.planCloudCleanup());
+    expect(cloud.hashes().has(sha("only in the cloud"))).toBe(true);
+    setClockOffset(GRACE + 60000);
+    await a.engine.executeCloudCleanup(await a.engine.planCloudCleanup());
     expect(cloud.hashes().has(sha("only in the cloud"))).toBe(false);
     expect(cloud.manifest().files[sha("only in the cloud")]).toBeUndefined();
     expect(cloud.manifest().purged[sha("only in the cloud")]).toBeTruthy();
@@ -98,7 +107,7 @@ describe("Push local → Cloud", () => {
   it("does not replace what another device writes during the upload", async () => {
     const a = await scenario();
     cloud.fault = ({ op, path }) => {
-      if (op === "PUT" && path.endsWith("P2.pdf")) cloud.put(`${FOLDER}/changelog/devB/9999999999999-new.json`, "[]");
+      if (op === "PUT" && /P2-\w+\.pdf$/.test(path)) cloud.put(`${FOLDER}/changelog/devB/9999999999999-new.json`, "[]");
     };
     await expect(a.engine.pushToCloud()).rejects.toThrow();
     expect(cloud.log.filter(l => l.startsWith("DELETE") && !l.includes("devA") && !l.includes("snapshots"))).toEqual([]);
@@ -169,30 +178,75 @@ describe("Push local → Cloud", () => {
     const total = cloud.requests;
     let resumed = 0, undone = 0;
     for (let n = 1; n <= total; n++) {
-      for (const choice of ["resume", "abandon", "push"]) {
+      for (const choice of ["resume", "abandon", "abandon without a list", "push"]) for (const joined of [false, true]) {
         a = await scenario();
         const kill = () => { a.kill(); throw new Error("killed"); };
         const fault: Fault = ({ n: now }) => { if (now === n) { if (when === "before") kill(); return kill; } };
         cloud.fault = fault;
         await a.engine.pushToCloud().catch(() => {});
         cloud.fault = () => {};
-        const context = `crash ${when} request ${n}, ${choice}`;
+        const context = `crash ${when} request ${n}, ${choice}, ${joined ? "another device in between" : "alone"}`;
         await expectNothingLost(context);
 
+        const others = ["only in the cloud", "A one"];
+        if (joined) { // it uses a file that is there and adds one
+          const c = await createClient(cloud, "devC");
+          c.add("C1", "only in the cloud"); await changed(c, "C1");
+          c.add("C2", "new on C"); await changed(c, "C2");
+          await c.sync();
+          others.push("new on C");
+        }
+        const before = cloud.paths();
         a = await a.restart();
         const [op] = await a.engine.listInterruptedOperations();
+        cloud.log.length = 0;
+        const deleted = () => cloud.log.filter(l => l.startsWith("DELETE")).map(l => l.slice(l.indexOf("/"))).sort();
         if (op && choice === "resume") {
-          const text = await a.engine.resumeOperation(op);
-          if (text.includes("undone")) undone++; else { resumed++; await expectNothingLost(context, PRECIOUS); }
-        } else if (op && choice === "abandon") await a.engine.abandonOperation(op);
-        else await a.engine.pushToCloud();
-        await expectNothingLost(`${context}: done`);
+          expect(await a.engine.resumeOperation(op), context).toContain("Nothing was removed");
+          expect(deleted(), context).toEqual([]);
+          for (const path of before) expect(cloud.files.has(path), `${context}: ${path}`).toBe(true);
+          resumed++;
+          await expectNothingLost(context, PRECIOUS);
+        } else if (op && choice.startsWith("abandon")) {
+          const plan = await a.engine.planAbandonOperation(op);
+          expect(deleted(), context).toEqual([]);
+          for (const path of plan.remove) expect(op.data.created, context).toContain(path);
+          const { removed } = await a.engine.abandonOperation(op, choice === "abandon" ? plan : undefined);
+          expect(removed, context).toEqual(choice === "abandon" ? plan.remove : []);
+          expect(deleted(), context).toEqual([...removed].sort());
+          expect(cloud.paths(), context).toEqual(before.filter(p => !removed.includes(p)));
+          undone += removed.length;
+        } else await a.engine.pushToCloud();
+        await expectNothingLost(`${context}: done`, others);
         expect(await a.engine.listInterruptedOperations(), context).toEqual([]);
       }
     }
     expect(resumed).toBeGreaterThan(0);
     expect(undone).toBeGreaterThan(0);
-  }, 60000);
+  }, 120000);
+
+  it("abandon keeps what other data refers to by now, also between the list and the confirmation", async () => {
+    let a = await scenario();
+    // A push writes a change log only for old versions, which do not read snapshots while syncing.
+    const path = `${FOLDER}/manifest.json`, manifest = JSON.parse(new TextDecoder().decode(cloud.files.get(path)!.data));
+    cloud.put(path, JSON.stringify({ ...manifest, devices: { ...manifest.devices, old: { name: "Office PC" } } }));
+    const kill = () => { a.kill(); throw new Error("killed"); };
+    cloud.fault = ({ op, path }) => { if (op === "PUT" && path.endsWith(".meta.json")) return kill; };
+    await a.engine.pushToCloud().catch(() => {});
+    cloud.fault = () => {};
+    a = await a.restart();
+    const [op] = await a.engine.listInterruptedOperations();
+    const plan = await a.engine.planAbandonOperation(op);
+    expect(plan.remove).toHaveLength(2);
+    const log = plan.remove.find((p: string) => p.includes("/changelog/"))!;
+    cloud.put(`${FOLDER}/snapshots/9999999999999.meta.json`, JSON.stringify({ batches: [log.slice(FOLDER.length + 1)] }));
+    expect((await a.engine.planAbandonOperation(op)).kept).toMatchObject([{ path: log }]);
+    const mine = plan.remove.filter((p: string) => p !== log);
+    expect(await a.engine.abandonOperation(op, { ...plan, remove: [...plan.remove, LIST] }))
+      .toEqual({ removed: mine, kept: [log, LIST] });
+    expect(cloud.files.has(log)).toBe(true);
+    expect(cloud.files.has(LIST)).toBe(true);
+  });
 });
 
 describe("cloud cleanup", () => {
@@ -211,7 +265,16 @@ describe("cloud cleanup", () => {
     expect(plan.connections[0].files.map((f: any) => [f.hash, f.reason]).sort()).toEqual([
       [sha("c GONE"), "item-removed"], [sha("c EDIT"), "old-version"],
     ].sort());
-    await a.engine.executeCloudCleanup(plan);
+    expect(plan.connections[0].remove).toEqual([]);
+    const before = cloud.paths();
+    await expect(a.engine.executeCloudCleanup(plan)).resolves.toContain("2 file(s) are marked");
+    expect(cloud.paths()).toEqual(before);
+    setClockOffset(GRACE - 60000);
+    expect((await a.engine.planCloudCleanup()).connections[0].remove).toEqual([]);
+    setClockOffset(GRACE + 60000);
+    const due = await a.engine.planCloudCleanup();
+    expect(due.connections[0].remove).toHaveLength(2);
+    await a.engine.executeCloudCleanup(due);
     const left = cloud.hashes();
     for (const content of ["c GONE", "c EDIT"]) expect(left.has(sha(content))).toBe(false);
     for (const content of ["c KEEP", "c TRASH", "edited"]) expect(left.has(sha(content))).toBe(true);
@@ -250,7 +313,7 @@ describe("Delete cloud data", () => {
     expect(cloud.hashes().has(sha("A one"))).toBe(true);
   });
 
-  it("A-22: reports exactly what is left, and can be resumed", async () => {
+  it("A-22: reports exactly what is left; the rest goes only with a new list", async () => {
     const a = await scenario();
     cloud.fault = ({ op, path }) => {
       if (op === "DELETE" && path.endsWith(".pdf")) throw new a.modules.errors.PermanentError("HTTP 403");
@@ -260,8 +323,12 @@ describe("Delete cloud data", () => {
     cloud.fault = () => {};
     const [op] = await a.engine.listInterruptedOperations();
     expect(op.data.remove).toHaveLength(4); // and the two lists that name them
-    await a.engine.resumeOperation(op);
+    const left = cloud.paths();
+    await expect(a.engine.resumeOperation(op)).rejects.toThrow("Nothing was removed");
+    expect(cloud.paths()).toEqual(left);
+    await a.engine.deleteAllCloudData(await a.engine.planDeleteCloudData());
     expect(cloud.paths()).toEqual([...FOREIGN].sort());
+    expect(await a.engine.listInterruptedOperations()).toEqual([]);
   });
 
   it("a service that answers OK without deleting is found out", async () => {

@@ -489,6 +489,11 @@ export class Client {
       }),
       getFileInfo: (path: string) => request("INFO", path, () =>
         ({ name: path.split("/").pop()!, path, isDirectory: false, size: bytes(read(path)).byteLength, lastModified: "" })),
+      copy: (from: string, to: string) => request("COPY", from, () => {
+        if (cloud.files.has(to)) throw self.app.conflict(to);
+        cloud.put(to, read(from));
+        return true;
+      }),
       move: (from: string, to: string) => request("MOVE", from, () => {
         cloud.put(to, read(from));
         cloud.files.delete(from);
@@ -566,6 +571,7 @@ async function load(client: Client): Promise<any> {
   ]);
   const { sharedForm } = await import("../../src/modules/core/conflict-resolver");
   const { transferMonitor } = await import("../../src/modules/core/transfer-monitor");
+  const cloudPlan = await import("../../src/modules/core/cloud-plan");
   const state = new StateManager();
   await state.init();
   const replica = new Replica(state);
@@ -573,7 +579,7 @@ async function load(client: Client): Promise<any> {
   const engine = new SyncEngine(state, replica);
   tracker.register();
   const app = {
-    state, replica, engine, transferMonitor, sharedForm,
+    state, replica, engine, transferMonitor, sharedForm, cloudPlan,
     notFound: (path: string) => new NotFoundError(path),
     conflict: (path: string) => new ConflictError(path),
   };

@@ -228,14 +228,14 @@ export class PCloudProvider implements CloudProvider {
     }));
   }
 
-  async move(fromPath: string, toPath: string): Promise<boolean> {
+  async copy(fromPath: string, toPath: string): Promise<boolean> {
     const from = cleanRemotePath(fromPath);
     const to = cleanRemotePath(toPath);
 
     // Ensure destination folder exists
     await this.mkdir(to.substring(0, to.lastIndexOf("/")) || "/");
 
-    await this.call("renamefile", { path: from, topath: to }, from);
+    await this.call("copyfile", { path: from, topath: to, noover: "1" }, from);
     return true;
   }
 

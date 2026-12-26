@@ -2,7 +2,8 @@ import { breathe } from "../../utils/breathe";
 import { ChangeEvent, CloudManifest, FileMetadata } from "./types";
 import { EntityRef, EntityType, Fields, fromData, isSyncable, libOf, libraryIDOf, OBJECT_KEY, parseRef, refId, toData } from "./entity";
 import { MANIFEST_PATH } from "./attachment-manifest";
-import { conflictsOf, EntityState, isGone, parseStamp } from "./conflict-resolver";
+import { PROTOCOL } from "./cloud-plan";
+import { conflictsOf, EntityState, isGone, parseStamp, stateOf } from "./conflict-resolver";
 import { Incoming, mergeIncoming, Replica, UpgradeInfo } from "./replica";
 import { StateManager } from "./state-manager";
 import { PendingEntity, SyncStore } from "./sync-store";
@@ -43,12 +44,7 @@ export interface CloudChanges {
   incomplete: boolean;
   /** Device -> number of its newest change that was read. */
   clock: Record<string, number>;
-  /** Keys of items in libraries that this device does not have or cannot tell. */
-  elsewhere: Set<string>;
 }
-
-/** "false" is a statement about what has been published so far, see knownItems(). */
-export type IsKnownAnywhere = (libraryID: number, key: string) => boolean;
 
 interface LogFile {
   device: string;
@@ -74,7 +70,6 @@ interface SnapshotMeta {
 /** Extensions of change files. Old versions read only "json". */
 type LogKind = "json" | "trash" | "group";
 
-const PROTOCOL = 2;
 const EVENTS_PER_FILE = 1000; // read by 0.1.11 in one go
 const PARALLEL_READS = 6;
 const COMPACT_AT = 100;
@@ -336,7 +331,7 @@ export class CloudLog {
     const states = new Map<string, Incoming[]>();
     const addState = (event: ChangeEvent, device: string, clock: Record<string, number>) => {
       const id = this.idOf(event);
-      const state = id && this.parseState(event);
+      const state = id && stateOf(event);
       if (!id || !state) return;
       if (!states.has(id)) states.set(id, []);
       states.get(id)!.push({ kind: "state", state, device, clock });
@@ -414,10 +409,6 @@ export class CloudLog {
       }
     }
 
-    const elsewhere = new Set<string>();
-    for (const events of cache.values()) {
-      for (const event of events) if (event?.entityType === "item" && !this.idOf(event)) elsewhere.add(event.entityKey);
-    }
     const incoming = new Map(states);
     for (const [id, baseline] of baselines) if (!incoming.has(id)) incoming.set(id, [{ kind: "baseline", ...baseline }]);
     for (const event of causalOrder([...old.values()])) {
@@ -431,31 +422,7 @@ export class CloudLog {
     }
     // Not everything up to that number has been read.
     for (const file of failed) delete clock[file.device];
-    return { incoming, files, problems, incomplete, clock, elsewhere };
-  }
-
-  /**
-   * For whoever wants to delete a file: does an item exist, or may it still be
-   * restored, on any device as far as the log and the snapshots tell? Reads
-   * the folder afresh, and throws if any part of it cannot be read. "true" is
-   * reliable. "false" is not a promise: a device that is offline may hold an
-   * item it has not published, and one may be published right after this.
-   */
-  async knownItems(remote: Remote): Promise<IsKnownAnywhere> {
-    const manifest = await this.readManifest(remote);
-    if (!manifest) throw new Error(`${remote.folder}/manifest.json does not exist`);
-    const { incoming, problems, elsewhere } = await this.read(remote, manifest, true);
-    if (problems.length) throw new Error(problems.join(" | "));
-    const states = await this.store.getMany(await this.store.allIds());
-    const isErased = (id: string): boolean => {
-      const state = mergeIncoming(states.get(id), incoming.get(id) || [], parseRef(id), this.me);
-      return !state || !!state.f.erased && !state.x?.deleted?.length && !state.x?.erased?.length;
-    };
-    return (libraryID, key) => {
-      const lib = libOf(libraryID);
-      if (!lib || elsewhere.has(key) || Zotero.Items.getByLibraryAndKey(libraryID, key)) return true;
-      return !isErased(refId({ lib, type: "item", key }));
-    };
+    return { incoming, files, problems, incomplete, clock };
   }
 
   /** Sync identity of an event, or null when it is not for this device. */
@@ -472,13 +439,6 @@ export class CloudLog {
       return null;
     }
     return refId({ lib, type: event.entityType as EntityType, key: event.entityKey });
-  }
-
-  private parseState(event: ChangeEvent): EntityState | null {
-    const { s, v, x, o, c } = event.sync!;
-    if (!s || typeof s !== "object" || typeof s["*"] !== "string" || !v || typeof v !== "object") return null;
-    const f = fromData(event.entityType as EntityType, event.entityKey, event.data).f;
-    return { f, s, v, ...(x ? { x } : {}), ...(o ? { o } : {}), ...(c ? { c } : {}) };
   }
 
   /**

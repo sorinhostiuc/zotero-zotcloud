@@ -186,8 +186,8 @@ export interface CloudProvider {
   /** Create a remote directory (and parent directories if needed) */
   mkdir(remotePath: string): Promise<void>;
 
-  /** Move/rename a file or directory. Optional — returns false if unsupported. */
-  move?(fromPath: string, toPath: string): Promise<boolean>;
+  /** Copy a file inside the service. Optional. Does not replace a file that is there. */
+  copy?(fromPath: string, toPath: string): Promise<boolean>;
 
   // --- Metadata ---
 

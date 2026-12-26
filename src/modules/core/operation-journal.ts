@@ -23,6 +23,8 @@ export interface OperationData {
   remove: OwnedFile[];
   /** Manifest entries whose files are among `remove`. */
   removeHashes: string[];
+  /** Delete only: versions of the two lists. If one changes, the folder is in use again. */
+  lists?: { attachments: string | null; manifest: string | null };
 }
 
 export interface Operation {
@@ -63,10 +65,6 @@ export class OperationJournal {
   /** It stopped early and stays in the journal. */
   static release(op: Operation): void {
     running.delete(op.id);
-  }
-
-  static claim(op: Operation): void {
-    running.add(op.id);
   }
 
   static async interrupted(): Promise<Operation[]> {

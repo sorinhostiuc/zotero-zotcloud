@@ -265,10 +265,10 @@ export async function createClient(cloud: Cloud, id: string, previous?: Client):
       return info(p);
     }),
     delete: (p: string) => ask("DELETE", p, () => { cloud.files.delete(p); }),
-    move: (from: string, to: string) => ask("MOVE", from, () => {
+    copy: (from: string, to: string) => ask("COPY", from, () => {
       if (!cloud.files.has(from)) throw missing(from);
+      if (cloud.files.has(to)) throw new errors.ConflictError(to);
       cloud.put(to, cloud.files.get(from)!.data);
-      cloud.files.delete(from);
       return true;
     }),
     mkdir: (p: string) => ask("MKDIR", p, () => { cloud.dirs.add(p); }),
@@ -351,4 +351,13 @@ export async function changed(client: Client, key: string): Promise<void> {
   const { replica } = client.engine;
   if (client.items.has(key)) await replica.captureChanges("item", [key]);
   else await replica.captureErased([{ type: "item", libraryID: 1, key }]);
+}
+
+/** Let the clock run `offset` ms ahead of the real one; 0 puts it back. */
+const RealDate = Date;
+export function setClockOffset(offset: number): void {
+  globalThis.Date = offset === 0 ? RealDate : class extends RealDate {
+    constructor(...args: any[]) { super(...(args.length ? args : [RealDate.now() + offset]) as [any]); }
+    static now() { return RealDate.now() + offset; }
+  } as any;
 }
