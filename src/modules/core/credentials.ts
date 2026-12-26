@@ -63,7 +63,7 @@ function inOrder<T>(job: () => Promise<T>): Promise<T> {
   return result;
 }
 
-const isLocked = () => (Services as any).logins.isLoggedIn === false;
+const isLocked = () => (Services as any).logins?.isLoggedIn === false;
 
 function manager(): any {
   const logins = (Services as any).logins;
