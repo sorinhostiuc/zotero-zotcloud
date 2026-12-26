@@ -9,6 +9,7 @@ import { NotFoundError, PermanentError } from "../utils/errors";
 import { log, logError } from "../utils/logger";
 import { getPref } from "../utils/prefs";
 import { tr } from "../utils/l10n";
+import { clearTooLarge, reportTooLarge } from "../utils/skipped";
 import { localFileName, sanitize } from "../utils/file-names";
 import { generateUUID } from "../utils/uuid";
 import {
@@ -496,8 +497,10 @@ export class AttachmentSync {
     if (maxSize > 0 && size > maxSize) {
       transferMonitor.record("info",
         `${item.getDisplayTitle?.() || item.key}: not uploaded, larger than the limit in Settings (${this.formatSize(size)})`);
+      reportTooLarge(item, size);
       return "too-large";
     }
+    clearTooLarge(item);
     const local = await FileState.read(item.libraryID, item.key, path);
     await FileState.setLocal(item.libraryID, item.key, local);
     return local;

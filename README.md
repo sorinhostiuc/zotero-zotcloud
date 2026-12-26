@@ -33,6 +33,13 @@ The built-in browser shows files, linked Zotero items, devices, and synchronizat
 
 Synchronization runs in the background and never opens a window by itself. The toolbar indicator shows progress and problems. Open **Tools > ZotCloud - Transfer Progress** (or the `⋯` button next to the indicator) for active files, the journal, errors, **Cancel** and **Retry failed**. Cancel also pauses automatic synchronization until you resume it or restart Zotero.
 
+## Conflicts
+
+When the same value was changed on two computers, nothing is overwritten on either: each keeps its own
+version and records a conflict. The toolbar shows how many wait for a decision. Click that number, or
+Tools → ZotCloud Conflicts, to compare the two versions and keep one, the other or (where possible) both.
+The version not kept can be restored later. The window never opens by itself.
+
 ## Installation
 
 1. Download the latest `.xpi` from [Releases](https://github.com/sorinhostiuc/zotero-zotcloud/releases/latest).

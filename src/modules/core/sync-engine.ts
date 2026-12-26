@@ -224,7 +224,7 @@ export class SyncEngine {
   private async showConflicts(): Promise<void> {
     const count = this.stateManager.conflictCount;
     if (count > 0) {
-      transferMonitor.notice("conflicts", `${count} conflict(s): changed here and on another device. Your local version was kept, the other one is stored`);
+      transferMonitor.notice("conflicts", tr("zotcloud-notice-conflicts", { count }));
     } else {
       transferMonitor.clearNotice("conflicts");
     }
@@ -695,6 +695,7 @@ export class SyncEngine {
           errors.push(...problems.map(p => `${conn.key}: ${p}`));
         } catch (err) {
           if (err instanceof TransferCancelledError) throw err;
+          if (this._stopped) throw new TransferCancelledError();
           errors.push(`${conn.key}: ${em(err)}`);
           logError(`Force sync failed for ${conn.key}`, err);
         }
@@ -867,7 +868,7 @@ export class SyncEngine {
         },
         snapshot: async () => snapshot!,
         manifest: previous => this.cloudLog.withOwnEntry(
-          previous && structuredClone(previous), snapshot!.meta.vectorClock![this.stateManager.deviceId], snapshot!.itemCount),
+          previous && JSON.parse(JSON.stringify(previous)), snapshot!.meta.vectorClock![this.stateManager.deviceId], snapshot!.itemCount),
       },
       done: async () => {
         // Published by an earlier attempt: the next sync finds out what is in the folder.

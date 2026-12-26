@@ -5,6 +5,7 @@ pref("extensions.zotcloud.provider", "");
 pref("extensions.zotcloud.syncInterval", 300000);
 pref("extensions.zotcloud.syncAttachments", true);
 pref("extensions.zotcloud.maxAttachmentSize", 104857600);
+pref("extensions.zotcloud.decidedFileConflicts", "[]");
 pref("extensions.zotcloud.syncOnStartup", true);
 pref("extensions.zotcloud.syncOnChange", true);
 pref("extensions.zotcloud.syncDebounceMs", 30000);

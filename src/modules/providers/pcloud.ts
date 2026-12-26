@@ -2,6 +2,7 @@ import {
   AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadRequest,
   VersionedData, ServerClock,
 } from "./provider";
+import { TransferCancelledError } from "../core/transfer-monitor";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import {
   OAuthConfig,
@@ -179,6 +180,8 @@ export class PCloudProvider implements CloudProvider {
     const linkData = await guard(this.call("getfilelink", { path }, path), options.token);
 
     const downloadUrl = `https://${linkData.hosts[0]}${linkData.path}`;
+    // The link needs no token: nothing else would stop this after shutdown.
+    if ((this as { sealed?: boolean }).sealed) throw new TransferCancelledError();
     const response = await guard(fetch(downloadUrl), options.token);
     // Not a NotFoundError: the file exists, only this link failed.
     if (!response.ok) throw new Error(`pCloud download failed: ${response.status}`);

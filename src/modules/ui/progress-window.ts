@@ -58,6 +58,37 @@ export function initProgressWindow(win: Window): void {
     }));
     byId(`${id}-section`).hidden = lines.length === 0;
   };
+  // Rows are kept from one update to the next, so that a click on a button is
+  // not lost when a percentage changes. cancelFile() comes with lot FILES.
+  const rows = new Map<unknown, { row: HTMLElement; text: Text }>();
+  const showActive = (files: Array<{ id?: number; name: string; percent: number; cancellable?: boolean }>) => {
+    const current = new Set<unknown>();
+    for (const file of files) {
+      const key = file.id ?? file.name;
+      current.add(key);
+      let entry = rows.get(key);
+      if (!entry) {
+        const row = doc.createElement("div");
+        const text = doc.createTextNode("");
+        row.appendChild(text);
+        const monitor = transferMonitor as unknown as { cancelFile?(id: number): boolean };
+        if (file.cancellable && monitor.cancelFile) {
+          const stop = doc.createElement("button");
+          stop.textContent = tr("zotcloud-transfer-cancel-file");
+          stop.style.marginInlineStart = "8px";
+          stop.addEventListener("click", () => { stop.disabled = true; monitor.cancelFile!(file.id!); });
+          row.appendChild(stop);
+        }
+        byId("active").appendChild(row);
+        rows.set(key, entry = { row, text });
+      }
+      entry.text.textContent = `${file.name} (${file.percent}%)`;
+    }
+    for (const [key, { row }] of rows) {
+      if (!current.has(key)) { row.remove(); rows.delete(key); }
+    }
+    byId("active-section").hidden = files.length === 0;
+  };
   const counted = (notice: { text: string; count: number }) =>
     notice.count > 1 ? `${notice.text} (${notice.count}x)` : notice.text;
   const RUNS: Record<string, string> = {
@@ -84,7 +115,7 @@ export function initProgressWindow(win: Window): void {
     sync.textContent = state.paused ? tr("zotcloud-progress-resume") : tr("zotcloud-progress-sync");
     sync.disabled = busy;
     retry.disabled = busy || state.failures.length === 0;
-    fill("active", state.active.map(file => `${file.name} (${file.percent}%)`));
+    showActive(state.active);
     fill("notices", state.notices.filter(n => n.info).map(counted));
     fill("problems", [
       ...state.notices.filter(n => !n.info).map(counted),
