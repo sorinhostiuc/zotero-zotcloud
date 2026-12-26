@@ -48,7 +48,10 @@ describe("pCloud", () => {
   it("D-07: finds the region of a token stored without a host", async () => {
     setup("eapi");
     await provider.upload("/Z/a", "1");
-    expect(tokens.stored.apiHost).toBe("eapi.pcloud.com");
+    await provider.upload("/Z/b", "2");
+    // Both regions are asked once; everything afterwards goes to the right one.
+    expect(cloud.calls.filter(c => c.url.includes("/userinfo"))).toHaveLength(2);
+    expect(cloud.calls.slice(2).every(c => new URL(c.url).hostname === "eapi.pcloud.com")).toBe(true);
   });
 
   it("D-07: never sends the token to another host", async () => {

@@ -78,21 +78,22 @@ export class PCloudProvider implements CloudProvider {
       throw new Error("pCloud app key not configured. Create an app at docs.pcloud.com");
     }
 
-    const stored: PCloudToken | null = await loadTokens("pCloud");
+    const stored = loadTokens("pCloud");
     // pCloud tokens do not expire; expiresAt is only the generic one-hour default.
     // Treating it as real reopened the sign-in page on every later start.
-    if (stored?.accessToken && (!options.interactive || stored.expiresAt > Date.now() + 60000)) {
-      this.useToken(stored);
+    if (stored && (!options.interactive || stored.expiresAt > Date.now() + 60000)) {
+      this.token = stored;
+      await this.detectDatacenter();
       return stored;
     }
 
     if (!options.interactive) throw new AuthRequiredError("pCloud");
 
-    const token: PCloudToken = await startOAuthFlow(this.oauthConfig);
-    await storeTokens("pCloud", token);
-    this.useToken(token);
+    this.token = await startOAuthFlow(this.oauthConfig);
+    storeTokens("pCloud", this.token);
+    await this.detectDatacenter();
     log("pCloud: authenticated");
-    return token;
+    return this.token;
   }
 
   async refreshToken(): Promise<AuthToken> {
@@ -101,9 +102,8 @@ export class PCloudProvider implements CloudProvider {
   }
 
   async disconnect(): Promise<void> {
-    await removeTokens("pCloud");
+    removeTokens("pCloud");
     this.token = null;
-    this.apiBase = null;
   }
 
   isAuthenticated(): boolean {
@@ -276,13 +276,16 @@ export class PCloudProvider implements CloudProvider {
   getName(): string { return "pCloud"; }
   getIcon(): string { return "chrome://zotcloud/content/icons/pcloud.svg"; }
 
-  private useToken(token: PCloudToken): void {
-    this.token = token;
-    this.apiBase = null;
-  }
-
   private async ensureAuth(): Promise<void> {
     if (!this.token) await this.authenticate();
+  }
+
+  /**
+   * The region is settled at the first request, not at sign-in: an offline
+   * start must not fail or pick a host by guess.
+   */
+  private async detectDatacenter(): Promise<void> {
+    this.apiBase = null;
   }
 
   /**
@@ -305,8 +308,6 @@ export class PCloudProvider implements CloudProvider {
     for (const [host, base] of Object.entries(PCLOUD_HOSTS)) {
       const data = await this.request(base, "userinfo", {});
       if (data.result === 0) {
-        this.token = { ...this.token!, apiHost: host };
-        await storeTokens("pCloud", this.token);
         log(`pCloud: the account is on ${host}`);
         return (this.apiBase = base);
       }
