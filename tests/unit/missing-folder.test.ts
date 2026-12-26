@@ -1,78 +1,55 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { SyncEngine } from "../../src/modules/core/sync-engine";
-import { StateManager } from "../../src/modules/core/state-manager";
-import { ChangeLog } from "../../src/modules/core/change-log";
-import { NotFoundError } from "../../src/modules/utils/errors";
-import { GoogleDriveProvider } from "../../src/modules/providers/google-drive";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Client, Cloud, createClient, FOLDER } from "./file-world";
 import { fakeDrive } from "./fake-cloud";
 
-/** Every provider now says NotFoundError for a folder that does not exist. */
-function cloud(files: Record<string, any>) {
-  return {
-    getName: () => "test",
-    download: async (path: string) => {
-      if (!(path in files)) throw new NotFoundError(path);
-      return new TextEncoder().encode(JSON.stringify(files[path])).buffer;
-    },
-    list: async (path: string) => {
-      const found = Object.keys(files).filter(p => p.startsWith(path + "/") && !p.slice(path.length + 1).includes("/"));
-      if (!found.length) throw new NotFoundError(path);
-      return found.map(p => ({ name: p.split("/").pop()!, path: p, isDirectory: false }));
-    },
-  };
-}
+let cloud: Cloud;
+let client: Client;
 
-beforeEach(() => {
-  vi.restoreAllMocks();
-  vi.spyOn(ChangeLog, "getUnsynced").mockResolvedValue([]);
+beforeEach(async () => {
+  cloud = new Cloud();
+  cloud.dirs = new Set([FOLDER]);
+  cloud.put(`${FOLDER}/manifest.json`, JSON.stringify({ vectorClock: { ghost: 3, peer: 1 }, devices: {} }));
+  cloud.put(`${FOLDER}/changelog/peer/5-a.json`, JSON.stringify([{
+    id: "e", deviceId: "peer", timestamp: 5, vectorClock: { peer: 1 }, type: "add",
+    entityType: "item", entityKey: "K", libraryID: 1, data: { fields: { itemType: "attachment" }, attachmentPath: "storage:K.pdf" },
+  }]));
+  client = await createClient(cloud, "me");
 });
 
-async function engineFor(provider: any) {
-  const state = new StateManager();
-  await state.init();
-  const engine = new SyncEngine(state, { drainEvents: () => [] } as any) as any;
-  engine.addProvider("test", provider, "/ZotCloud");
-  return engine;
-}
-
-describe("a manifest naming a device without a changelog folder (G-01)", () => {
+describe("a manifest naming a device without a changelog folder (G-01, D-04)", () => {
   it("still applies the other devices' changes", async () => {
-    const batch = [{ id: "e", deviceId: "peer", timestamp: 5, vectorClock: { peer: 1 }, type: "add",
-      entityType: "item", entityKey: "K", libraryID: 1, data: {} }];
-    const engine = await engineFor(cloud({
-      "/ZotCloud/manifest.json": { vectorClock: { ghost: 3, peer: 1 }, devices: {} },
-      "/ZotCloud/changelog/peer/5-a.json": batch,
-      // no snapshots folder either
-    }));
-    const apply = vi.spyOn(engine, "applyRemoteEvent").mockResolvedValue(true);
-    await engine.pull();
-    expect(apply).toHaveBeenCalledTimes(1);
+    await client.sync();
+    expect([...client.items.keys()]).toEqual(["K"]);
+    expect(client.monitor.getState().notices.filter((n: any) => n.text.startsWith("webdav:"))).toEqual([]);
   });
 
   it("does not treat another listing failure as an empty folder", async () => {
-    const provider = cloud({ "/ZotCloud/manifest.json": { vectorClock: { ghost: 3 }, devices: {} } });
-    provider.list = async () => { throw new Error("503"); };
-    const engine = await engineFor(provider);
-    await expect(engine.pull()).rejects.toThrow("503");
+    cloud.fault = ({ op, path }) => { if (op === "LIST" && path.endsWith("/changelog/ghost")) throw new Error("503"); };
+    await client.sync();
+    expect(client.engine.state.status).toBe("error");
+    cloud.fault = () => {};
+    await client.sync();
+    expect(client.engine.state.status).toBe("idle");
   });
 });
 
 describe("the same on Google Drive, with the real provider (G-01)", () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
   it("applies the peer's batch and finds no snapshots", async () => {
     const drive = fakeDrive();
     vi.stubGlobal("fetch", drive.fetch);
+    // Loaded after the client, so both know the same error classes.
+    const { GoogleDriveProvider } = await import("../../src/modules/providers/google-drive");
     const provider = new GoogleDriveProvider();
     (provider as any).token = { accessToken: "t", expiresAt: Date.now() + 3600e3 };
-    await provider.upload("/ZotCloud/manifest.json", JSON.stringify({ vectorClock: { ghost: 3, peer: 1 }, devices: {} }));
-    await provider.upload("/ZotCloud/changelog/peer/5-a.json", JSON.stringify([{
-      id: "e", deviceId: "peer", timestamp: 5, vectorClock: { peer: 1 }, type: "add",
-      entityType: "item", entityKey: "K", libraryID: 1, data: {},
-    }]));
-    const engine = await engineFor(provider);
-    const apply = vi.spyOn(engine, "applyRemoteEvent").mockResolvedValue(true);
-    await engine.pull();
-    expect(apply).toHaveBeenCalledTimes(1);
-    expect((await engine.snapshotsByDevice("/ZotCloud")).size).toBe(0);
-    vi.unstubAllGlobals();
+    for (const [path, file] of cloud.files) await provider.upload(path, new TextDecoder().decode(file.data));
+    client.engine.removeProvider("webdav");
+    client.engine.addProvider("gdrive", provider, FOLDER);
+    await client.sync();
+    expect(client.engine.state.status).toBe("idle");
+    expect([...client.items.keys()]).toEqual(["K"]);
+    await client.sync();
+    expect(client.engine.state.status).toBe("idle");
   });
 });

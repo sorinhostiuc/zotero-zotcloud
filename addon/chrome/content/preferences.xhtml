@@ -74,27 +74,6 @@
       <p style="color:#999;font-size:12px;">Loading settings...</p>
     </div>
   </div>
-  <script type="text/javascript"><![CDATA[
-    window.addEventListener("load", function() {
-      try {
-        // Zotero global may come from: window.arguments, opener, or Components
-        var Z = window.arguments && window.arguments[0] && window.arguments[0].Zotero;
-        if (!Z) Z = window.opener && window.opener.Zotero;
-        if (!Z) {
-          try { Z = Components.classes["@zotero.org/Zotero;1"]
-            .getService(Components.interfaces.nsISupports).wrappedJSObject; } catch(e2) {}
-        }
-        if (Z && Z.ZotCloud && Z.ZotCloud.initPreferences) {
-          Z.ZotCloud.initPreferences(document);
-        } else {
-          document.getElementById("zotcloud-settings-root").textContent =
-            "ZotCloud not initialized. Please restart Zotero.";
-        }
-      } catch(e) {
-        document.getElementById("zotcloud-settings-root").textContent =
-          "Error loading settings: " + e.message;
-      }
-    });
-  ]]></script>
+  <script src="chrome://zotcloud/content/settings-window.js"></script>
 </body>
 </html>

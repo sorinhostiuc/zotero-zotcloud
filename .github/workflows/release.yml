@@ -18,6 +18,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - run: npm run typecheck
       - run: npm test
       - run: npm run build
       - name: Generate update manifest
@@ -25,4 +26,9 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" zotcloud-*.xpi update.json --generate-notes
+        # A tag with a suffix (v1.2.3-rc.1) must never become "latest": installed
+        # copies update from releases/latest.
+        run: |
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" zotcloud-*.xpi update.json --generate-notes "${flags[@]}"

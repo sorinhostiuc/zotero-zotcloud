@@ -20,6 +20,7 @@ beforeEach(() => {
     initialSyncForConnection: vi.fn(async () => {}),
     startPeriodicSync: vi.fn(),
     stop: vi.fn(),
+    stopPeriodicSync: vi.fn(),
   };
   const Zotero = (globalThis as any).Zotero;
   Zotero.ZotCloud = { syncEngine: engine, stateManager: { deviceId: "d", getDeviceName: () => "lab" } };
@@ -118,6 +119,8 @@ it("tells the user when Disconnect has to wait for the unlock", async () => {
   logins.isLoggedIn = false;
   logins.answer = "cancel";
   button(document, "Disconnect").click();
+  await settled();
+  document.getElementById("zotcloud-confirm-accept")!.click();
   await settled();
   expect(document.body.textContent).toContain("removed as soon as you unlock it");
 });

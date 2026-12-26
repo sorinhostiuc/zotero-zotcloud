@@ -138,7 +138,7 @@ describe("WebDAV connections", () => {
 it("keeps saved connections that are not restored yet, and drops disconnected ones", async () => {
   prefs.set(P + "providers", JSON.stringify([{ key: "webdav" }, { key: "dropbox" }]));
   const { SyncEngine } = await import("../../src/modules/core/sync-engine");
-  const engine = new SyncEngine({ deviceId: "d" } as any, {} as any);
+  const engine = new SyncEngine({ deviceId: "d" } as any, { targets: new Set() } as any);
   const keys = () => JSON.parse(prefs.get(P + "providers")).map((c: any) => c.key);
   engine.showPendingFailures = async () => {};
   engine.addProvider("webdav", { getName: () => "w" } as any, "/ZotCloud");

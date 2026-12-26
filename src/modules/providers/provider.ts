@@ -2,6 +2,7 @@ import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
 import { ConflictError, NotFoundError } from "../utils/errors";
 import { computeHash } from "../crypto/hashing";
+import { TransferCancelledError } from "../core/transfer-monitor";
 
 /** After the last byte is sent the server may still be storing a large file. */
 const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
@@ -14,8 +15,11 @@ const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
 export function uploadRequest(
   url: string,
   init: { method: string; headers: Record<string, string>; body: Uint8Array | string },
+  { token, onProgress }: TransferOptions = {},
 ): Promise<Response> {
+  let unregister = () => {};
   return new Promise<Response>((resolve, reject) => {
+    token?.throwIfCancelled();
     const xhr = new XMLHttpRequest();
     let timer: ReturnType<typeof setTimeout>;
     const fail = (reason: string) => {
@@ -34,7 +38,10 @@ export function uploadRequest(
     xhr.open(init.method, url, true);
     (xhr as any).mozBackgroundRequest = true; // never a password prompt
     for (const [name, value] of Object.entries(init.headers)) xhr.setRequestHeader(name, value);
-    xhr.upload.onprogress = () => arm();
+    xhr.upload.onprogress = (event) => {
+      arm();
+      if (event) onProgress?.(event.loaded, event.lengthComputable ? event.total : 0);
+    };
     xhr.upload.onload = () => arm(SERVER_STORE_TIMEOUT_MS);
     xhr.onprogress = () => arm();
     xhr.onerror = () => fail("Network error");
@@ -55,7 +62,37 @@ export function uploadRequest(
     };
     arm();
     xhr.send(init.body as XMLHttpRequestBodyInit);
-  });
+    unregister = token?.onCancel(() => {
+      clearTimeout(timer);
+      reject(new TransferCancelledError());
+      xhr.abort();
+    }) || unregister;
+  }).finally(() => unregister());
+}
+
+/** Remembers the Date header of the last answer; see CloudProvider.serverTime(). */
+export class ServerClock {
+  private last: number | null = null;
+
+  note(date: string | null | undefined): void {
+    const time = date ? Date.parse(date) : NaN;
+    if (!Number.isNaN(time)) this.last = time;
+  }
+
+  async ask(request: () => Promise<unknown>): Promise<number | null> {
+    this.last = null;
+    try {
+      await request();
+    } catch (err) {
+      if (!(err instanceof NotFoundError)) throw err; // "not there" is an answer too
+    }
+    return this.last;
+  }
+}
+
+/** Options for a piece of a larger upload, so that progress counts the whole. */
+export function pieceOptions(options: TransferOptions, offset: number, total: number): TransferOptions {
+  return { token: options.token, onProgress: loaded => options.onProgress?.(offset + loaded, total) };
 }
 
 export interface VersionedData {
@@ -131,7 +168,15 @@ export interface CloudProvider {
   // --- File Operations ---
 
   /** Upload a file or string data to a remote path */
-  upload(remotePath: string, data: ArrayBuffer | string): Promise<FileMetadata>;
+  upload(remotePath: string, data: ArrayBuffer | string, options?: TransferOptions): Promise<FileMetadata>;
+
+  /**
+   * Upload from / download to a local file without holding it in memory.
+   * Optional: callers fall back to upload() and download(). A wrapper that
+   * changes the bytes (encryption) must not pass these through.
+   */
+  uploadFile?(remotePath: string, localPath: string, options?: TransferOptions): Promise<void>;
+  downloadFile?(remotePath: string, localPath: string, options?: TransferOptions): Promise<void>;
 
   /** Download a file from a remote path */
   download(remotePath: string, options?: TransferOptions): Promise<ArrayBuffer>;
@@ -161,13 +206,19 @@ export interface CloudProvider {
   /** Create a remote directory (and parent directories if needed) */
   mkdir(remotePath: string): Promise<void>;
 
-  /** Move/rename a file or directory. Optional — returns false if unsupported. */
-  move?(fromPath: string, toPath: string): Promise<boolean>;
+  /** Copy a file inside the service. Optional. Does not replace a file that is there. */
+  copy?(fromPath: string, toPath: string): Promise<boolean>;
 
   // --- Metadata ---
 
   /** Get metadata for a specific file */
   getFileInfo(remotePath: string): Promise<FileMetadata>;
+
+  /**
+   * The clock of the service now, from the Date header of a fresh answer about
+   * `path`, or null if it does not say.
+   */
+  serverTime?(path: string): Promise<number | null>;
 
   /** Check if a file or directory exists */
   exists(remotePath: string): Promise<boolean>;

@@ -1,9 +1,9 @@
 import {
-  checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, VersionedData,
+  checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, VersionedData, ServerClock,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { log, logError } from "../utils/logger";
-import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
+import { STALL_TIMEOUT_MS, TransferOptions, writeBlob } from "../utils/transfer";
 import { ConflictError, httpError, NotFoundError, PermanentError } from "../utils/errors";
 import { cleanRemotePath, deletablePath } from "../utils/remote-path";
 
@@ -163,6 +163,7 @@ export async function prepareCredentials(): Promise<void> {
  * Falls back to XMLHttpRequest for methods Zotero.HTTP doesn't support (PROPFIND, MKCOL).
  */
 export class WebDAVProvider implements CloudProvider {
+  private clock = new ServerClock();
   private baseUrl: string = "";
   private username: string = "";
   private password: string = "";
@@ -289,9 +290,10 @@ export class WebDAVProvider implements CloudProvider {
   async upload(
     remotePath: string,
     data: ArrayBuffer | string,
+    options?: TransferOptions,
   ): Promise<FileMetadata> {
     const body = toBytes(data);
-    const xhr = await this.put(remotePath, body);
+    const xhr = await this.put(remotePath, body, {}, options);
 
     return {
       name: remotePath.split("/").pop() || "",
@@ -301,6 +303,16 @@ export class WebDAVProvider implements CloudProvider {
       isDirectory: false,
       etag: xhr.getResponseHeader("ETag") || undefined,
     };
+  }
+
+  /** The browser reads the file from the disk while it sends it. */
+  async uploadFile(remotePath: string, localPath: string, options?: TransferOptions): Promise<void> {
+    await this.put(remotePath, await (File as any).createFromFileName(localPath), {}, options);
+  }
+
+  /** A large answer is kept in a temporary file, not in memory, and copied in pieces. */
+  async downloadFile(remotePath: string, localPath: string, options?: TransferOptions): Promise<void> {
+    await writeBlob((await this.get(remotePath, options, "blob")).response as Blob, localPath);
   }
 
   async download(remotePath: string, options?: TransferOptions): Promise<ArrayBuffer> {
@@ -343,10 +355,12 @@ export class WebDAVProvider implements CloudProvider {
     return etag;
   }
 
-  private async get(remotePath: string, options?: TransferOptions): Promise<XMLHttpRequest> {
+  private async get(
+    remotePath: string, options?: TransferOptions, type: XMLHttpRequestResponseType = "arraybuffer",
+  ): Promise<XMLHttpRequest> {
     const url = this.resolvePath(remotePath);
     const xhr = await this.rawRequest(
-      "GET", url, undefined, { "Cache-Control": "no-cache" }, "arraybuffer", options,
+      "GET", url, undefined, { "Cache-Control": "no-cache" }, type, options,
     );
     if (xhr.status === 404) throw new NotFoundError(remotePath);
     if (xhr.status !== 200) throw this.failure(`GET ${remotePath}`, xhr);
@@ -355,8 +369,9 @@ export class WebDAVProvider implements CloudProvider {
 
   private async put(
     remotePath: string,
-    body: Uint8Array,
+    body: Uint8Array | Blob,
     headers: Record<string, string> = {},
+    options: TransferOptions = {},
   ): Promise<XMLHttpRequest> {
     const url = this.resolvePath(remotePath);
 
@@ -370,7 +385,7 @@ export class WebDAVProvider implements CloudProvider {
     const xhr = await this.rawRequest("PUT", url, body, {
       "Content-Type": "application/octet-stream",
       ...headers,
-    }, undefined, {});
+    }, undefined, options);
 
     if (xhr.status === 412) throw new ConflictError(remotePath);
     if (![200, 201, 202, 204].includes(xhr.status)) throw this.failure(`PUT ${remotePath}`, xhr);
@@ -406,7 +421,7 @@ export class WebDAVProvider implements CloudProvider {
     await this.ensureDirectory(remotePath);
   }
 
-  async move(fromPath: string, toPath: string): Promise<boolean> {
+  async copy(fromPath: string, toPath: string): Promise<boolean> {
     const fromUrl = this.resolvePath(fromPath);
     const toUrl = this.resolvePath(toPath);
 
@@ -416,18 +431,22 @@ export class WebDAVProvider implements CloudProvider {
       await this.ensureDirectory(parentPath);
     }
 
-    const xhr = await this.rawRequest("MOVE", fromUrl, undefined, {
+    const xhr = await this.rawRequest("COPY", fromUrl, undefined, {
       Destination: toUrl,
-      Overwrite: "T",
+      Overwrite: "F",
     });
 
     if (xhr.status >= 200 && xhr.status < 300) {
-      log(`WebDAV MOVE ${fromPath} → ${toPath}`);
+      log(`WebDAV COPY ${fromPath} → ${toPath}`);
       return true;
     }
 
-    logError(`WebDAV MOVE failed: ${xhr.status} ${xhr.statusText}`, new Error(`MOVE ${fromPath}`));
+    logError(`WebDAV COPY failed: ${xhr.status} ${xhr.statusText}`, new Error(`COPY ${fromPath}`));
     return false;
+  }
+
+  async serverTime(path: string): Promise<number | null> {
+    return this.clock.ask(() => this.getFileInfo(path));
   }
 
   async getFileInfo(remotePath: string): Promise<FileMetadata> {
@@ -575,7 +594,7 @@ export class WebDAVProvider implements CloudProvider {
   private async rawRequest(
     method: string,
     url: string,
-    body?: Uint8Array | string,
+    body?: Uint8Array | Blob | string,
     extraHeaders?: Record<string, string>,
     responseType?: XMLHttpRequestResponseType,
     transfer?: TransferOptions,
@@ -603,6 +622,7 @@ export class WebDAVProvider implements CloudProvider {
         successCodes: false, // Accept ANY status code — we handle errors ourselves
       });
       log(`${method} ${url} → ${response.status}`);
+      this.clock.note(response.getResponseHeader?.("Date"));
       // Status 0 = network-level failure (connection refused, DNS, timeout)
       if (response.status === 0) {
         throw new Error(
@@ -671,7 +691,10 @@ export class WebDAVProvider implements CloudProvider {
           armTimer();
           transfer.onProgress?.(event.loaded, event.lengthComputable ? event.total : 0);
         });
-        xhr.upload?.addEventListener("progress", () => armTimer());
+        xhr.upload?.addEventListener("progress", (event: ProgressEvent) => {
+          armTimer();
+          transfer.onProgress?.(event.loaded, event.lengthComputable ? event.total : 0);
+        });
         xhr.upload?.addEventListener("load", () => armTimer(SERVER_STORE_TIMEOUT_MS));
         xhr.addEventListener("loadend", () => {
           stopTimer();

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { uploadRequest } from "../../src/modules/providers/provider";
+import { CancelToken, TransferCancelledError } from "../../src/modules/core/transfer-monitor";
 import { STALL_TIMEOUT_MS } from "../../src/modules/utils/transfer";
 
 let xhr: any;
@@ -48,6 +49,19 @@ describe("uploadRequest (G-05)", () => {
     answer(200, '{"a":1}');
     await expect((await result).json()).resolves.toEqual({ a: 1 });
     expect(xhr.aborted).toBe(false);
+  });
+
+  it("Cancel aborts the running request at once, and progress is reported", async () => {
+    const token = new CancelToken();
+    const seen: number[] = [];
+    const result = uploadRequest("https://x.test/a", { method: "POST", headers: {}, body: new Uint8Array(3) },
+      { token, onProgress: loaded => seen.push(loaded) });
+    const expectation = expect(result).rejects.toBeInstanceOf(TransferCancelledError);
+    xhr.upload.onprogress({ loaded: 2, total: 3, lengthComputable: true });
+    token.cancel();
+    await expectation;
+    expect(seen).toEqual([2]);
+    expect(xhr.aborted).toBe(true);
   });
 
   it("gives up on a server that never answers", async () => {

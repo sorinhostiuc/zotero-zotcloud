@@ -1,4 +1,4 @@
-import { config } from "../package.json";
+import { config, version } from "../package.json";
 
 class Addon {
   public data = {
@@ -8,6 +8,7 @@ class Addon {
       addonRef: config.addonRef,
       addonName: config.addonName,
       addonInstance: config.addonInstance,
+      version,
     },
   };
 }

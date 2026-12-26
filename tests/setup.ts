@@ -1,8 +1,31 @@
 import { vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+/** A small stand-in for Fluent, reading the real en-US strings. */
+class TestLocalization {
+  private messages = new Map<string, string>();
+  constructor() {
+    const ftl = readFileSync(join(__dirname, "../addon/locale/en-US/zotcloud.ftl"), "utf8");
+    for (const block of ftl.split(/\n(?=\S)/)) {
+      const at = block.indexOf(" = ");
+      if (at > 0 && !block.startsWith("#")) this.messages.set(block.slice(0, at), block.slice(at + 3).trim());
+    }
+  }
+  formatValueSync(id: string, args: Record<string, unknown> = {}): string | null {
+    let value = this.messages.get(id);
+    if (value === undefined) return null;
+    const variants = /^\{ \$count ->\s*\[one\] (.*)\s*\*\[other\] (.*)\s*\}$/.exec(value);
+    if (variants) value = (args.count === 1 ? variants[1] : variants[2]).trim();
+    return value.replace(/\{ \$(\w+) \}/g, (_, name) => String(args[name]));
+  }
+}
+(globalThis as any).Localization = TestLocalization;
 
 // Mock Zotero global for test environment
 (globalThis as any).Zotero = {
   log: vi.fn(),
+  debug: vi.fn(),
   Prefs: {
     get: vi.fn().mockReturnValue(""),
     set: vi.fn(),
