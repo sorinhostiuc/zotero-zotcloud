@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { runPool } from "../../src/modules/utils/transfer";
 import { changed, Client, Cloud, createClient } from "./file-world";
@@ -10,6 +11,8 @@ const FILES = 40;
 const REQUEST_MS = 50;
 const FAILING = [2, 5, 9, 14];
 const content = (key: string) => `content of ${key}`;
+const byHash = new Map(Array.from({ length: FILES }, (_, i) =>
+  [createHash("sha256").update(content(`K${i}`)).digest("hex"), i]));
 const realTurn = setImmediate;
 
 const fakeTime = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"], now: Date.now() });
@@ -37,7 +40,8 @@ function slowCloud(cloud: Cloud, op: string, error: () => Error): Timeline {
   let failed = false;
   const request = cloud.request.bind(cloud);
   cloud.request = async (kind: string, path: string, body: () => any) => {
-    const number = Number(/K(\d+)-\w{8}\.pdf$/.exec(path)?.[1] ?? NaN);
+    // An encrypted folder names a file by its hash.
+    const number = Number(/K(\d+)-\w{8}\.pdf$/.exec(path)?.[1] ?? byHash.get(/(\w{64})-\w{8}\.pdf$/.exec(path)?.[1] ?? "") ?? NaN);
     if (kind !== op || Number.isNaN(number)) return request(kind, path, body);
     const attempts = seen.attempts.get(number) || [];
     seen.attempts.set(number, [...attempts, Date.now()]);
