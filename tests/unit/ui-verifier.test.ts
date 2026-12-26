@@ -43,16 +43,6 @@ describe("attachment size limit (U-01)", () => {
     expect(getPref("maxAttachmentSize")).toBe(52428800);
   });
 
-  it("startup settles it from the saved connection, before anything syncs", async () => {
-    set("providers", JSON.stringify([{ key: "webdav", type: "webdav", cloudFolder: "/Z", enabled: true }]));
-    Z.getMainWindows = () => [];
-    Z.ZotCloud = {};
-    await onStartup();
-    expect(prefs.get("extensions.zotcloud.maxAttachmentSize")).toBe(0);
-    expect(texts()).not.toContain("100 MB");
-    onShutdown();
-  });
-
   it("shows a file left out in the indicator, until it fits", async () => {
     vi.stubGlobal("IOUtils", { exists: async () => true, stat: async () => ({ size: 200 * 1048576 }) });
     set("maxAttachmentSize", 104857600);
@@ -204,8 +194,8 @@ describe("file operations of the engine", () => {
     if (tickIt) box.click();
     byId("zotcloud-confirm-accept").click();
     await (await prepared)!();
-    expect(fake.pushToCloud).toHaveBeenCalledWith(
-      { plan: await fake.planPush.mock.results[0].value, deleteAttachments: tickIt });
+    const plan = await fake.planPush.mock.results[0].value;
+    expect(fake.pushToCloud).toHaveBeenCalledWith(tickIt ? { plan, deleteAttachments: true } : { plan });
   });
 
   it("a blocked push asks nothing; a cancelled one runs nothing", async () => {
@@ -298,5 +288,18 @@ describe("file operations of the engine", () => {
     vi.useRealTimers();
     delete monitor.cancelFile;
     spies.forEach(spy => spy.mockRestore());
+  });
+});
+
+// Last: shutting an engine down closes what a later upload would need.
+describe("attachment size limit at startup (U-01)", () => {
+  it("startup settles it from the saved connection, before anything syncs", async () => {
+    set("providers", JSON.stringify([{ key: "webdav", type: "webdav", cloudFolder: "/Z", enabled: true }]));
+    Z.getMainWindows = () => [];
+    Z.ZotCloud = {};
+    await onStartup();
+    expect(prefs.get("extensions.zotcloud.maxAttachmentSize")).toBe(0);
+    expect(texts()).not.toContain("100 MB");
+    onShutdown();
   });
 });

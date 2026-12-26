@@ -31,7 +31,7 @@ interface Operation {
 }
 interface FileEngine {
   planPush?(): Promise<PushPlan>;
-  pushToCloud(options?: { plan: PushPlan; deleteAttachments: boolean }): Promise<string>;
+  pushToCloud(options?: { plan: PushPlan; deleteAttachments?: boolean }): Promise<string>;
   listMissingFiles?(): Promise<MissingFile[]>;
   recoverMissingFiles?(ids: string[]): Promise<{ done: number; total: number }>;
   listInterruptedOperations?(): Promise<Operation[]>;
@@ -65,7 +65,7 @@ export async function preparePush(
   };
   if (!await confirmPlan(doc, confirm)) return null;
   const deleteAttachments = !!confirm.option?.checked;
-  return () => files.pushToCloud({ plan, deleteAttachments });
+  return () => files.pushToCloud(deleteAttachments ? { plan, deleteAttachments } : { plan });
 }
 
 /** The "Files and interrupted operations" part of the settings. */
