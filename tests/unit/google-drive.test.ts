@@ -222,3 +222,9 @@ describe("Drive guards (G-06)", () => {
     expect(chunks).toBe(1);
   });
 });
+
+it("copy() keeps the source", async () => {
+  await provider.upload("/Z/a.pdf", "content");
+  expect(await provider.copy("/Z/a.pdf", "/Z/sub/b.pdf")).toBe(true);
+  for (const path of ["/Z/a.pdf", "/Z/sub/b.pdf"]) expect(new TextDecoder().decode(await provider.download(path))).toBe("content");
+});

@@ -18,7 +18,11 @@ afterEach(() => { setClockOffset(0); });
 
 const later = (days: number) => setClockOffset(days * DAY);
 const entryOf = (c: string) => cloud.manifest().files[sha(c)];
-const listedExists = (c: string) => !!entryOf(c) && cloud.files.has(`${FOLDER}/${entryOf(c).cloudPath}`);
+/** The list names a file with exactly this content. */
+const listedExists = (c: string) => {
+  const file = entryOf(c) && cloud.files.get(`${FOLDER}/${entryOf(c).cloudPath}`);
+  return !!file && new TextDecoder().decode(file.data) === c;
+};
 const sameName = (item: any, title: string) => { item.getField = (f: string) => f === "title" ? title : ""; return item; };
 const provider = (c: Client) => c.engine.connections[0].provider;
 const cleanup = async (c: Client) => c.engine.executeCloudCleanup(await c.engine.planCloudCleanup());

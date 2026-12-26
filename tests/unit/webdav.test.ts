@@ -150,3 +150,17 @@ describe("WebDAV guards (G-06)", () => {
     expect(sent[0]["If-None-Match"]).toBe("*");
   });
 });
+
+it("copy() keeps the source and never replaces a file", async () => {
+  const headers: any[] = [];
+  let status = 201;
+  answer = (method, _url, opts) => {
+    if (method === "COPY") { headers.push(opts.headers); return reply(status); }
+    return method === "PROPFIND" ? multistatus("/root/Z/") : reply(201);
+  };
+  expect(await provider.copy("/Z/a.pdf", "/Z/b.pdf")).toBe(true);
+  expect(headers[0]).toMatchObject({ Destination: "https://dav.test/root/Z/b.pdf", Overwrite: "F" });
+  status = 412;
+  expect(await provider.copy("/Z/a.pdf", "/Z/b.pdf").catch(() => false)).toBe(false);
+  expect(log.filter(l => /^(DELETE|MOVE)/.test(l))).toEqual([]);
+});
