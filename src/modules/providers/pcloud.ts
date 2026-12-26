@@ -113,7 +113,7 @@ export class PCloudProvider implements CloudProvider {
     return this.token !== null;
   }
 
-  async upload(remotePath: string, data: ArrayBuffer | string): Promise<FileMetadata> {
+  async upload(remotePath: string, data: ArrayBuffer | string, options?: TransferOptions): Promise<FileMetadata> {
     const path = cleanRemotePath(remotePath);
     const parentPath = path.substring(0, path.lastIndexOf("/")) || "/";
     const fileName = path.split("/").pop() || "";
@@ -144,6 +144,7 @@ export class PCloudProvider implements CloudProvider {
         method: "POST",
         headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
         body: multipart,
+        options,
       },
     );
 
@@ -310,14 +311,14 @@ export class PCloudProvider implements CloudProvider {
     base: string,
     method: string,
     params: Record<string, string>,
-    init: { method?: string; headers?: Record<string, string>; body?: Uint8Array } = {},
+    init: { method?: string; headers?: Record<string, string>; body?: Uint8Array; options?: TransferOptions } = {},
   ): Promise<any> {
     const query = new URLSearchParams(params).toString();
     const url = `${base}/${method}?${query}`;
     const headers = { Authorization: `Bearer ${this.token!.accessToken}`, ...init.headers };
     const verb = init.method || "GET";
     const response = await (init.body
-      ? uploadRequest(url, { method: verb, headers, body: init.body })
+      ? uploadRequest(url, { method: verb, headers, body: init.body }, init.options)
       : guard(fetch(url, { method: verb, headers })));
     if (!response.ok) {
       throw httpError("pCloud", method, response.status, "", response.headers.get("Retry-After"));
@@ -329,7 +330,7 @@ export class PCloudProvider implements CloudProvider {
     method: string,
     params: Record<string, string>,
     path: string,
-    init?: { method?: string; headers?: Record<string, string>; body?: Uint8Array },
+    init?: { method?: string; headers?: Record<string, string>; body?: Uint8Array; options?: TransferOptions },
   ): Promise<any> {
     const base = await this.host();
     let used = base;

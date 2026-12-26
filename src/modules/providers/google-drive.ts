@@ -1,5 +1,5 @@
 import {
-  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadRequest,
+  AuthOptions, checkUnchanged, CloudProvider, contentVersion, pieceOptions, readIfPresent, toBytes, uploadRequest,
   VersionedData,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
@@ -143,12 +143,15 @@ export class GoogleDriveProvider implements CloudProvider {
   async upload(
     remotePath: string,
     data: ArrayBuffer | string,
+    options?: TransferOptions,
   ): Promise<FileMetadata> {
     const path = cleanRemotePath(remotePath);
-    return this.toFileMetadata((await this.store(path, toBytes(data))).file, path);
+    return this.toFileMetadata((await this.store(path, toBytes(data), options)).file, path);
   }
 
-  private async store(path: string, body: Uint8Array): Promise<{ file: any; created: boolean }> {
+  private async store(
+    path: string, body: Uint8Array, options: TransferOptions = {},
+  ): Promise<{ file: any; created: boolean }> {
     await this.ensureAuth();
 
     const name = path.split("/").pop() || "";
@@ -160,7 +163,7 @@ export class GoogleDriveProvider implements CloudProvider {
     const metadata = JSON.stringify(existingId ? {} : { name, parents: [parentId] });
 
     if (body.byteLength > this.simpleLimit) {
-      return done(await this.uploadResumable(existingId, metadata, body));
+      return done(await this.uploadResumable(existingId, metadata, body, options));
     }
     if (existingId) {
       // Update existing file
@@ -169,7 +172,7 @@ export class GoogleDriveProvider implements CloudProvider {
         "PATCH",
         body,
         { "Content-Type": "application/octet-stream" },
-        uploadRequest,
+        (url, init) => uploadRequest(url, init, options),
       );
       return done(await response.json());
     }
@@ -181,7 +184,7 @@ export class GoogleDriveProvider implements CloudProvider {
       "POST",
       this.buildMultipartBody(boundary, metadata, body),
       { "Content-Type": `multipart/related; boundary=${boundary}` },
-      uploadRequest,
+      (url, init) => uploadRequest(url, init, options),
     );
     return done(await response.json());
   }
@@ -191,6 +194,7 @@ export class GoogleDriveProvider implements CloudProvider {
     existingId: string | undefined,
     metadata: string,
     body: Uint8Array,
+    options: TransferOptions,
   ): Promise<any> {
     const total = body.byteLength;
     const start = await this.apiRequest(
@@ -211,12 +215,13 @@ export class GoogleDriveProvider implements CloudProvider {
     let offset = 0;
     for (;;) {
       const chunk = body.subarray(offset, offset + this.chunkSize);
+      const piece = pieceOptions(options, offset, total);
       const response = await this.apiRequest(
         session,
         "PUT",
         chunk,
         { "Content-Range": `bytes ${offset}-${offset + chunk.byteLength - 1}/${total}` },
-        uploadRequest,
+        (url, init) => uploadRequest(url, init, piece),
       );
       if (response.status !== 308) return response.json();
       // 308: continue after the last byte Drive says it has.

@@ -1,5 +1,5 @@
 import {
-  AuthOptions, checkUnchanged, CloudProvider, contentVersion, readIfPresent, toBytes, uploadRequest,
+  AuthOptions, checkUnchanged, CloudProvider, contentVersion, pieceOptions, readIfPresent, toBytes, uploadRequest,
   VersionedData,
 } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
@@ -136,8 +136,8 @@ export class DropboxProvider implements CloudProvider {
     return this.token !== null && this.token.expiresAt > Date.now();
   }
 
-  async upload(remotePath: string, data: ArrayBuffer | string): Promise<FileMetadata> {
-    const result = await this.put(cleanRemotePath(remotePath), toBytes(data), { ".tag": "overwrite" });
+  async upload(remotePath: string, data: ArrayBuffer | string, options?: TransferOptions): Promise<FileMetadata> {
+    const result = await this.put(cleanRemotePath(remotePath), toBytes(data), { ".tag": "overwrite" }, false, options);
     return this.toFileMetadata(result);
   }
 
@@ -297,14 +297,16 @@ export class DropboxProvider implements CloudProvider {
   }
 
   /** A content-upload endpoint: arguments in a header, bytes in the body. */
-  private async send(endpoint: string, args: unknown, chunk: Uint8Array, path: string): Promise<any> {
+  private async send(
+    endpoint: string, args: unknown, chunk: Uint8Array, path: string, options: TransferOptions = {},
+  ): Promise<any> {
     const response = await this.request(
       `${CONTENT_BASE}/${endpoint}`,
       {
         headers: { "Content-Type": "application/octet-stream", "Dropbox-API-Arg": apiArg(args) },
         body: chunk as BodyInit,
       },
-      uploadRequest,
+      (url, init) => uploadRequest(url, init, options),
     );
     if (!response.ok) throw await dropboxError(endpoint, response, path);
     const text = await response.text(); // append_v2 has no result
@@ -316,13 +318,15 @@ export class DropboxProvider implements CloudProvider {
     body: Uint8Array,
     mode: Record<string, string>,
     strict = false,
+    options: TransferOptions = {},
   ): Promise<any> {
     const commit = { path, mode, autorename: false, mute: true, strict_conflict: strict };
     const size = this.chunkSize;
-    if (body.byteLength <= size) return this.send("files/upload", commit, body, path);
+    const piece = (offset: number) => pieceOptions(options, offset, body.byteLength);
+    if (body.byteLength <= size) return this.send("files/upload", commit, body, path, options);
 
     // files/upload refuses more than 150 MB. Nothing appears before "finish".
-    const start = await this.send("files/upload_session/start", { close: false }, body.subarray(0, size), path);
+    const start = await this.send("files/upload_session/start", { close: false }, body.subarray(0, size), path, piece(0));
     let offset = size;
     const cursor = () => ({ session_id: start.session_id, offset });
     while (body.byteLength - offset > size) {
@@ -331,10 +335,11 @@ export class DropboxProvider implements CloudProvider {
         { cursor: cursor(), close: false },
         body.subarray(offset, offset + size),
         path,
+        piece(offset),
       );
       offset += size;
     }
-    return this.send("files/upload_session/finish", { cursor: cursor(), commit }, body.subarray(offset), path);
+    return this.send("files/upload_session/finish", { cursor: cursor(), commit }, body.subarray(offset), path, piece(offset));
   }
 
   private toFileMetadata(entry: any): FileMetadata {

@@ -141,6 +141,20 @@ describe("attachment manifest", () => {
     expect(Object.keys(files()).sort()).toEqual([sha("from A"), sha("from B"), sha("late")].sort());
   });
 
+  it("a service without version checks (Drive, pCloud): a lost write is noticed and repeated", async () => {
+    a.engine.getProvider().atomicVersions = false;
+    a.add("P1", "one"); await changed(a, "P1");
+    let done = false;
+    cloud.fault = ({ op, path }) => {
+      if (op !== "PUT" || path !== LIST || done) return;
+      done = true;
+      // Another device writes right after us, over our version.
+      return () => cloud.put(LIST, JSON.stringify({ files: { [sha("late")]: { originalName: "l.pdf", size: 4, cloudPath: "attachments/l.pdf" } } }));
+    };
+    await a.sync();
+    expect(Object.keys(files()).sort()).toEqual([sha("one"), sha("late")].sort());
+  });
+
   it("puts back entries that a 0.1.11 device erased", async () => {
     a.add("P1", "one"); await changed(a, "P1");
     await a.sync();

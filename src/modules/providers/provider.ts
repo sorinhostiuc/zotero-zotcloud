@@ -2,6 +2,7 @@ import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
 import { ConflictError, NotFoundError } from "../utils/errors";
 import { computeHash } from "../crypto/hashing";
+import { TransferCancelledError } from "../core/transfer-monitor";
 
 /** After the last byte is sent the server may still be storing a large file. */
 const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
@@ -14,8 +15,11 @@ const SERVER_STORE_TIMEOUT_MS = 5 * 60000;
 export function uploadRequest(
   url: string,
   init: { method: string; headers: Record<string, string>; body: Uint8Array | string },
+  { token, onProgress }: TransferOptions = {},
 ): Promise<Response> {
+  let unregister = () => {};
   return new Promise<Response>((resolve, reject) => {
+    token?.throwIfCancelled();
     const xhr = new XMLHttpRequest();
     let timer: ReturnType<typeof setTimeout>;
     const fail = (reason: string) => {
@@ -34,7 +38,10 @@ export function uploadRequest(
     xhr.open(init.method, url, true);
     (xhr as any).mozBackgroundRequest = true; // never a password prompt
     for (const [name, value] of Object.entries(init.headers)) xhr.setRequestHeader(name, value);
-    xhr.upload.onprogress = () => arm();
+    xhr.upload.onprogress = (event) => {
+      arm();
+      if (event) onProgress?.(event.loaded, event.lengthComputable ? event.total : 0);
+    };
     xhr.upload.onload = () => arm(SERVER_STORE_TIMEOUT_MS);
     xhr.onprogress = () => arm();
     xhr.onerror = () => fail("Network error");
@@ -55,7 +62,17 @@ export function uploadRequest(
     };
     arm();
     xhr.send(init.body as XMLHttpRequestBodyInit);
-  });
+    unregister = token?.onCancel(() => {
+      clearTimeout(timer);
+      reject(new TransferCancelledError());
+      xhr.abort();
+    }) || unregister;
+  }).finally(() => unregister());
+}
+
+/** Options for a piece of a larger upload, so that progress counts the whole. */
+export function pieceOptions(options: TransferOptions, offset: number, total: number): TransferOptions {
+  return { token: options.token, onProgress: loaded => options.onProgress?.(offset + loaded, total) };
 }
 
 export interface VersionedData {
