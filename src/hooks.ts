@@ -1,5 +1,6 @@
 import { ChangeTracker } from "./modules/core/change-tracker";
 import { StateManager } from "./modules/core/state-manager";
+import { Replica } from "./modules/core/replica";
 import { SyncEngine, ProviderConnectionConfig } from "./modules/core/sync-engine";
 import { initToolbar } from "./modules/ui/toolbar";
 import { initPreferences } from "./modules/ui/preferences";
@@ -20,6 +21,7 @@ import { actionOutcome } from "./modules/ui/outcome";
 let changeTracker: ChangeTracker | null = null;
 let stateManager: StateManager | null = null;
 let syncEngine: SyncEngine | null = null;
+let replica: Replica | null = null;
 let shuttingDown = false;
 let prefPaneID: string | null = null;
 /** Every main window that has our menu and toolbar, with the way to remove them. */
@@ -48,11 +50,12 @@ async function onStartup() {
     await stateManager.init();
 
     // Initialize change tracker (Notifier listener)
-    changeTracker = new ChangeTracker(stateManager);
-    changeTracker.register();
+    replica = new Replica(stateManager);
+    changeTracker = new ChangeTracker(replica);
 
     // Initialize sync engine
-    syncEngine = new SyncEngine(stateManager, changeTracker);
+    syncEngine = new SyncEngine(stateManager, replica);
+    changeTracker.register();
 
     // A local edit should schedule a (debounced) sync, not wait up to 5 minutes
     // for the periodic timer.
@@ -230,6 +233,7 @@ function onShutdown() {
   transferMonitor.dispose();
   closeProgressWindow();
   changeTracker?.unregister();
+  replica?.close().catch(err => logError("Could not close the sync state", err));
   for (const win of Array.from(windows.keys())) removeUI(win);
   closeAddonWindows();
   if (prefPaneID) {
@@ -240,6 +244,7 @@ function onShutdown() {
   changeTracker = null;
   stateManager = null;
   syncEngine = null;
+  replica = null;
 
   log("Plugin shutdown");
   // The next load must not mistake this stopped instance for itself.
