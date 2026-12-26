@@ -18,7 +18,7 @@ zotcloud-enc-foreign = { $count ->
    *[other] { $connection }: the encrypted folder holds { $count } items that were not encrypted by ZotCloud. They are ignored.
   } An older version of ZotCloud on another device may be writing there: disconnect it.
 zotcloud-enc-header-hidden = This folder seems to hold encrypted data, but the server returned no encryption.json for it. Nothing is sent there. Restore encryption.json, or choose another folder. The item that looks encrypted: { $name }
-zotcloud-enc-being-created = Another device is encrypting this folder now, or was interrupted while doing it. Try again in a minute, or choose another folder.
+zotcloud-enc-being-created = Another device is encrypting this folder now, or was interrupted while doing it: it left the marker file { $file } there. Try again in a minute. If the file is still there and none of your devices is connecting this folder at the moment, you can safely delete that file from the cloud folder (it holds no data) and connect again.
 zotcloud-enc-plain-arrived = Something unencrypted was written to this folder while it was being encrypted. Nothing was deleted. Choose another folder for encryption. To go on using this one without encryption, first delete encryption.json from it.
 zotcloud-enc-damaged-stored = { $path } in the encrypted folder is damaged, altered, or was not written by a device that knows the passphrase. It was not used and not deleted. Its name on the server: { $stored }
 zotcloud-enc-name-too-long = This name is too long for an encrypted folder.

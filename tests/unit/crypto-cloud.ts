@@ -15,7 +15,7 @@ export class MemoryCloud {
   /** Names and contents, everything that ever reached the server. */
   received: Uint8Array[] = [];
   /** Runs before a request takes effect; may throw or change the cloud. */
-  before: (op: string, path: string) => void | Promise<void> = () => {};
+  before: (op: string, path: string, data?: Uint8Array) => void | Promise<void> = () => {};
   private count = 0;
 
   put(path: string, data: Uint8Array | string): void {
@@ -33,7 +33,7 @@ export class MemoryCloud {
     const cloud = this;
     const ask = async (op: string, path: string, data?: Uint8Array) => {
       path = cleanRemotePath(path);
-      await cloud.before(op, path);
+      await cloud.before(op, path, data);
       cloud.requests.push({ op, path });
       cloud.received.push(utf8(path));
       if (data) cloud.received.push(data.slice());

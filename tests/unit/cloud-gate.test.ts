@@ -106,14 +106,97 @@ describe("making an encrypted folder", () => {
       if (record) expect(record.header).toBe(str(cloud.get(HEADER)));
     }
   });
-  it("the claim of an interrupted device stays, and nobody creates over it", async () => {
-    cloud.before = (op, path) => { if (op === "PUT" && path === HEADER) throw new Error("timeout"); };
-    await fails(createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS), "timeout");
-    cloud.before = () => {};
-    expect(cloud.paths()).toEqual([expect.stringMatching(CLAIM)]);
-    await fails(createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS, { settleMs: 1 }), "zotcloud-enc-being-created");
-    await fails(usePlainFolder(cloud.provider(), KEY, F), "zotcloud-enc-being-created");
-    expect(cloud.paths()).toHaveLength(1);
+  describe("K-09: a creation that was interrupted", () => {
+    const CLAIMS = "extensions.zotcloud.encryptionClaims";
+    const once = (hit: (op: string, path: string) => boolean) => {
+      let done = false;
+      cloud.before = (op, path) => { if (!done && hit(op, path)) { done = true; throw new Error("503"); } };
+    };
+    const claimed = (op: string, path = "") => CLAIM.test(path) && op === "PUT";
+    const faults: Array<[string, (op: string, path: string) => boolean]> = [
+      ["listing after the claim", (op) => op === "LIST" && cloud.files.size > 0],
+      ["look for a header after the claim", (op, path) => op === "GET" && path === HEADER && cloud.files.size > 0],
+      ["header", (op, path) => op === "PUT" && path === HEADER],
+      ["removal of the claim", (op) => op === "DELETE"],
+    ];
+    const interrupted = async (profile = a, hit = faults[2][1]) => {
+      profile.use();
+      once(hit);
+      await fails(createEncryptedFolder(cloud.provider({ atomic: false }), KEY, F, PASS, PASS, { settleMs: 1 }), "503");
+      cloud.before = () => {};
+      return cloud.paths().filter(p => CLAIM.test(p));
+    };
+
+    it.each(faults)("503 at: %s. The same user simply tries again, also after a restart", async (_name, hit) => {
+      expect(await interrupted(a, hit)).toHaveLength(1);
+      const provider = cloud.provider({ atomic: false });
+      if (await inspectFolder(provider, F) === "encrypted") {
+        await joinEncryptedFolder(provider, KEY, F, PASS);
+      } else {
+        await createEncryptedFolder(provider, KEY, F, PASS, PASS, { settleMs: 1 });
+        expect(cloud.paths()).toEqual([HEADER]);
+        expect(a.prefs.has(CLAIMS)).toBe(false);
+      }
+      await gated(provider, KEY, F).upload(`${F}/x`, "ok");
+    });
+    it("the claim is on disk before the server has it, so a crash at any point leaves it known", async () => {
+      let flushed = "";
+      (globalThis as any).Services.prefs = { savePrefFile: () => { flushed = a.prefs.get(CLAIMS); } };
+      let seen = false;
+      cloud.before = (op, path) => { if (claimed(op, path)) { seen = true; expect(flushed).toContain(path.split("/").pop()); } };
+      await createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS);
+      expect(seen).toBe(true);
+      delete (globalThis as any).Services.prefs;
+    });
+    it("sends the same header again, so a first one that arrives late changes nothing", async () => {
+      let first = "";
+      cloud.before = (op, path, data) => { if (op === "PUT" && path === HEADER) { first = str(data!); throw new Error("timeout"); } };
+      await fails(createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS), "timeout");
+      cloud.before = () => {};
+      await createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS);
+      expect(first).toContain("folderId");
+      expect(str(cloud.get(HEADER))).toBe(first);
+    });
+    it("with another passphrase, that one counts", async () => {
+      await interrupted();
+      const other = "cu totul alta fraza de acces";
+      await createEncryptedFolder(cloud.provider(), KEY, F, other, other);
+      await fails(joinEncryptedFolder(cloud.provider(), KEY, F, PASS), "passphrase-wrong");
+      await joinEncryptedFolder(cloud.provider(), KEY, F, other);
+    });
+    it("the user may also go on without encryption: the claim is taken back", async () => {
+      await interrupted();
+      await usePlainFolder(cloud.provider(), KEY, F);
+      expect(cloud.paths()).toEqual([]);
+      expect(a.prefs.has(CLAIMS)).toBe(false);
+    });
+    it("the claim of another device is never removed; the message names the file", async () => {
+      const [path] = await interrupted(b);
+      a.use();
+      const texts = vi.spyOn(await import("../../src/modules/crypto/messages"), "say");
+      await fails(createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS, { settleMs: 1 }), "zotcloud-enc-being-created");
+      await fails(usePlainFolder(cloud.provider(), KEY, F), "zotcloud-enc-being-created");
+      expect(texts.mock.calls.filter(([id]) => id === "zotcloud-enc-being-created"))
+        .toEqual([1, 2].map(() => ["zotcloud-enc-being-created", { file: path.split("/").pop() }]));
+      expect(cloud.paths()).toEqual([path]);
+      expect(cloud.writes()).not.toContain(`DELETE ${path}`);
+    });
+    it.each(["manifest.json", `encryption-claim-${"0".repeat(8)}.json`])("our own claim stays if the folder holds anything else (%s)", async (name) => {
+      const [path] = await interrupted();
+      cloud.put(`${F}/${name}`, "x");
+      const refused = name === "manifest.json" ? "zotcloud-enc-folder-not-empty" : "zotcloud-enc-being-created";
+      await fails(usePlainFolder(cloud.provider(), KEY, F), "zotcloud-enc-being-created");
+      await fails(createEncryptedFolder(cloud.provider(), KEY, F, PASS, PASS, { settleMs: 1 }), refused);
+      expect(cloud.writes()).not.toContain(`DELETE ${path}`);
+    });
+    it("a creation still running in this Zotero is not taken for a leftover", async () => {
+      const provider = cloud.provider({ atomic: false });
+      const first = createEncryptedFolder(provider, KEY, F, PASS, PASS, { settleMs: 300 });
+      await vi.waitFor(() => expect(cloud.paths().some(p => CLAIM.test(p))).toBe(true), 5000);
+      await fails(usePlainFolder(provider, "dropbox", F), "zotcloud-enc-being-created");
+      await first;
+      expect(cloud.paths()).toEqual([HEADER]);
+    });
   });
   it("without create-only writes, the header that arrives last is the one used", async () => {
     const other = (await createHeader(PASS)).text;
