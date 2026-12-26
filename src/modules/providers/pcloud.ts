@@ -9,7 +9,9 @@ import {
   storeTokens,
   loadTokens,
   removeTokens,
+  tokenEpoch,
 } from "./oauth-helper";
+import { getSecret, removeSecret, SECRETS, setSecret } from "../core/credentials";
 import { log } from "../utils/logger";
 import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
 import {
@@ -57,6 +59,10 @@ export class PCloudProvider implements CloudProvider {
     providerName: "pCloud",
     authUrl: "https://my.pcloud.com/oauth2/authorize",
     tokenUrl: "https://api.pcloud.com/oauth2_token",
+    regionalTokenUrls: {
+      "api.pcloud.com": "https://api.pcloud.com/oauth2_token",
+      "eapi.pcloud.com": "https://eapi.pcloud.com/oauth2_token",
+    },
     clientId: "",
     clientSecret: "",
     scopes: [],
@@ -68,20 +74,19 @@ export class PCloudProvider implements CloudProvider {
     this.oauthConfig.clientId = clientId;
     this.oauthConfig.clientSecret = clientSecret;
     Zotero.Prefs.set("extensions.zotcloud.pcloud.clientId", clientId);
-    Zotero.Prefs.set("extensions.zotcloud.pcloud.clientSecret", clientSecret);
+    void setSecret(SECRETS.pcloudClientSecret, clientSecret);
   }
 
   async authenticate(options: AuthOptions = {}): Promise<AuthToken> {
     this.oauthConfig.clientId =
       (Zotero.Prefs.get("extensions.zotcloud.pcloud.clientId") as string) || "";
-    this.oauthConfig.clientSecret =
-      (Zotero.Prefs.get("extensions.zotcloud.pcloud.clientSecret") as string) || "";
+    this.oauthConfig.clientSecret = (await getSecret(SECRETS.pcloudClientSecret)) || "";
 
     if (!this.oauthConfig.clientId) {
       throw new Error("pCloud app key not configured. Create an app at docs.pcloud.com");
     }
 
-    const stored = loadTokens("pCloud");
+    const stored = await loadTokens("pCloud");
     // pCloud tokens do not expire; expiresAt is only the generic one-hour default.
     // Treating it as real reopened the sign-in page on every later start.
     if (stored && (!options.interactive || stored.expiresAt > Date.now() + 60000)) {
@@ -93,7 +98,7 @@ export class PCloudProvider implements CloudProvider {
     if (!options.interactive) throw new AuthRequiredError("pCloud");
 
     this.token = await startOAuthFlow(this.oauthConfig);
-    storeTokens("pCloud", this.token);
+    await storeTokens("pCloud", this.token);
     await this.detectDatacenter();
     log("pCloud: authenticated");
     return this.token;
@@ -105,7 +110,8 @@ export class PCloudProvider implements CloudProvider {
   }
 
   async disconnect(): Promise<void> {
-    removeTokens("pCloud");
+    await removeTokens("pCloud");
+    await removeSecret(SECRETS.pcloudClientSecret);
     this.token = null;
   }
 

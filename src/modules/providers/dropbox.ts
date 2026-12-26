@@ -10,6 +10,7 @@ import {
   storeTokens,
   loadTokens,
   removeTokens,
+  tokenEpoch,
 } from "./oauth-helper";
 import { log } from "../utils/logger";
 import { AuthRequiredError, guard, readBody, TransferOptions } from "../utils/transfer";
@@ -91,7 +92,8 @@ export class DropboxProvider implements CloudProvider {
       throw new Error("Dropbox app key not configured. Create an app at dropbox.com/developers");
     }
 
-    const stored = loadTokens("Dropbox");
+    const epoch = tokenEpoch("Dropbox");
+    const stored = await loadTokens("Dropbox");
     if (stored && stored.expiresAt > Date.now() + 60000) {
       this.token = stored;
       return stored;
@@ -100,7 +102,7 @@ export class DropboxProvider implements CloudProvider {
     if (stored?.refreshToken) {
       try {
         this.token = await refreshAccessToken(this.oauthConfig, stored.refreshToken);
-        storeTokens("Dropbox", this.token);
+        await this.keepRefreshed(epoch);
         return this.token;
       } catch (err) {
         // Offline or expired: a background sync must never open the browser.
@@ -110,16 +112,24 @@ export class DropboxProvider implements CloudProvider {
     if (!options.interactive) throw new AuthRequiredError("Dropbox");
 
     this.token = await startOAuthFlow(this.oauthConfig);
-    storeTokens("Dropbox", this.token);
+    await storeTokens("Dropbox", this.token);
     log("Dropbox: authenticated");
     return this.token;
   }
 
   async refreshToken(): Promise<AuthToken> {
     if (!this.token?.refreshToken) return this.authenticate();
+    const epoch = tokenEpoch("Dropbox");
     this.token = await refreshAccessToken(this.oauthConfig, this.token.refreshToken);
-    storeTokens("Dropbox", this.token);
-    return this.token;
+    await this.keepRefreshed(epoch);
+    return this.token!;
+  }
+
+  /** Disconnect may have happened while the refresh was running. */
+  private async keepRefreshed(epoch: number): Promise<void> {
+    if (await storeTokens("Dropbox", this.token!, epoch)) return;
+    this.token = null;
+    throw new AuthRequiredError("Dropbox");
   }
 
   async disconnect(): Promise<void> {
@@ -128,7 +138,7 @@ export class DropboxProvider implements CloudProvider {
         await this.rpc("auth/token/revoke", null, "");
       } catch { /* best effort */ }
     }
-    removeTokens("Dropbox");
+    await removeTokens("Dropbox");
     this.token = null;
   }
 

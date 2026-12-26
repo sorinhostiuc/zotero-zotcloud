@@ -2,6 +2,7 @@ import { AuthToken } from "../core/types";
 import { log, logError } from "../utils/logger";
 import { generateUUID } from "../utils/uuid";
 import { AuthRequiredError } from "../utils/transfer";
+import { getSecret, removeSecret, setSecret } from "../core/credentials";
 
 /**
  * Shared OAuth 2.0 helper for cloud providers.
@@ -24,6 +25,8 @@ export interface OAuthConfig {
   redirectPort: number;
   usePKCE: boolean;
   extraAuthParams?: Record<string, string>;
+  /** API hosts the redirect may name (`hostname`), each with its token URL. */
+  regionalTokenUrls?: Record<string, string>;
 }
 
 /**
@@ -99,16 +102,29 @@ export async function startOAuthFlow(config: OAuthConfig): Promise<AuthToken> {
   log(`OAuth: Starting flow for ${config.providerName}, redirect: http://localhost:${config.redirectPort}/oauth/callback`);
 
   // Wait for the authorization code via localhost callback
-  const code = await waitForAuthCode(config.redirectPort, state, authUrl);
+  const callback = await waitForAuthCode(config.redirectPort, state, authUrl);
+
+  let tokenUrl = config.tokenUrl;
+  let apiHost: string | undefined;
+  if (config.regionalTokenUrls && callback.hostname) {
+    apiHost = callback.hostname;
+    if (!Object.prototype.hasOwnProperty.call(config.regionalTokenUrls, apiHost)) {
+      throw new Error(`${config.providerName} sign-in named an unknown server`);
+    }
+    tokenUrl = config.regionalTokenUrls[apiHost];
+  }
 
   // Exchange code for tokens
-  return exchangeCodeForTokens(
-    config,
-    code,
+  const token = await exchangeCodeForTokens(
+    { ...config, tokenUrl },
+    callback.code,
     redirectUri,
     codeVerifier,
   );
+  return apiHost ? { ...token, apiHost } : token;
 }
+
+type Callback = { code: string; hostname?: string };
 
 /**
  * Listen for OAuth redirect callback.
@@ -122,7 +138,7 @@ async function waitForAuthCode(
   port: number,
   expectedState: string,
   authUrl: string,
-): Promise<string> {
+): Promise<Callback> {
   if (port === 23119) {
     return waitViaZoteroServer(expectedState, authUrl);
   }
@@ -133,7 +149,7 @@ async function waitForAuthCode(
 function waitViaZoteroServer(
   expectedState: string,
   authUrl: string,
-): Promise<string> {
+): Promise<Callback> {
   return new Promise((resolve, reject) => {
     const endpointPath = "/oauth/callback";
     let settled = false;
@@ -166,7 +182,7 @@ function waitViaZoteroServer(
         return "<html><body><h2>State Mismatch</h2><p>Please try again.</p></body></html>";
       }
       if (code) {
-        if (!settled) { settled = true; resolve(code); }
+        if (!settled) { settled = true; resolve({ code, hostname: query.hostname }); }
         return "<html><body><h2>ZotCloud Authorized!</h2><p>You can close this tab and return to Zotero.</p></body></html>";
       }
       if (!settled) { settled = true; reject(new Error("No authorization code received")); }
@@ -222,7 +238,7 @@ function waitViaSocket(
   port: number,
   expectedState: string,
   authUrl: string,
-): Promise<string> {
+): Promise<Callback> {
   return new Promise((resolve, reject) => {
     let settled = false;
 
@@ -279,7 +295,7 @@ function waitViaSocket(
       } else if (state !== expectedState) {
         reject(new Error("OAuth state mismatch"));
       } else if (code) {
-        resolve(code);
+        resolve({ code, hostname: callbackParams.get("hostname") || undefined });
       } else {
         reject(new Error("No authorization code received"));
       }
@@ -366,6 +382,7 @@ async function exchangeCodeForTokens(
 
   const response = await fetch(config.tokenUrl, {
     method: "POST",
+    cache: "no-store", // the answer is a token: keep it out of the disk cache
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(body).toString(),
   });
@@ -376,6 +393,10 @@ async function exchangeCodeForTokens(
   }
 
   const data = await response.json();
+  // pCloud reports errors with HTTP 200 and a non-zero `result`.
+  if (data.result || !data.access_token) {
+    throw new Error(`Token exchange failed: ${data.error || "no access token"} ${data.result || ""}`.trim());
+  }
 
   return {
     accessToken: data.access_token,
@@ -418,6 +439,7 @@ async function requestTokenRefresh(
 
   const response = await fetch(config.tokenUrl, {
     method: "POST",
+    cache: "no-store", // the answer is a token: keep it out of the disk cache
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams(body).toString(),
   });
@@ -440,95 +462,40 @@ async function requestTokenRefresh(
   };
 }
 
-/** Store OAuth tokens in credential manager */
-export function storeTokens(
+/** Raised by every removal, so a refresh started earlier cannot store again. */
+const removals = new Map<string, number>();
+
+export function tokenEpoch(providerName: string): number {
+  return removals.get(providerName) || 0;
+}
+
+/**
+ * Store OAuth tokens in the password manager. Returns false, storing nothing,
+ * if the provider was disconnected since `epoch` was read.
+ */
+export async function storeTokens(
   providerName: string,
   token: AuthToken,
-): void {
-  try {
-    const loginManager = Components.classes[
-      "@mozilla.org/login-manager;1"
-    ].getService(Components.interfaces.nsILoginManager);
-
-    // Remove existing
-    removeTokens(providerName);
-
-    const loginInfo = Components.classes[
-      "@mozilla.org/login-manager/loginInfo;1"
-    ].createInstance(Components.interfaces.nsILoginInfo);
-
-    loginInfo.init(
-      "chrome://zotcloud",
-      null,
-      `ZotCloud ${providerName}`,
-      "oauth",
-      JSON.stringify(token),
-      "",
-      "",
-    );
-
-    loginManager.addLogin(loginInfo);
-  } catch (err) {
-    logError("Failed to store OAuth tokens", err);
-    // Fallback to prefs
-    Zotero.Prefs.set(
-      `extensions.zotcloud.${providerName.toLowerCase()}._token`,
-      JSON.stringify(token),
-    );
-  }
+  epoch?: number,
+): Promise<boolean> {
+  if (epoch !== undefined && epoch !== tokenEpoch(providerName)) return false;
+  await setSecret(`ZotCloud ${providerName}`, JSON.stringify(token));
+  return true;
 }
 
 /** Load stored OAuth tokens */
-export function loadTokens(providerName: string): AuthToken | null {
+export async function loadTokens(providerName: string): Promise<AuthToken | null> {
+  const stored = await getSecret(`ZotCloud ${providerName}`);
+  if (!stored) return null;
   try {
-    const loginManager = Components.classes[
-      "@mozilla.org/login-manager;1"
-    ].getService(Components.interfaces.nsILoginManager);
-
-    const logins = loginManager.findLogins(
-      "chrome://zotcloud",
-      null,
-      `ZotCloud ${providerName}`,
-    );
-
-    if (logins.length > 0) {
-      return JSON.parse(logins[0].password);
-    }
+    return JSON.parse(stored);
   } catch {
-    // Fallback to prefs
-    const stored = Zotero.Prefs.get(
-      `extensions.zotcloud.${providerName.toLowerCase()}._token`,
-    ) as string;
-    if (stored) {
-      try {
-        return JSON.parse(stored);
-      } catch {
-        return null;
-      }
-    }
+    return null;
   }
-  return null;
 }
 
 /** Remove stored OAuth tokens */
-export function removeTokens(providerName: string): void {
-  try {
-    const loginManager = Components.classes[
-      "@mozilla.org/login-manager;1"
-    ].getService(Components.interfaces.nsILoginManager);
-
-    const logins = loginManager.findLogins(
-      "chrome://zotcloud",
-      null,
-      `ZotCloud ${providerName}`,
-    );
-
-    for (const login of logins) {
-      loginManager.removeLogin(login);
-    }
-  } catch {
-    Zotero.Prefs.clear(
-      `extensions.zotcloud.${providerName.toLowerCase()}._token`,
-    );
-  }
+export async function removeTokens(providerName: string): Promise<void> {
+  removals.set(providerName, tokenEpoch(providerName) + 1);
+  await removeSecret(`ZotCloud ${providerName}`);
 }
