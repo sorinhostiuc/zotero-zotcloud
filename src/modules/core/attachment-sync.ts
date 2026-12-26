@@ -12,7 +12,7 @@ import { tr } from "../utils/l10n";
 import { localFileName, sanitize } from "../utils/file-names";
 import { generateUUID } from "../utils/uuid";
 import {
-  addOwner, allPaths, AttachmentManifest, CompanionFile, companionPath, dropOldPath, entryPath, isMarked, isTaken,
+  addOwner, allPaths, AttachmentManifest, CompanionFile, companionPath, dropOldPath, endMove, entryPath, isMarked, isTaken,
   ManifestEntry, ManifestStore, olderVersions, ownersOf, recordReplacement, samePathKey, setPath,
 } from "./attachment-manifest";
 import { FileState, LocalFile, statFile } from "./file-state";
@@ -39,6 +39,7 @@ const MAX_CONSECUTIVE_FAILURES = 6;
 /** The manifest is written once per this many files, or this often. */
 const MANIFEST_BATCH_FILES = 25;
 const MANIFEST_BATCH_MS = 15000;
+const RETRY_MOVES_MS = 60 * 60 * 1000;
 /** Leave this much room on the disk. */
 const DISK_RESERVE_BYTES = 50 * 1024 * 1024;
 
@@ -264,6 +265,7 @@ export class AttachmentSync {
   private cloudFolder: string;
   private connection: string;
   readonly manifests: ManifestStore;
+  private nextMoves = 0;
   private allFiles: { at: number; files: Array<{ path: string; size: number }> } | null = null;
 
   constructor(
@@ -1061,7 +1063,10 @@ export class AttachmentSync {
     let wanted: string;
     try { wanted = this.resolveCloudPath(item); } catch { return; }
     // Also without the suffix that keeps two files apart, as 0.1.11 names them.
-    if (withoutSuffix(entryPath(hash, entry), hash) !== wanted) moves.set(hash, wanted);
+    // A name written under the former rules (0.1.11 left "J. Clin. Oncol." with its
+    // last dot) still works and stays; today's rules are for new files.
+    const present = withoutSuffix(entryPath(hash, entry), hash).split("/").map(sanitize).join("/");
+    if (present !== wanted) moves.set(hash, wanted);
   }
 
   /**
@@ -1089,12 +1094,20 @@ export class AttachmentSync {
     if (!targets.size) return { moved: 0, failed: 0 };
 
     await this.manifests.update((manifest) => {
-      for (const [hash, to] of targets) if (manifest.files[hash]) manifest.files[hash].movingTo = to;
+      for (const [hash, to] of targets) {
+        const entry = manifest.files[hash];
+        if (!entry) continue;
+        if (entry.movingTo !== to) endMove(entry);
+        entry.movingTo = to;
+        entry.movingBy = this.stateManager.deviceId;
+      }
       return true;
     });
     const moved = new Map<string, string>();
     let failed = 0;
+    let full = false;
     for (const [hash, to] of targets) {
+      if (full) { failed++; continue; }
       try {
         await this.copyFile(files[hash], hash, to);
         moved.set(hash, to);
@@ -1102,6 +1115,7 @@ export class AttachmentSync {
       } catch (err) {
         if (err instanceof TransferCancelledError) throw err;
         failed++;
+        full = classifyFailure(err) === "blocked"; // no room: the others would fail too
         logError(`Failed to move attachment to ${to}`, err);
       }
     }
@@ -1110,7 +1124,9 @@ export class AttachmentSync {
         const entry = manifest.files[hash];
         if (!entry) continue;
         if (moved.has(hash) && !isMarked(entry)) setPath(hash, entry, to);
-        else delete entry.movingTo;
+        else if (moved.has(hash)) endMove(entry);
+        // A failed one keeps movingTo: part of the file may be there, and
+        // finishMoves() continues at the same path.
       }
       return true;
     });
@@ -1141,6 +1157,30 @@ export class AttachmentSync {
     return { moved: moved.size, failed };
   }
 
+  /** Try again what moveFiles() of this device could not finish, at most once an hour. */
+  async finishMoves(files: AttachmentManifest["files"]): Promise<void> {
+    const open = Object.entries(files).filter(([, entry]) =>
+      entry.movingTo && entry.movingBy === this.stateManager.deviceId && !isMarked(entry));
+    if (!open.length || Date.now() < this.nextMoves) return;
+    this.nextMoves = Date.now() + RETRY_MOVES_MS;
+    const moves = new Map<string, string>();
+    for (const [hash, entry] of open) {
+      const item = ownersOf(entry)
+        .map(key => Zotero.Items.getByLibraryAndKey(Zotero.Libraries.userLibraryID, key))
+        .find(found => found && found.isAttachment());
+      if (item) this.planMove(item, hash, files, moves);
+    }
+    const settled = open.map(([hash]) => hash).filter(hash => !moves.has(hash));
+    if (settled.length) { // it is where the present settings want it
+      await this.manifests.update((manifest) => {
+        const entries = settled.map(hash => manifest.files[hash]).filter(entry => entry?.movingTo);
+        entries.forEach(entry => endMove(entry));
+        return entries.length > 0;
+      });
+    }
+    if (moves.size) await this.moveFiles(moves);
+  }
+
   private async copyFile(entry: ManifestEntry, hash: string, to: string): Promise<void> {
     const fromPath = `${this.cloudFolder}/${entryPath(hash, entry)}`;
     const toPath = `${this.cloudFolder}/${to}`;
@@ -1167,6 +1207,9 @@ export class AttachmentSync {
 
     const data = await this.provider.download(fromPath);
     if (await computeHash(new Uint8Array(data)) !== hash) throw new Error("The file in the cloud is damaged");
+    // This replaces what an interrupted copy left there, but never a copy that another device has finished.
+    const now = (await this.manifests.readRaw()).manifest.files[hash];
+    if (!now || now.movingTo !== to) throw new Error("Another device is moving this file");
     await this.provider.upload(toPath, data);
     if (await computeHash(new Uint8Array(await this.provider.download(toPath))) !== hash) {
       throw new Error("Incomplete upload");

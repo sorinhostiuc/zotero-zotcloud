@@ -24,6 +24,8 @@ export class Cloud {
   dirs = new Set([FOLDER, ...["changelog", "attachments", "snapshots"].map(d => `${FOLDER}/${d}`)]);
   log: string[] = [];
   fault: Fault = () => {};
+  /** The clock of the service; null if it does not tell. */
+  time: () => number | null = () => Date.now();
   private count = 0;
 
   resetCount(): void { this.count = 0; this.log = []; }
@@ -264,6 +266,7 @@ export async function createClient(cloud: Cloud, id: string, previous?: Client):
       if (!cloud.files.has(p)) throw missing(p);
       return info(p);
     }),
+    serverTime: (p: string) => ask("INFO", p, () => cloud.time()),
     delete: (p: string) => ask("DELETE", p, () => { cloud.files.delete(p); }),
     copy: (from: string, to: string) => ask("COPY", from, () => {
       if (!cloud.files.has(from)) throw missing(from);

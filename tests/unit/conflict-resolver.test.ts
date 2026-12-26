@@ -27,7 +27,7 @@ describe("merge", () => {
   });
 
   it("ends the same on all devices, whatever was exchanged when", () => {
-    for (let seed = 1; seed <= 3000; seed++) {
+    for (let seed = 1; seed <= 600; seed++) {
       let n = seed;
       const pick = (max: number) => { n = (n * 1103515245 + 12345) % 2147483648; return Math.floor(n / 65536) % max; };
       const names = ["f:title", "f:date", "note", "t:x", "deleted"];

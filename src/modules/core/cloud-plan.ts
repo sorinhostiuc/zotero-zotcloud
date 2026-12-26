@@ -11,6 +11,7 @@ import {
 } from "./attachment-manifest";
 import { EntityState, isGone, merge, stateOf } from "./conflict-resolver";
 import { FileState } from "./file-state";
+import { CLEANUP_GRACE_MS, contentMark, copyMark, MarkAges, UncertainClockError } from "./mark-ages";
 import { Operation, OperationJournal, OwnedFile } from "./operation-journal";
 import { PendingDownloads } from "./pending-downloads";
 import { PendingUploads } from "./pending-uploads";
@@ -403,14 +404,8 @@ function pathsOf(folder: string, files: AttachmentManifest["files"], hashes: Set
   return Array.from(paths).filter(path => !needed.has(path));
 }
 
-/** A file goes only this long after the cleanup that marked it. */
-export const CLEANUP_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
 /** Written into manifest.json by versions that respect marks and never write back an old list. */
 export const PROTOCOL = 2;
-
-function isDue(at: string | undefined): boolean {
-  return !!at && Date.parse(at) + CLEANUP_GRACE_MS <= Date.now(); // an unreadable time is never due
-}
 
 /** Why nobody can say whether a file is still in use, or null. */
 function cleanupBlocker(folder: string, manifest: CloudManifest | null, logs: InventoryFile[], me: string): string | null {
@@ -445,8 +440,8 @@ async function usedHere(connection: string): Promise<Set<string>> {
 interface Unused {
   /** No item of any device uses these contents. */
   hashes: Set<string>;
-  /** Second copies of contents that are also elsewhere: path -> content. */
-  copies: Map<string, string>;
+  /** Second copies of contents that are also elsewhere. */
+  copies: Array<{ path: string; hash: string; mark: string }>;
 }
 
 /**
@@ -462,14 +457,14 @@ async function findUnused(
   const used = await usedHere(target.key);
   for (const c of await FileState.conflicts()) { used.add(c.localHash); used.add(c.remoteHash); }
   const hashes = new Set<string>();
-  const copies = new Map<string, string>();
+  const copies: Unused["copies"] = [];
   const hasFile = (hash: string) => isPresent(`${folder}/${entryPath(hash, files[hash])}`, files[hash].size);
   for (const hash of listable(files)) {
     if (only && !only.has(hash)) continue;
     const entry = files[hash];
     for (const [path, at] of Object.entries(entry.oldPaths || {})) {
-      if (path !== entryPath(hash, entry) && allPaths(hash, entry).includes(path) && isDue(at) && await hasFile(hash)) {
-        copies.set(`${folder}/${path}`, hash);
+      if (path !== entryPath(hash, entry) && allPaths(hash, entry).includes(path) && await hasFile(hash)) {
+        copies.push({ path, hash, mark: copyMark(hash, path, at) });
       }
     }
     if (used.has(hash) || items.hashes.has(hash)) continue;
@@ -486,10 +481,10 @@ async function findUnused(
 }
 
 /** What may go now: unused, and marked long enough ago. */
-function duePaths(folder: string, files: AttachmentManifest["files"], unused: Unused): Set<string> {
-  const due = new Set(Array.from(unused.hashes).filter(hash => isDue(files[hash].cleanupAt)));
-  const copies = Array.from(unused.copies)
-    .filter(([path, hash]) => !isTaken(files, path.slice(folder.length + 1), hash)).map(([path]) => path);
+function duePaths(folder: string, files: AttachmentManifest["files"], unused: Unused, ages: MarkAges): Set<string> {
+  const due = new Set(Array.from(unused.hashes).filter(hash => ages.isDue(contentMark(hash, files[hash]))));
+  const copies = unused.copies
+    .filter(({ path, hash, mark }) => ages.isDue(mark) && !isTaken(files, path, hash)).map(({ path }) => `${folder}/${path}`);
   return new Set([...pathsOf(folder, files, due), ...copies]);
 }
 
@@ -506,20 +501,29 @@ async function unusedIn(target: CloudTarget, inventory: CloudInventory): Promise
 export async function planCleanupTarget(target: CloudTarget): Promise<RemovalTargetPlan> {
   const inventory = await takeInventory(target);
   const { folder, attachments: { files } } = inventory;
-  const blocker = cleanupBlocker(folder, inventory.manifest, inventory.owned.filter(isLog), target.attachmentSync.deviceId);
+  let blocker = cleanupBlocker(folder, inventory.manifest, inventory.owned.filter(isLog), target.attachmentSync.deviceId);
+  let ages: MarkAges | null = null;
+  if (!blocker) {
+    try {
+      ages = await MarkAges.open(target.key, target.provider, folder);
+      await ages.observe(files);
+    } catch (err) {
+      if (!(err instanceof UncertainClockError)) throw err;
+      blocker = err.message;
+    }
+  }
   const current = currentVersions(files);
-  const unused = blocker ? { hashes: new Set<string>(), copies: new Map() } : await unusedIn(target, inventory);
-  const due = duePaths(folder, files, unused);
+  const unused = ages ? await unusedIn(target, inventory) : { hashes: new Set<string>(), copies: [] };
+  const due = ages ? duePaths(folder, files, unused, ages) : new Set<string>();
   return {
     key: target.key,
     folder,
     fingerprint: inventory.fingerprint,
     files: Array.from(unused.hashes).map((hash) => {
-      const { cleanupAt } = files[hash];
-      const until = cleanupAt ? Date.parse(cleanupAt) + CLEANUP_GRACE_MS : NaN;
+      const removableAt = ages!.dueAt(contentMark(hash, files[hash]));
       return {
         ...describe(folder, hash, files[hash], reasonFor(files, hash, current)),
-        ...(until ? { removableAt: new Date(until).toISOString() } : {}),
+        ...(removableAt ? { removableAt } : {}),
       };
     }),
     remove: inventory.owned.map(f => f.path).filter(path => due.has(path)),
@@ -571,7 +575,7 @@ async function versionOf(provider: CloudProvider, path: string): Promise<string 
  * check and the request is covered by uploadAll(): nobody starts to use a
  * marked file.
  */
-function checkFor(target: CloudTarget, op: Operation): Check {
+function checkFor(target: CloudTarget, op: Operation, ages: MarkAges | null): Check {
   const { provider } = target;
   const { folder, lists } = op.data;
   if (op.kind === "delete") {
@@ -607,7 +611,7 @@ function checkFor(target: CloudTarget, op: Operation): Check {
       }
     };
     const unused = await findUnused(target, folder, files, items, isPresent, hashes);
-    return duePaths(folder, files, unused).has(path) ? null : "it is in use again and was kept";
+    return ages && duePaths(folder, files, unused, ages).has(path) ? null : "it is in use again and was kept";
   };
 }
 
@@ -616,9 +620,11 @@ function checkFor(target: CloudTarget, op: Operation): Check {
  * approved right before; one that changed is kept. What fails stays in the
  * journal, so that the user hears of it; the list is never executed again.
  */
-async function removeFiles(target: CloudTarget, op: Operation, token: CancelToken): Promise<RemovalResult> {
+async function removeFiles(
+  target: CloudTarget, op: Operation, token: CancelToken, ages: MarkAges | null = null,
+): Promise<RemovalResult> {
   const result: RemovalResult = { removed: [], failed: [] };
-  const check = checkFor(target, op);
+  const check = checkFor(target, op, ages);
   const now = new Map((await takeInventory(target)).owned.map(f => [f.path, f]));
   const remaining: OwnedFile[] = [];
   const kept: string[] = [];
@@ -693,7 +699,7 @@ async function removeFiles(target: CloudTarget, op: Operation, token: CancelToke
       for (const hash of op.data.removeHashes) {
         const entry = manifest.files[hash];
         // Somebody may have uploaded it again meanwhile, which takes the mark away.
-        if (!entry || !isDue(entry.cleanupAt)) continue;
+        if (!entry || !ages?.isDue(contentMark(hash, entry))) continue;
         if (allPaths(hash, entry).some(path => after.has(`${op.data.folder}/${path}`))) continue;
         manifest.purged = { ...manifest.purged, [hash]: { name: entry.originalName, at, by: deviceId } };
         delete manifest.files[hash];
@@ -714,11 +720,11 @@ async function removeFiles(target: CloudTarget, op: Operation, token: CancelToke
  * since the preview (it got a new owner, for instance) is left out.
  */
 async function markEntries(
-  target: CloudTarget, inventory: CloudInventory, hashes: string[], removed = false,
+  target: CloudTarget, inventory: CloudInventory, hashes: string[], ages: MarkAges | null, removed = false,
 ): Promise<number> {
   let marked = 0;
   const at = new Date().toISOString();
-  await target.attachmentSync.manifests.update(({ files }) => {
+  const { files: now } = await target.attachmentSync.manifests.update(({ files }) => {
     marked = 0;
     for (const hash of hashes) {
       const entry = files[hash];
@@ -734,6 +740,7 @@ async function markEntries(
     }
     return marked > 0;
   });
+  await ages?.observe(now);
   return marked;
 }
 
@@ -774,19 +781,21 @@ export async function executeRemoval(
   const { folder, attachments: { files } } = inventory;
   const blocker = cleanupBlocker(folder, inventory.manifest, inventory.owned.filter(isLog), target.attachmentSync.deviceId);
   if (blocker) throw new Error(blocker);
+  const ages = await MarkAges.open(target.key, target.provider, folder);
+  await ages.observe(files);
   // The library may have changed since the preview, for instance by a sync.
   const unused = await unusedIn(target, inventory);
   const approved = plan.files.map(f => f.hash).filter(hash => unused.hashes.has(hash));
-  const due = duePaths(folder, files, unused);
+  const due = duePaths(folder, files, unused, ages);
   const paths = plan.remove.filter(path => due.has(path));
-  const marked = await markEntries(target, inventory, approved);
+  const marked = await markEntries(target, inventory, approved, ages);
   let result: RemovalResult = { removed: [], failed: [] };
   if (paths.length) {
     const op = await OperationJournal.begin(kind, target.key, {
       folder, created: [], remove: ownedAt(inventory, paths),
-      removeHashes: [...approved.filter(hash => isDue(files[hash].cleanupAt)), ...unused.copies.values()],
+      removeHashes: [...approved.filter(hash => ages.isDue(contentMark(hash, files[hash]))), ...unused.copies.map(c => c.hash)],
     });
-    result = await withJournal(op, () => removeFiles(target, op, token));
+    result = await withJournal(op, () => removeFiles(target, op, token, ages));
   }
   if (marked) result.marked = { files: marked, until: new Date(Date.now() + CLEANUP_GRACE_MS).toISOString() };
   return result;
@@ -866,7 +875,7 @@ export async function executePush(
     op.phase = "removing";
     if (approved.deleteAttachments?.length) {
       // Another device may be about to use them: a later cleanup removes them.
-      await markEntries(target, before, approved.deleteAttachments.map(f => f.hash), true);
+      await markEntries(target, before, approved.deleteAttachments.map(f => f.hash), null, true);
     }
     await OperationJournal.save(op);
   } catch (err) {

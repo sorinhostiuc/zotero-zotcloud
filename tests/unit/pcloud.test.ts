@@ -137,3 +137,17 @@ it("copy() keeps the source and never replaces a file", async () => {
   await expect(provider.copy("/Z/a.pdf", "/Z/c.pdf")).rejects.toThrow();
   expect(str(new Uint8Array(await provider.download("/Z/c.pdf")))).toBe("other");
 });
+
+it("serverTime() is the Date header of a fresh answer", async () => {
+  await provider.upload("/Z/a", "x");
+  expect(await provider.serverTime("/Z/a")).toBeNull();
+  const answer = globalThis.fetch;
+  vi.stubGlobal("fetch", async (...args: any[]) => {
+    const response = await (answer as any)(...args);
+    response.headers.set("Date", "Tue, 01 Dec 2026 10:00:00 GMT");
+    return response;
+  });
+  for (const path of ["/Z/a", "/Z/none"]) {
+    expect(await provider.serverTime(path)).toBe(Date.UTC(2026, 11, 1, 10));
+  }
+});
