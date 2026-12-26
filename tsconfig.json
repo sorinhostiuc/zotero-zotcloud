@@ -11,7 +11,10 @@
     "resolveJsonModule": true,
     "declaration": false,
     "allowImportingTsExtensions": true,
-    "noEmit": true
+    "noEmit": true,
+    "types": []
   },
-  "include": ["src/**/*.ts", "typings/**/*.d.ts"]
+  "include": [
+    "src/**/*.ts"
+  ]
 }
