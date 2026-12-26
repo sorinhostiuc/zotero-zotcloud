@@ -3,7 +3,7 @@
  * one. What this computer remembers decides, never the server: a folder known
  * to be encrypted stays so even if its header disappears.
  */
-import { flushPrefs, getSecret, removeSecret, setSecret } from "../core/credentials";
+import { flushPrefs, getSecret, isUnsaved, removeSecret, setSecret } from "../core/credentials";
 import type { CloudProvider } from "../providers/provider";
 import { ConflictError } from "../utils/errors";
 import { cleanRemotePath, normalizeCloudFolder } from "../utils/remote-path";
@@ -136,9 +136,15 @@ export async function usePlainFolder(inner: CloudProvider, key: string, cloudFol
   saveRecord(key, { state: "plain", folder });
 }
 
-/** Returns false if the passphrase could only be kept until Zotero closes. */
+/** False if the passphrase can only be kept until Zotero closes. If it is only slow to reach the disk, setSecret() says so. */
+async function savePassphrase(key: string, passphrase: string): Promise<boolean> {
+  await setSecret(passphraseName(key), passphrase, "encryption");
+  return !isUnsaved(passphraseName(key));
+}
+
+/** Returns what savePassphrase() does. */
 async function adopt(key: string, folder: string, header: string, passphrase: string): Promise<boolean> {
-  const saved = await setSecret(passphraseName(key), passphrase, "encryption");
+  const saved = await savePassphrase(key, passphrase);
   saveRecord(key, { state: "encrypted", folder, header });
   return saved;
 }
@@ -301,7 +307,7 @@ export async function enterPassphrase(key: string, passphrase: string): Promise<
   const record = folderRecord(key);
   if (record?.state !== "encrypted") throw new EncryptionError(say("zotcloud-enc-closed"));
   if (!await openHeader(record.header, passphrase)) throw new PassphraseError(say("zotcloud-enc-passphrase-wrong"));
-  return setSecret(passphraseName(key), passphrase, "encryption");
+  return savePassphrase(key, passphrase);
 }
 
 /** The keys of a connection, from the saved passphrase and the header seen when it was connected. */

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { transferMonitor } from "../../src/modules/core/transfer-monitor";
-import { awaitsDecision, folderRecord } from "../../src/modules/crypto/folder";
+import { awaitsDecision, enterPassphrase, folderRecord } from "../../src/modules/crypto/folder";
 import { CloudGate, gated } from "../../src/modules/providers/cloud-gate";
 import { encryptionForm, encryptionStatus } from "../../src/modules/ui/encryption-settings";
 import { Cloud, createClient } from "./file-world";
@@ -109,6 +109,14 @@ describe("a connection that fails after its folder was prepared", () => {
     expect([folder, encrypted]).toEqual([F, false]);
   });
 });
+
+it("a passphrase that Zotero is slow to write to disk is not called unsaved", async () => {
+  const made = form({ ticked: true });
+  type("zotcloud-passphrase", PASS); type("zotcloud-passphrase-again", PASS);
+  profile.logins.writes = "never";
+  expect(await made.prepare(cloud.provider(), "webdav", F)).toMatchObject({ encrypted: true, warning: "" });
+  expect(await enterPassphrase("webdav", PASS)).toBe(true);
+}, 20000);
 
 describe("connection card", () => {
   const actions = () => ({ changed: vi.fn(), newFolder: vi.fn() });
