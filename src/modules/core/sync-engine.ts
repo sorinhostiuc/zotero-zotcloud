@@ -4,6 +4,7 @@ import { StateManager } from "./state-manager";
 import { CloudChanges, CloudLog, PreparedSnapshot, Remote } from "./cloud-log";
 import { libOf, libraryIDOf, parseRef, refId } from "./entity";
 import { ApplyOptions, Replica } from "./replica";
+import { loadLibraries, loadLibrary } from "./library-data";
 import { transferSlots } from "./queue-manager";
 import { AttachmentSync } from "./attachment-sync";
 import { PendingDownloads } from "./pending-downloads";
@@ -306,6 +307,15 @@ export class SyncEngine {
 
   // --- Background attachment downloads ---
 
+  /** To call before anything that reads the library, also for a plan. */
+  private async prepare(): Promise<void> {
+    await this.replica.init();
+    await this.replica.settled();
+    const files: Array<{ libraryID: number }> = await FileState.conflicts();
+    for (const { key } of this.connections) files.push(...await PendingDownloads.all(key), ...await PendingUploads.all(key));
+    await loadLibraries([Zotero.Libraries.userLibraryID, ...files.map(file => file.libraryID)]);
+  }
+
   private activate(conn: ProviderConnection): void {
     this.provider = conn.provider;
     this._activeCloudFolder = conn.cloudFolder;
@@ -339,6 +349,7 @@ export class SyncEngine {
       if (/^(up|down)load:/.test(key) && !failed.has(key)) transferMonitor.clearFailure(key);
     }
     for (const [key, entry] of failed) {
+      await loadLibrary(entry.libraryID);
       const item = Zotero.Items.getByLibraryAndKey(entry.libraryID, entry.itemKey) as any;
       const name = item?.getDisplayTitle?.() || entry.itemKey;
       transferMonitor.setFailure(key, `${name}: ${entry.lastError}`);
@@ -466,14 +477,17 @@ export class SyncEngine {
 
   /** Attachments whose file is not on this computer, with the reason. Downloads nothing. */
   async listMissingFiles(): Promise<MissingFile[]> {
+    await loadLibrary(Zotero.Libraries.userLibraryID);
     return listMissingFiles(this.connections.filter(c => c.enabled));
   }
 
   /** Download files chosen from listMissingFiles(), by their id. */
   async recoverMissingFiles(ids: string[]): Promise<TransferTotals> {
     transferMonitor.resume(); // explicit user action
-    const result = await this.runExclusive(() =>
-      recoverMissingFiles(this.connections.filter(c => c.enabled), ids));
+    const result = await this.runExclusive(async () => {
+      await this.prepare();
+      return recoverMissingFiles(this.connections.filter(c => c.enabled), ids);
+    });
     if (result.cancelled) {
       throw new TransferCancelledError(`Cancelled: ${result.total - result.done} of ${result.total} files not downloaded`);
     }
@@ -488,6 +502,7 @@ export class SyncEngine {
   async resolveFileConflict(id: string, choice: "local" | "remote" | "both"): Promise<void> {
     transferMonitor.resume(); // explicit user action
     await this.runExclusive(async () => {
+      await this.prepare();
       const { announce } = await resolveFileConflict(this.connections, id, choice);
       if (!announce) return;
       const file = await FileState.local(announce.libraryID, announce.key);
@@ -532,7 +547,7 @@ export class SyncEngine {
 
     try {
       this.activate(conn);
-      await this.replica.init();
+      await this.prepare();
       await this.connect(this.remoteOf(conn));
 
       this.stateManager.status = this.stateManager.conflictCount > 0 ? "conflict" : "idle";
@@ -585,8 +600,7 @@ export class SyncEngine {
     try {
       // The store may have been unlocked elsewhere in Zotero since the start.
       await upgradeSecrets();
-      await this.replica.init();
-      await this.replica.settled();
+      await this.prepare();
       await this.queueChangedFiles(options.manual);
 
       const failures: string[] = [];
@@ -681,7 +695,7 @@ export class SyncEngine {
     let reconciled = 0;
 
     try {
-      await this.replica.init();
+      await this.prepare();
       await this.replica.scanLibrary();
 
       for (const conn of this.connections) {
@@ -778,6 +792,7 @@ export class SyncEngine {
   /** Pushing an empty library would leave nothing in the cloud but the files. */
   private async emptyLibraryBlocker(): Promise<string[]> {
     const libraryID = Zotero.Libraries.userLibraryID;
+    await loadLibrary(libraryID);
     const items = (await Zotero.Items.getAll(libraryID)).filter((i: any) => !i.isFeedItem);
     if (items.length > 0 || Zotero.Collections.getByLibrary(libraryID).length > 0) return [];
     return [
@@ -807,6 +822,7 @@ export class SyncEngine {
     };
     if (plan.blockers.length) return plan;
     return this.runExclusive(async () => {
+      await this.prepare();
       const here = await localHashes(await Zotero.Items.getAll(Zotero.Libraries.userLibraryID));
       for (const target of this.targets()) {
         const part = await planPushTarget(target, here);
@@ -852,7 +868,6 @@ export class SyncEngine {
 
   /** This library, as a push sends it. `done` is for after the push: other devices can see it now. */
   private async pushContent(conn: ProviderConnection): Promise<{ content: PushContent; done: () => Promise<void> }> {
-    await this.replica.init();
     await this.replica.scanLibrary();
     const remote = this.remoteOf(conn);
     let snapshot: PreparedSnapshot | undefined;
@@ -892,7 +907,7 @@ export class SyncEngine {
     const errors: string[] = [];
     let done = 0;
     try {
-      await this.replica.init();
+      await this.prepare();
       for (const target of targets) {
         this.provider = target.provider;
         this._activeCloudFolder = target.cloudFolder;
@@ -935,6 +950,7 @@ export class SyncEngine {
     const blockers = this.blockers();
     if (blockers.length) return { connections: [], blockers };
     return this.runExclusive(async () => {
+      await this.prepare();
       const connections = [];
       for (const target of targets) connections.push(await plan(target));
       return { connections, blockers: connections.flatMap(c => c.blockers || []) };
@@ -1027,7 +1043,10 @@ export class SyncEngine {
 
   /** Exactly what abandoning would remove. Changes nothing. */
   async planAbandonOperation(op: Operation): Promise<AbandonPlan> {
-    return this.runExclusive(() => planAbandon(this.targetOf(op), op));
+    return this.runExclusive(async () => {
+      await this.prepare();
+      return planAbandon(this.targetOf(op), op);
+    });
   }
 
   /**
@@ -1035,7 +1054,10 @@ export class SyncEngine {
    * refers to them by now; without a plan it removes nothing.
    */
   async abandonOperation(op: Operation, plan?: AbandonPlan): Promise<{ removed: string[]; kept: string[] }> {
-    const result = await this.runExclusive(() => abandonOperation(this.targetOf(op), op, plan?.remove || []));
+    const result = await this.runExclusive(async () => {
+      await this.prepare();
+      return abandonOperation(this.targetOf(op), op, plan?.remove || []);
+    });
     await this.showInterruptedOperations();
     return result;
   }
@@ -1071,6 +1093,7 @@ export class SyncEngine {
    */
   async eraseBrokenAttachments(): Promise<number> {
     const libraryID = Zotero.Libraries.userLibraryID;
+    await loadLibrary(libraryID);
     let rows: Array<{ itemID: number }> = [];
     try {
       rows = await Zotero.DB.queryAsync(
@@ -1122,7 +1145,7 @@ export class SyncEngine {
     const summaries: string[] = [];
 
     try {
-      await this.replica.init();
+      await this.prepare();
       await this.replica.scanLibrary();
 
       for (const conn of this.connections) {
@@ -1367,7 +1390,9 @@ export class SyncEngine {
   /** Upload the files of attachments this connection is about to be told about. */
   private async uploadChangedFiles(remote: Remote, retryFailed: boolean): Promise<void> {
     const items: any[] = [], erased: string[] = [];
-    for (const { id, state } of await this.replica.store.pending(remote.key)) {
+    const pending = await this.replica.store.pending(remote.key);
+    await loadLibraries(pending.map(({ id }) => libraryIDOf(parseRef(id).lib)));
+    for (const { id, state } of pending) {
       const { lib, type, key } = parseRef(id);
       if (type !== "item") continue;
       const libraryID = libraryIDOf(lib);

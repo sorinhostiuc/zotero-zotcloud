@@ -2,18 +2,20 @@ import { breathe } from "../../utils/breathe";
 import { ChangeEvent, ConflictChoice, ConflictField, ConflictRecord, ConflictSide } from "./types";
 import {
   createObject, EntityRef, EntityType, Fields, findObject, fromData, isEmpty, isInternal, isSyncable, libOf,
-  libraryIDOf, OBJECT_KEY, objectByID, parseRef, readObject, readWritten, refId, sameValue, writeObject,
+  libraryIDOf, OBJECT_KEY, identityOf, parseRef, readObject, readWritten, refId, sameValue, writeObject,
 } from "./entity";
 import {
   BASELINE, baselineState, conflictsOf, decide, edit, EntityState, hasOurEdits, isGone, localChanges, merge, mergeLegacy, newState,
   oursGone, parseStamp, sharedForm, stampFor, withLibrary,
 } from "./conflict-resolver";
 import { ChangeLog } from "./change-log";
+import { loadLibraries, loadLibrary } from "./library-data";
 import { PendingDownloads } from "./pending-downloads";
 import { StateManager } from "./state-manager";
 import { SyncStore } from "./sync-store";
 import { transferMonitor } from "./transfer-monitor";
 import { log, logError } from "../utils/logger";
+import { tr } from "../utils/l10n";
 import { getPref } from "../utils/prefs";
 import { errorMessage } from "../utils/transfer";
 import { generateUUID } from "../utils/uuid";
@@ -108,14 +110,24 @@ export class Replica {
   /** This start is the first one after an upgrade. */
   private upgraded = false;
   private conflictsChanged = true;
+  /** A reported edit could not be recorded; Zotero's own dates tell which. */
+  private missed = false;
+  /** Erased objects that could not be recorded. Nothing else tells of them. */
+  private unrecorded = new Set<string>();
 
   constructor(private stateManager: StateManager) {}
 
   /** Open the store; on the first start after an upgrade, set it up. */
   init(): Promise<void> {
     if (!this.opening) {
-      this.opening = this.open().then(() => { this.ready = true; });
-      this.opening.catch(() => { this.opening = null; }); // try again next time
+      this.opening = this.open().then(() => {
+        this.ready = true;
+        transferMonitor.clearNotice("library");
+      });
+      this.opening.catch((err) => {
+        this.opening = null; // try again next time
+        transferMonitor.notice("library", tr("zotcloud-notice-library", { error: errorMessage(err) }));
+      });
     }
     return this.opening;
   }
@@ -129,7 +141,9 @@ export class Replica {
 
   /** Wait until edits already reported by Zotero have been recorded. */
   async settled(): Promise<void> {
-    await this.exclusive(async () => {});
+    await this.exclusive(async () => {
+      if (this.missed || this.unrecorded.size) await this.captureMissed();
+    });
   }
 
   private exclusive<T>(action: () => Promise<T>): Promise<T> {
@@ -150,7 +164,13 @@ export class Replica {
     const newest = await ChangeLog.newestTimestamp();
     const seeded = await this.store.getMeta<number>("seeded");
     if (seeded === undefined) {
-      if (this.targets.size) await this.upgrade();
+      if (this.targets.size) {
+        const interrupted = await this.store.getMeta<number>("firstStart");
+        if (interrupted === undefined) await this.store.setMeta("firstStart", Date.now());
+        await this.upgrade();
+        // An earlier attempt failed. What was edited since is in the library, but not in the old log.
+        if (interrupted !== undefined) await this.captureSince(interrupted, true);
+      }
       await this.store.setMeta("seeded", newest);
     } else if (newest > seeded) {
       // An older version ran in between and logged edits only in its own table.
@@ -168,20 +188,29 @@ export class Replica {
   private async captureMissed(): Promise<void> {
     const now = Date.now();
     const since = await this.store.getMeta<number>("checked");
-    if (since && this.targets.size) {
-      const from = new Date(since - 60000).toISOString().slice(0, 19).replace("T", " ");
-      for (const [type, table, column] of [["collection", "collections", "collectionID"], ["item", "items", "itemID"]] as const) {
-        const rows = await Zotero.DB.queryAsync(`SELECT ${column} AS id FROM ${table} WHERE clientDateModified >= ?`, [from]) || [];
-        // Subcollections go to the Trash with their parent, but keep their date.
-        if (type === "collection") rows.push(...await Zotero.DB.queryAsync("SELECT collectionID AS id FROM deletedCollections") || []);
-        const ids = [...new Set<number>(rows.map((row: any) => Number(row.id)))];
-        for (let i = 0; i < ids.length; i += BATCH) {
-          await this.captureNow(this.refsOf(type, ids.slice(i, i + BATCH)), this.changed);
-          await new Promise(resolve => setTimeout(resolve, 0));
-        }
+    if (since && this.targets.size) await this.captureSince(since - 60000);
+    const erased = new Set([...this.unrecorded, ...await this.store.getMeta<string[]>("unrecorded") || []]);
+    if (erased.size) {
+      await this.captureNow([...erased].map(parseRef), this.erased);
+      await this.store.setMeta("unrecorded", []);
+      for (const id of erased) this.unrecorded.delete(id);
+    }
+    this.missed = false;
+    await this.store.setMeta("checked", now);
+  }
+
+  private async captureSince(time: number, early = false): Promise<void> {
+    const from = new Date(time).toISOString().slice(0, 19).replace("T", " ");
+    for (const [type, table, column] of [["collection", "collections", "collectionID"], ["item", "items", "itemID"]] as const) {
+      const rows = await Zotero.DB.queryAsync(`SELECT ${column} AS id FROM ${table} WHERE clientDateModified >= ?`, [from]) || [];
+      // Subcollections go to the Trash with their parent, but keep their date.
+      if (type === "collection" && !early) rows.push(...await Zotero.DB.queryAsync("SELECT collectionID AS id FROM deletedCollections") || []);
+      const ids = [...new Set<number>(rows.map((row: any) => Number(row.id)))];
+      for (let i = 0; i < ids.length; i += BATCH) {
+        await this.captureNow(this.refsOf(type, ids.slice(i, i + BATCH)), this.changed, early);
+        await new Promise(resolve => setTimeout(resolve, 0));
       }
     }
-    await this.store.setMeta("checked", now);
   }
 
   /**
@@ -291,9 +320,14 @@ export class Replica {
 
   // --- Local edits ---
 
-  /** Visit every synced object of My Library, leaving time for the interface. */
+  /**
+   * Visit every synced object of My Library, leaving time for the interface.
+   * Throws if one could not be read: the caller must not go on as if the rest
+   * were the whole library.
+   */
   private async forEachObject(visit: (id: string, obj: any, current: Fields) => void): Promise<void> {
     const libraryID = Zotero.Libraries.userLibraryID;
+    await loadLibrary(libraryID);
     const Z = Zotero as any;
     const groups: Array<[EntityType, any[]]> = [
       ["collection", Zotero.Collections.getByLibrary(libraryID, true, true)],
@@ -301,18 +335,30 @@ export class Replica {
       ["item", await Zotero.Items.getAll(libraryID, false, true)],
     ];
     let count = 0;
+    const unreadable: string[] = [];
     for (const [type, objects] of groups) {
       for (const obj of objects) {
+        let current: Fields | undefined;
         try {
-          visit(refId({ lib: "u", type, key: obj.key }), obj, readObject(type, obj));
-        } catch (err) {
-          logError(`Could not read ${type} ${obj?.key}`, err);
+          current = readObject(type, obj);
+        } catch {
+          try {
+            await obj.loadAllData?.(true);
+            current = readObject(type, obj);
+          } catch (err) {
+            logError(`Could not read ${type} ${obj?.key}`, err);
+            unreadable.push(`${type} ${obj?.key}: ${errorMessage(err)}`);
+          }
         }
+        if (current) visit(refId({ lib: "u", type, key: obj.key }), obj, current);
         if (++count % BATCH === 0) await this.store.flush();
         await breathe();
       }
     }
     await this.store.flush();
+    if (unreadable.length) {
+      throw new Error(tr("zotcloud-error-unreadable", { count: unreadable.length, names: unreadable.slice(0, 3).join("; ") }));
+    }
   }
 
   /**
@@ -345,13 +391,24 @@ export class Replica {
   }
 
   private refsOf(type: EntityType, ids: number[]): EntityRef[] {
-    const objects = ids.map(id => objectByID(type, id)).filter(obj => obj && !obj.isFeedItem);
-    // Zotero moves subcollections to the Trash along, without reporting them.
-    const all = new Set(objects.flatMap(obj => type === "collection" && obj.deleted ? [obj, ...subcollections(obj)] : [obj]));
-    return [...all].flatMap(obj => {
-      const lib = libOf(obj.libraryID);
-      return lib ? [{ lib, type, key: obj.key }] : [];
+    return ids.flatMap((id) => {
+      const known = identityOf(type, id);
+      const lib = known && libOf(known.libraryID);
+      return lib ? [{ lib, type, key: known.key }] : [];
     });
+  }
+
+  /** Zotero moves subcollections to the Trash along, without reporting them. */
+  private withTrashedAlong(refs: EntityRef[]): EntityRef[] {
+    const all = new Map(refs.map(ref => [refId(ref), ref]));
+    for (const ref of refs) {
+      if (ref.type !== "collection") continue;
+      const libraryID = libraryIDOf(ref.lib);
+      const obj = libraryID === null ? null : findObject(ref, libraryID);
+      if (!obj?.deleted) continue;
+      for (const { key } of subcollections(obj)) all.set(refId({ ...ref, key }), { ...ref, key });
+    }
+    return [...all.values()];
   }
 
   /** The new version of an object, or null if nothing that is synced changed. */
@@ -366,15 +423,27 @@ export class Replica {
     return changes && edit(state, changes, this.me, this.stateManager.nextSeq());
   };
 
-  captureErased(objects: Array<{ type: EntityType; libraryID: number; key: string }>): Promise<number> {
-    return this.capture(() => objects.flatMap(({ type, libraryID, key }) => {
+  async captureErased(objects: Array<{ type: EntityType; libraryID: number; key: string }>): Promise<number> {
+    const refs = objects.flatMap(({ type, libraryID, key }) => {
       const lib = libOf(libraryID);
       return lib && key ? [{ lib, type, key }] : [];
-    }), (_ref, state) => {
-      if (state?.f.erased) return null;
-      return edit(state || baselineState({}), { deleted: true, erased: true }, this.me, this.stateManager.nextSeq());
     });
+    try {
+      return await this.capture(() => refs, this.erased);
+    } catch (err) {
+      for (const ref of refs) this.unrecorded.add(refId(ref));
+      try {
+        const before = await this.store.getMeta<string[]>("unrecorded") || [];
+        await this.store.setMeta("unrecorded", [...new Set([...before, ...this.unrecorded])]);
+      } catch { /* the database itself is the problem: kept in memory */ }
+      throw err;
+    }
   }
+
+  private erased = (_ref: EntityRef, state?: EntityState): EntityState | null => {
+    if (state?.f.erased) return null;
+    return edit(state || baselineState({}), { deleted: true, erased: true }, this.me, this.stateManager.nextSeq());
+  };
 
   private async capture(
     find: () => EntityRef[], update: (ref: EntityRef, state?: EntityState) => EntityState | null,
@@ -383,13 +452,20 @@ export class Replica {
     if (!this.targets.size) return 0;
     const early = !this.ready;
     const refs = find();
-    await this.init();
-    return this.exclusive(() => this.captureNow(refs, update, early && this.upgraded));
+    try {
+      await this.init();
+      return await this.exclusive(() => this.captureNow(refs, update, early && this.upgraded));
+    } catch (err) {
+      this.missed = true;
+      throw err;
+    }
   }
 
   private async captureNow(
     refs: EntityRef[], update: (ref: EntityRef, state?: EntityState) => EntityState | null, early = false,
   ): Promise<number> {
+    await loadLibraries(refs.map(ref => libraryIDOf(ref.lib)));
+    refs = this.withTrashedAlong(refs);
     const states = await this.store.getMany(refs.map(refId));
     let changed = 0;
     for (const ref of refs) {
@@ -427,6 +503,7 @@ export class Replica {
   ): Promise<ApplyReport> {
     const report: ApplyReport = { applied: 0, failed: [] };
     await breathe();
+    await loadLibraries([...incoming.keys()].map(id => libraryIDOf(parseRef(id).lib)));
     const ids = this.order(incoming);
     const queued = new Set(conn ? await this.store.queuedIds(conn) : []);
     for (let i = 0; i < ids.length; i += BATCH) {
@@ -522,9 +599,6 @@ export class Replica {
     const ref = parseRef(id);
     const libraryID = libraryIDOf(ref.lib);
     if (libraryID === null) return null; // a group this device does not have
-    const Z = Zotero as any;
-    if (ref.lib !== "u") await Z.Libraries.get(libraryID).waitForDataLoad?.("item");
-
     const known = await this.store.get(id);
     const hidden = await this.workBelow(ref, libraryID, incoming);
 
@@ -936,6 +1010,7 @@ export class Replica {
       if (!conflict || conflict.status !== "open") throw new Error("This conflict no longer exists.");
       if (choice === "both" && !conflict.canKeepBoth) throw new Error("Both versions cannot be kept for this conflict.");
       const parts = [conflict, ...(await this.store.conflicts("open")).filter(c => c.parent === conflict.id)];
+      await loadLibraries(parts.map(part => libraryIDOf(parseRef(part.entity).lib)));
       for (const part of parts) {
         const ref = parseRef(part.entity);
         const state = await this.store.get(part.entity);
@@ -967,6 +1042,7 @@ export class Replica {
       if (!conflict || conflict.status !== "resolved") throw new Error("Only a resolved conflict can be restored.");
       // What was decided together with it comes back together with it.
       const parts = [conflict, ...(await this.store.conflicts("resolved")).filter(c => c.parent === conflict.id)];
+      await loadLibraries(parts.map(part => libraryIDOf(parseRef(part.entity).lib)));
       let first: ConflictRecord | undefined;
       for (const part of parts) {
         const ref = parseRef(part.entity);

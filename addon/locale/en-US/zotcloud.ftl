@@ -55,6 +55,8 @@ zotcloud-outcome-failed-files = { $count ->
         [one] { $count } file failed, see Transfer Progress
        *[other] { $count } files failed, see Transfer Progress
     }
+zotcloud-error-unreadable = { $count } object(s) of the Zotero library could not be read. Nothing was sent; ZotCloud tries again at the next sync. { $names }
+zotcloud-notice-library = ZotCloud could not read the Zotero library completely, so it is not syncing. It tries again at every sync. { $error }
 zotcloud-error-busy = A sync is already in progress. Wait for it to finish.
 zotcloud-notice-defaults = Now on by default: { $options }. You can change this in ZotCloud Settings.
 zotcloud-notice-not-encrypted = Encryption is not available yet: what ZotCloud uploads is NOT encrypted.

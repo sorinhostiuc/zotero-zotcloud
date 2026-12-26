@@ -76,6 +76,17 @@ function machine(client: Client): any {
     set key(value: string) { this._key = value; this._loaded = false; }
     async loadPrimaryData() { this._loaded = true; }
     need() { if (!this._loaded) throw new Error("UnloadedDataException"); }
+    /** Loaded together with its library, or by itself. */
+    here = false;
+    broken = false;
+    async loadAllData() { if (this.broken) throw new Error("database disk image is malformed"); this.here = true; }
+    /** As in Zotero: a list of objects can be had before their data is loaded. */
+    data() {
+      if (this.broken || this.id && !this.here && client.unloaded.has(this.libraryID)) {
+        throw Object.assign(new Error(`data not loaded for ${this.key}`), { name: "UnloadedDataException" });
+      }
+      return this.d;
+    }
     /** As in Zotero: the former value until the object is saved. */
     get deleted() { return !!this.saved?.deleted; }
     set deleted(value: boolean) { this.need(); this.d.deleted = !!value; }
@@ -92,7 +103,7 @@ function machine(client: Client): any {
       this.d.itemTypeID = id;
       for (const name of Object.keys(this.d.fields)) if (!FIELDS[this.itemType].includes(name)) delete this.d.fields[name];
     }
-    getField(name: string) { return this.d.fields[name] || ""; }
+    getField(name: string) { return this.data().fields[name] || ""; }
     setField(name: string, value: string) {
       this.need();
       if (!FIELDS[this.itemType]?.includes(name)) throw new Error(`Invalid field ${name}`);
@@ -103,7 +114,7 @@ function machine(client: Client): any {
     isAnnotation() { return this.itemType === "annotation"; }
     isRegularItem() { return !["attachment", "note", "annotation"].includes(this.itemType); }
     isFileAttachment() { return this.isAttachment() && this.d.linkMode !== 3; }
-    getCreators() { return structuredClone(this.d.creators); }
+    getCreators() { return structuredClone(this.data().creators); }
     setCreators(list: any[]) {
       this.need();
       this.d.creators = list.map(c => {
@@ -112,19 +123,19 @@ function machine(client: Client): any {
         return { firstName: c.firstName || "", lastName: c.lastName || "", fieldMode: c.fieldMode || 0, creatorTypeID };
       });
     }
-    getTags() { return structuredClone(this.d.tags); }
+    getTags() { return structuredClone(this.data().tags); }
     setTags(tags: any[]) { this.need(); this.d.tags = tags.map(t => ({ tag: t.tag, ...(t.type ? { type: t.type } : {}) })); }
-    getCollections() { return [...this.d.collections]; }
+    getCollections() { return [...this.data().collections]; }
     setCollections(ids: number[]) {
       this.need();
       for (const id of ids) if (!client.collections.has(id)) throw new Error("ZoteroMissingObjectError");
       this.d.collections = [...ids].sort();
     }
-    getRelations() { return structuredClone(this.d.relations); }
+    getRelations() { return structuredClone(this.data().relations); }
     setRelations(r: any) { this.need(); this.d.relations = structuredClone(r); }
     get parentKey() { return this.d.parentKey; }
     set parentKey(value: any) { this.need(); this.d.parentKey = value || false; }
-    getNote() { return this.d.note; }
+    getNote() { return this.data().note; }
     setNote(value: string) { this.need(); this.d.note = value; }
     get dateAdded() { return this.d.dateAdded; }
     set dateAdded(value: string) { this.need(); this.d.dateAdded = value; }
@@ -140,7 +151,7 @@ function machine(client: Client): any {
     set attachmentContentType(value: string) { this.d.contentType = value; }
     get attachmentCharset() { return this.d.charset; }
     set attachmentCharset(value: string) { this.d.charset = value; }
-    get attachmentPath() { return this.d.path; }
+    get attachmentPath() { return this.data().path; }
     set attachmentPath(value: string) { this.d.path = value; }
     get attachmentFilename() { return this.d.linkMode === 2 ? this.d.path.split("/").pop() : this.d.path.replace("storage:", ""); }
     set attachmentFilename(value: string) {
@@ -192,6 +203,7 @@ function machine(client: Client): any {
       if (isNew) {
         this.id = ++client.nextID;
         this._key ||= client.newKey();
+        this.here = true;
         this.d.dateAdded ||= now;
         this.d.dateModified ||= now;
         client.items.set(this.id, this);
@@ -241,6 +253,7 @@ function machine(client: Client): any {
       if (isNew) {
         this.id = ++client.nextID;
         this._key ||= client.newKey();
+        this.here = true;
         client.collections.set(this.id, this);
       }
       this.saved = structuredClone(this.d);
@@ -304,6 +317,15 @@ function machine(client: Client): any {
     async closeDatabase() {},
   });
 
+  /** As in Zotero: an ID that exists but is not loaded is an error, not "no such object". */
+  const cached = (object: any) => {
+    if (object && !object.here && client.unloaded.has(object.libraryID)) {
+      throw Object.assign(new Error(`${object.id} not yet loaded`), { name: "UnloadedDataException" });
+    }
+    return object || false;
+  };
+  const identity = (object: any) => object ? { libraryID: object.libraryID, key: object.key } : false;
+
   return {
     Item, Collection,
     version: "7.0.32",
@@ -312,23 +334,27 @@ function machine(client: Client): any {
     DataDirectory: { dir: "/data" },
     DBConnection: class { constructor() { return database(client.syncDB) as any; } },
     DB: database(client.zoteroDB),
-    Libraries: { userLibraryID: 1, get: (id: number) => ({ id, editable: !client.readOnly.has(id), waitForDataLoad: async () => {} }) },
+    Libraries: { userLibraryID: 1, get: (id: number) => ({ id, editable: !client.readOnly.has(id), 
+      waitForDataLoad: async (type: string) => { await client.onLoad(id, type); if (type === "item") client.unloaded.delete(id); } }) },
     Groups: {
       getGroupIDFromLibraryID: (id: number) => { const g = client.groups.get(id); if (!g) throw new Error("no group"); return g; },
+      getAll: () => [...client.groups].map(([libraryID, groupID]) => ({ libraryID, groupID, editable: !client.readOnly.has(libraryID) })),
       getLibraryIDFromGroupID: (group: number) => [...client.groups].find(([, g]) => g === group)?.[0] || false,
     },
     Items: {
-      get: (id: number) => client.items.get(id) || false,
-      getByLibraryAndKey: (libraryID: number, key: string) => client.item(key, libraryID) || false,
+      get: (id: number) => cached(client.items.get(id)),
+      getLibraryAndKeyFromID: (id: number) => identity(client.items.get(id)),
+      getByLibraryAndKey: (libraryID: number, key: string) => cached(client.item(key, libraryID)),
       getAll: async (libraryID: number, _top = false, trashed = false) =>
         [...client.items.values()].filter(i => i.libraryID === libraryID && (trashed || !i.deleted)),
     },
     Collections: {
-      get: (id: number) => client.collections.get(id) || false,
-      getByLibraryAndKey: (libraryID: number, key: string) => client.collection(key, libraryID) || false,
+      get: (id: number) => cached(client.collections.get(id)),
+      getLibraryAndKeyFromID: (id: number) => identity(client.collections.get(id)),
+      getByLibraryAndKey: (libraryID: number, key: string) => cached(client.collection(key, libraryID)),
       /** As in Zotero: without `recursive` only those at the top. */
       getByLibrary: (libraryID: number, recursive = false, trashed = false) =>
-        [...client.collections.values()].filter(c => c.libraryID === libraryID && (trashed || !c.deleted) && (recursive || !c.parentKey)),
+        [...client.collections.values()].filter(c => !client.unloaded.has(libraryID) && c.libraryID === libraryID && (trashed || !c.deleted) && (recursive || !c.parentKey)),
     },
     Searches: { get: () => false, getByLibraryAndKey: () => false, getByLibrary: () => [] },
     ItemTypes: { getName: (id: number) => TYPES[id - 1], getID: (name: string) => TYPES.indexOf(name) + 1 },
@@ -377,6 +403,11 @@ export class Client {
   collections = new Map<number, any>();
   groups = new Map<number, number>();
   readOnly = new Set<number>();
+  /** Libraries Zotero does not load when it starts: any but the selected one. */
+  notLoaded: number[] = [];
+  unloaded = new Set<number>();
+  /** May throw or wait, as when the database is busy. */
+  onLoad: (libraryID: number, type: string) => void | Promise<void> = () => {};
   observers: Array<{ observer: any; types: string[] }> = [];
   erased: string[] = [];
   /** What was written to the log of Zotero. */
@@ -448,7 +479,11 @@ export class Client {
   async start(): Promise<void> {
     this.crashIn = Infinity;
     this.observers = [];
-    for (const object of [...this.items.values(), ...this.collections.values()]) object.d = structuredClone(object.saved);
+    for (const object of [...this.items.values(), ...this.collections.values()]) {
+      object.d = structuredClone(object.saved);
+      object.here = false;
+    }
+    this.unloaded = new Set(this.notLoaded);
     this.zotero ||= machine(this);
     this.use();
     (globalThis as any).PathUtils = { join: (...parts: string[]) => parts.join("/"), filename: (p: string) => p.split("/").pop() };

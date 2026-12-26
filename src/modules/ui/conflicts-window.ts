@@ -6,6 +6,7 @@
  */
 import type { ConflictChoice, ConflictRecord } from "../core/types";
 import type { FileConflict } from "../core/file-state";
+import { loadLibraries } from "../core/library-data";
 import { computeFileHash } from "../crypto/hashing";
 import { transferMonitor } from "../core/transfer-monitor";
 import { logError } from "../utils/logger";
@@ -318,6 +319,8 @@ export function initConflictsWindow(win: Window): void {
   const render = async () => {
     if (busy) return;
     const current = engine();
+    await loadLibraries([...await current.listFileConflicts?.() ?? [], ...decidedFiles()].map(file => file.libraryID))
+      .catch(err => logError("Could not load the library of a file conflict", err));
     const open: ConflictRecord[] = await current.listConflicts();
     const resolved: ConflictRecord[] = await current.listConflicts({ resolved: true });
     const files: FileConflict[] = await current.listFileConflicts?.() ?? [];
