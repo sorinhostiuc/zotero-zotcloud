@@ -1061,7 +1061,10 @@ export class AttachmentSync {
     let wanted: string;
     try { wanted = this.resolveCloudPath(item); } catch { return; }
     // Also without the suffix that keeps two files apart, as 0.1.11 names them.
-    if (withoutSuffix(entryPath(hash, entry), hash) !== wanted) moves.set(hash, wanted);
+    // A name written under the former rules (0.1.11 left "J. Clin. Oncol." with its
+    // last dot) still works and stays; today's rules are for new files.
+    const present = withoutSuffix(entryPath(hash, entry), hash).split("/").map(sanitize).join("/");
+    if (present !== wanted) moves.set(hash, wanted);
   }
 
   /**
