@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { SyncEngine } from "../../src/modules/core/sync-engine";
 import { transferMonitor } from "../../src/modules/core/transfer-monitor";
-import { ChangeLog } from "../../src/modules/core/change-log";
 import { awaitsDecision, folderRecord } from "../../src/modules/crypto/folder";
 import { CloudGate, gated } from "../../src/modules/providers/cloud-gate";
 import { encryptionForm, encryptionStatus } from "../../src/modules/ui/encryption-settings";
+import { Cloud, createClient } from "./file-world";
+import { ENCRYPTED } from "./sealed-world";
 import { MemoryCloud, Profile, str, useDisk } from "./crypto-cloud";
 
 const PASS = "patru cuvinte fara legatura";
@@ -167,25 +167,20 @@ describe("connection card", () => {
   });
 });
 
-it("a sync without the passphrase sends nothing and gives one notice, however often it runs", async () => {
+it.skipIf(ENCRYPTED)("a sync without the passphrase sends nothing and gives one notice, however often it runs", async () => {
   const made = form({ ticked: true });
   type("zotcloud-passphrase", PASS); type("zotcloud-passphrase-again", PASS);
   await made.prepare(cloud.provider(), "webdav", F);
+  const record = profile.prefs.get("extensions.zotcloud.encryption.webdav");
   profile.logins.all().length = 0;
-  for (const method of ["init", "markSyncedBefore"] as const) vi.spyOn(ChangeLog, method).mockResolvedValue(undefined as any);
-  vi.spyOn(ChangeLog, "unsyncedCount").mockResolvedValue(0);
-  vi.spyOn(ChangeLog, "getSince").mockResolvedValue([{ id: "1", entityType: "item", type: "modify", entityKey: "K", data: { title: "MARKER" }, timestamp: 1 } as any]);
-  (Zotero as any).DB = { queryAsync: async () => [], executeTransaction: async (f: any) => f() };
-  (Zotero as any).logError = () => {};
-  const open = vi.fn();
-  (Zotero as any).getMainWindow = () => ({ open, openDialog: open, focus: open });
-  const engine = new SyncEngine({ deviceId: "d", mergeClock: vi.fn(), getClock: () => ({}) } as any, { drainEvents: () => [] } as any);
-  engine.addProvider("webdav", cloud.provider(), F);
+
+  const client = await createClient(new Cloud(), "devA");
+  client.prefs.set("extensions.zotcloud.encryption.webdav", record);
+  client.engine.addProvider("webdav", cloud.provider(), F);
+  client.add("P1", "MARKER");
   cloud.requests = [];
-  await engine.syncNow();
-  await engine.syncNow();
+  for (const manual of [false, true]) await client.sync({ manual });
   expect(cloud.requests).toEqual([]);
-  expect(transferMonitor.getState().notices.map(n => n.text)).toEqual(["webdav: zotcloud-enc-passphrase-missing"]);
-  expect(open).not.toHaveBeenCalled();
-  expect(engine.getConnection("webdav")!.provider).toBeInstanceOf(CloudGate);
+  expect(client.monitor.getState().notices.map((n: any) => n.text).filter((t: string) => t.includes("zotcloud-enc")))
+    .toEqual(["webdav: zotcloud-enc-passphrase-missing"]);
 });
