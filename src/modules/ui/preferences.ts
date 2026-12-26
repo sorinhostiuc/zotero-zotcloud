@@ -10,13 +10,15 @@ import {
   ProviderType,
 } from "../providers/factory";
 import { WebDAVProvider, webdavPassword, webdavSettings } from "../providers/webdav";
-import { getSecret, searchLogins, SECRETS, setSecret } from "../core/credentials";
+import {
+  getSecret, removalPending, searchLogins, SECRETS, setSecret, unlockStore,
+} from "../core/credentials";
 import { transferMonitor } from "../core/transfer-monitor";
 import { log, logError } from "../utils/logger";
 
 /** Connections being set up, across settings windows: blocks a double Connect. */
 const connecting = new Set<string>();
-/** Shown once, after the card of a connection whose first sync failed. */
+/** Shown once below the cards: a failed first sync, a sign-in still to delete. */
 let firstSyncError = "";
 
 const HTTP_HINT = "This server address uses http://, so your password and library travel unencrypted. Use https:// if the server offers it.";
@@ -34,7 +36,7 @@ async function firstSync(syncEngine: SyncEngine, type: ProviderType): Promise<vo
     await syncEngine.initialSyncForConnection(type);
   } catch (err) {
     firstSyncError = `${getProviderLabel(type)} is connected, but the first sync failed: ` +
-      (err instanceof Error ? err.message : String(err));
+      (err instanceof Error ? err.message : String(err)) + " It is tried again at the next sync.";
     transferMonitor.notice(`sync:${type}`, firstSyncError);
     logError("First sync failed", err);
   }
@@ -220,7 +222,12 @@ function buildProviderSection(doc: Document, syncEngine: SyncEngine): HTMLElemen
     disconnectBtn.textContent = "Disconnect";
     disconnectBtn.style.cssText = "color:#a32d2d;border:1px solid #a32d2d;font-size:11px;padding:3px 8px;border-radius:4px;background:transparent;cursor:pointer;";
     disconnectBtn.addEventListener("click", async () => {
+      await unlockStore();
       await conn.provider.disconnect();
+      if (removalPending()) {
+        firstSyncError = "Disconnected. The saved sign-in is still in Zotero's password store, which is locked; " +
+          "it is removed as soon as you unlock it.";
+      }
       syncEngine.removeProvider(conn.key);
       // Stop periodic sync if no providers remain
       if (syncEngine.getConnections().length === 0) {
@@ -420,9 +427,9 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
   passDiv.appendChild(fieldLabel(doc, "Password"));
   const passInput = doc.createElement("input") as HTMLInputElement;
   passInput.type = "password";
-  void webdavPassword(providerType, false).then((password) => {
+  webdavPassword(providerType, false).then((password) => {
     if (!passInput.value) passInput.value = password;
-  });
+  }).catch(() => { /* locked: the field stays empty */ });
   passInput.style.cssText = "width:100%;font-size:12px;height:32px;padding:5px 10px;border:1px solid #e0e0d8;border-radius:4px;background-color:#ffffff;color:#1a1a1a;box-sizing:border-box;box-sizing:border-box;";
   passDiv.appendChild(passInput);
 
@@ -488,6 +495,7 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
     try {
       statusDiv.textContent = "Testing...";
       statusDiv.style.color = "#6b6b6b";
+      await unlockStore();
       await provider.authenticate();
       statusDiv.textContent = "Connection successful!";
       statusDiv.style.color = "#0f6e56";
@@ -520,6 +528,7 @@ function showWebDAVConfig(doc: Document, container: HTMLElement, syncEngine: Syn
       statusDiv.textContent = "Connecting...";
       statusDiv.style.color = "#6b6b6b";
       // Nothing is saved unless the server accepts these values
+      await unlockStore();
       await provider.authenticate();
       await provider.persist();
       const cloudFolder = folderInput.value || "/ZotCloud";
@@ -646,9 +655,9 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
       "",
       "width:100%;font-size:12px;height:32px;padding:5px 10px;border:1px solid #e0e0d8;border-radius:4px;background-color:#ffffff;color:#1a1a1a;box-sizing:border-box;box-sizing:border-box;margin-bottom:8px;",
     );
-    void getSecret(clientSecretName(type)).then((secret) => {
+    getSecret(clientSecretName(type)).then((secret) => {
       if (secret && !secretInput.value) secretInput.value = secret;
-    });
+    }).catch(() => { /* locked: the field stays empty */ });
     clientSecretInput = secretInput;
     clientSecretInput.placeholder = "Paste your Client Secret here";
     form.appendChild(clientSecretInput);
@@ -686,6 +695,7 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
     const idPref = `extensions.zotcloud.${config.prefPrefix}.clientId`;
     const previousId = (Zotero.Prefs.get(idPref) as string) || "";
     let previousSecret: string | null = null;
+    let secretChanged = false;
     let signedIn = false;
 
     try {
@@ -696,7 +706,9 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
 
       Zotero.Prefs.set(idPref, clientId);
       if (config.needsSecret && clientSecretInput) {
+        await unlockStore();
         previousSecret = await getSecret(clientSecretName(type));
+        secretChanged = true;
         await setSecret(clientSecretName(type), clientSecretInput.value.trim());
       }
 
@@ -715,7 +727,7 @@ function showOAuthConfig(doc: Document, container: HTMLElement, syncEngine: Sync
     } catch (err) {
       if (!signedIn) {
         Zotero.Prefs.set(idPref, previousId);
-        if (config.needsSecret) await setSecret(clientSecretName(type), previousSecret || "");
+        if (secretChanged) await setSecret(clientSecretName(type), previousSecret || "");
       }
       connectBtn.textContent = "Authenticate & Connect";
       connectBtn.removeAttribute("disabled");

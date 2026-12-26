@@ -52,12 +52,15 @@ export interface ProviderConnectionConfig {
  */
 /** Providers already checked for files that earlier versions left missing. */
 const MISSING_CHECKED_PREF = "extensions.zotcloud.missingFilesChecked";
+/** Connections whose first sync has not succeeded yet. */
+const FIRST_SYNC_PREF = "extensions.zotcloud.firstSyncPending";
 
 export class SyncEngine {
   private stateManager: StateManager;
   private changeTracker: ChangeTracker;
   private conflictResolver: ConflictResolver;
   private queueManager: QueueManager;
+  private firstSyncRunning = new Set<string>();
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private debouncedSync: () => void;
   private _isSyncing = false;
@@ -147,6 +150,7 @@ export class SyncEngine {
     log(`Provider removed: ${key}`);
     this.saveConnectionState();
     transferMonitor.clearNotice(`sync:${key}`);
+    this.setFirstSyncPending(key, false);
     // The queue is kept: reconnecting continues where the downloads stopped.
     this.showPendingFailures()
       .catch(err => logError("Could not read pending downloads", err));
@@ -364,11 +368,28 @@ export class SyncEngine {
     this._activeCloudFolder = conn.cloudFolder;
     this.attachmentSync = conn.attachmentSync;
 
-    await this.initialSync();
+    this.setFirstSyncPending(connKey, true);
+    this.firstSyncRunning.add(connKey);
+    try {
+      await this.initialSync();
+    } finally {
+      this.firstSyncRunning.delete(connKey);
+    }
+    this.setFirstSyncPending(connKey, false);
 
     // Update connection sync state
     conn.lastSyncedTimestamp = Date.now();
     this.saveConnectionState();
+  }
+
+  private firstSyncPending(): string[] {
+    return String(Zotero.Prefs.get(FIRST_SYNC_PREF) || "").split(",").filter(Boolean);
+  }
+
+  private setFirstSyncPending(key: string, pending: boolean): void {
+    const keys = this.firstSyncPending().filter(k => k !== key);
+    if (pending) keys.push(key);
+    Zotero.Prefs.set(FIRST_SYNC_PREF, keys.join(","));
   }
 
   /**
@@ -394,8 +415,11 @@ export class SyncEngine {
       try {
         const data = await this.provider.download(manifestPath);
         existingManifest = JSON.parse(this.decodeBuffer(data));
-      } catch {
-        // No manifest = first device
+      } catch (err) {
+        // No manifest = first device. On a retry nobody is watching, so only a
+        // definite "not found" may lead to writing the folder as a new one.
+        const retry = this.firstSyncPending().includes(this.activeKey());
+        if (retry && !isNotFoundError(err) && !/not_found/.test(errorMessage(err))) throw err;
       }
 
       if (!existingManifest) {
@@ -470,6 +494,13 @@ export class SyncEngine {
           this.attachmentSync = conn.attachmentSync;
 
           try {
+            if (this.firstSyncRunning.has(conn.key)) continue;
+            if (this.firstSyncPending().includes(conn.key)) {
+              await this.initialSyncForConnection(conn.key);
+              this.stateManager.status = "syncing";
+              transferMonitor.clearNotice(`sync:${conn.key}`);
+              continue;
+            }
             log(`Syncing with ${conn.key}...`);
             const latestTimestamp = await this.pushSince(conn.lastSyncedTimestamp);
             let stoppedBy: Error | undefined;
@@ -1390,6 +1421,9 @@ export class SyncEngine {
     // Use the same checked recovery path as incremental sync. The old separate
     // restore path could skip collection/attachment failures during first setup.
     await this.pull();
+    // What is left is queued downloads, which the normal sync retries. Running
+    // the first sync again for one bad file would hold back local changes.
+    this.setFirstSyncPending(this.activeKey(), false);
 
     // Download missing attachments from cloud
     if (this.attachmentSync) {

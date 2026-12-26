@@ -14,6 +14,7 @@ import {
   webdavSettings,
 } from "./modules/providers/webdav";
 import { createProvider, isWebDAVProvider, ProviderType } from "./modules/providers/factory";
+import { disposeCredentials, unlockStore } from "./modules/core/credentials";
 import { log, logError } from "./modules/utils/logger";
 import { errorMessage } from "./modules/utils/transfer";
 
@@ -199,6 +200,7 @@ async function restoreSingleProvider(
 
 function onShutdown() {
   syncEngine?.stop();
+  disposeCredentials();
   transferMonitor.dispose();
   closeProgressWindow();
   changeTracker?.unregister();
@@ -263,7 +265,9 @@ function setupUI(win: Window) {
     );
     syncItem.id = "zotcloud-menu-sync";
     syncItem.setAttribute("label", "ZotCloud - Sync Now");
-    syncItem.addEventListener("command", () => syncEngine?.syncNow({ manual: true }));
+    // A click, so a locked password store may ask for its password
+    syncItem.addEventListener("command", () =>
+      unlockStore().then(() => syncEngine?.syncNow({ manual: true })));
     menuTools.appendChild(syncItem);
 
     // Transfer progress — the only way (with the toolbar button) to open it

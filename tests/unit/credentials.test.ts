@@ -1,70 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  freshProfile, logged, logins, P, prefs, secretPrefs, token, useLogins,
+} from "./credential-helpers";
 
-/** Login manager as the given Zotero major version behaves (audit B-02, D-12). */
-function fakeLogins(version: 7 | 10 | 11, broken = false) {
-  let logins: any[] = [];
-  const check = () => { if (broken) throw new Error("unavailable"); };
-  const find = (origin: string, realm: string | null) => {
-    check();
-    return logins.filter(l => l.origin === origin && l.httpRealm === realm);
-  };
-  const add = (l: any) => { check(); logins.push(l); };
-  const remove = (l: any) => { check(); logins = logins.filter(x => x !== l); };
-  const modify = (a: any, b: any) => { check(); logins[logins.indexOf(a)] = b; };
-  const gone = () => { throw new Error("is not a function"); };
-  return {
-    all: () => logins,
-    isLoggedIn: true,
-    searchLoginsAsync: async (q: any) => find(q.origin, q.httpRealm),
-    addLoginAsync: async (l: any) => add(l),
-    addLogin: version === 7 ? add : gone,
-    findLogins: version === 11 ? gone : (o: string, _f: any, r: string) => find(o, r),
-    removeLogin: version === 11 ? gone : remove,
-    modifyLogin: version === 11 ? gone : modify,
-    removeLoginAsync: version === 11 ? async (l: any) => remove(l) : undefined,
-    modifyLoginAsync: version === 11 ? async (a: any, b: any) => modify(a, b) : undefined,
-  };
-}
-
-let prefs: Map<string, any>;
-let logins: ReturnType<typeof fakeLogins>;
-let logged: string[];
-
-function useLogins(version: 7 | 10 | 11, broken = false) {
-  logins = fakeLogins(version, broken);
-  (globalThis as any).Services.logins = logins;
-  (globalThis as any).Components.classes = {
-    "@mozilla.org/login-manager;1": { getService: () => logins },
-    "@mozilla.org/login-manager/loginInfo;1": {
-      createInstance: () => ({
-        init(origin: string, _f: any, httpRealm: string, username: string, password: string) {
-          Object.assign(this, { origin, httpRealm, username, password });
-        },
-      }),
-    },
-  };
-}
-
-beforeEach(() => {
-  vi.resetModules();
-  prefs = new Map();
-  logged = [];
-  const Zotero = (globalThis as any).Zotero;
-  Zotero.log = (message: string) => logged.push(message);
-  Zotero.Prefs = {
-    get: (name: string) => prefs.get(name),
-    set: (name: string, value: any) => prefs.set(name, value),
-    clear: (name: string) => prefs.delete(name),
-  };
-  useLogins(10);
-});
+beforeEach(freshProfile);
 
 afterEach(() => vi.unstubAllGlobals());
 
-const P = "extensions.zotcloud.";
-const token = (n: string, expiresAt = Date.now() + 3600e3) =>
-  ({ accessToken: "access-" + n, refreshToken: "refresh-" + n, expiresAt, tokenType: "Bearer" });
-const secretPrefs = () => [...prefs].filter(([, v]) => /secret|access-/i.test(String(v)));
 const oauth = () => import("../../src/modules/providers/oauth-helper");
 const webdav = () => import("../../src/modules/providers/webdav");
 

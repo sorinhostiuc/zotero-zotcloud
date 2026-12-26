@@ -1,5 +1,6 @@
 import { transferMonitor } from "./transfer-monitor";
 import { log } from "../utils/logger";
+import { AuthRequiredError } from "../utils/transfer";
 
 /**
  * Secrets live in Zotero's password manager, on every Zotero version. They are
@@ -9,6 +10,21 @@ import { log } from "../utils/logger";
 
 const ORIGIN = "chrome://zotcloud";
 const NOTICE = "credentials";
+const LOCKED_NOTICE = "credentials-locked";
+const REMOVAL_NOTICE = "credentials-removal";
+/** Names (not values) of secrets still to be deleted from the password manager. */
+const PENDING_PREF = "extensions.zotcloud.pendingRemovals";
+/** Sent by Zotero when the primary password has just been entered. */
+const UNLOCKED_TOPIC = "passwordmgr-crypto-login";
+
+/** Not the same as "no secret saved": the caller must not conclude anything. */
+export class SecretsLockedError extends AuthRequiredError {
+  constructor() {
+    super("ZotCloud");
+    this.name = "SecretsLockedError";
+    this.message = "Zotero's password store is locked. ZotCloud carries on once it is unlocked.";
+  }
+}
 
 export const SECRETS = {
   webdav: "ZotCloud WebDAV",
@@ -27,8 +43,16 @@ const LEGACY_PREFS: Record<string, string> = {
   "ZotCloud pCloud": "extensions.zotcloud.pcloud._token",
 };
 
-/** Values the password manager refused: kept for this session only. */
-const memory = new Map<string, string>();
+/** What a secret belongs to, recorded in a preference once it is really stored. */
+export interface Binding {
+  pref: string;
+  origin: string;
+}
+
+type Unsaved = { value: string; username: string; bind?: Binding };
+
+/** Values the password manager refused: kept until it takes them. */
+const memory = new Map<string, Unsaved>();
 
 let queue: Promise<unknown> = Promise.resolve();
 
@@ -38,6 +62,8 @@ function inOrder<T>(job: () => Promise<T>): Promise<T> {
   queue = result.catch(() => {});
   return result;
 }
+
+const isLocked = () => (Services as any).logins.isLoggedIn === false;
 
 function manager(): any {
   const logins = (Services as any).logins;
@@ -100,10 +126,83 @@ function clearLegacy(name: string): void {
 /** Never pass the error object on: its text could quote the secret. */
 function report(what: string, err: unknown): void {
   log(`Password manager: ${what} (${(err as Error)?.name || "error"})`);
-  transferMonitor.notice(
-    NOTICE,
-    "Zotero's password manager is not available. New passwords and sign-ins are kept only until Zotero closes.",
-  );
+  if (isLocked()) {
+    transferMonitor.notice(
+      LOCKED_NOTICE,
+      "Zotero's password store is locked. To sync, unlock it: Tools > ZotCloud - Sync Now.",
+    );
+  } else {
+    transferMonitor.notice(
+      NOTICE,
+      "Zotero's password manager is not available. New passwords and sign-ins are kept only until Zotero closes.",
+    );
+  }
+  watchForUnlock();
+}
+
+/** The password manager answered. */
+function reached(): void {
+  transferMonitor.clearNotice(LOCKED_NOTICE);
+  if (memory.size === 0) transferMonitor.clearNotice(NOTICE);
+}
+
+let observer: { observe: () => void } | null = null;
+
+function watchForUnlock(): void {
+  if (observer) return;
+  observer = { observe: () => void settleSecrets() };
+  try {
+    (Services as any).obs.addObserver(observer, UNLOCKED_TOPIC);
+  } catch { /* the next access settles it */ }
+}
+
+export function disposeCredentials(): void {
+  if (!observer) return;
+  try {
+    (Services as any).obs.removeObserver(observer, UNLOCKED_TOPIC);
+  } catch { /* never added */ }
+  observer = null;
+}
+
+function pending(): string[] {
+  try {
+    return JSON.parse(String(Zotero.Prefs.get(PENDING_PREF) || "[]"));
+  } catch {
+    return [];
+  }
+}
+
+function setPending(name: string, wanted: boolean): void {
+  const names = pending().filter(n => n !== name);
+  if (wanted) names.push(name);
+  if (names.length) {
+    Zotero.Prefs.set(PENDING_PREF, JSON.stringify(names));
+  } else {
+    Zotero.Prefs.clear(PENDING_PREF);
+    transferMonitor.clearNotice(REMOVAL_NOTICE);
+  }
+}
+
+/** Is a disconnected sign-in still waiting to be deleted? */
+export function removalPending(): boolean {
+  return pending().length > 0;
+}
+
+async function store(name: string, entry: Unsaved): Promise<void> {
+  await write(name, entry.value, entry.username);
+  memory.delete(name);
+  clearLegacy(name);
+  setPending(name, false);
+  if (entry.bind) Zotero.Prefs.set(entry.bind.pref, entry.bind.origin);
+  reached();
+}
+
+async function removeStored(name: string): Promise<void> {
+  for (const login of await searchLogins(ORIGIN, name)) {
+    await call("removeLoginAsync", "removeLogin", login);
+  }
+  setPending(name, false);
+  reached();
 }
 
 /**
@@ -118,24 +217,46 @@ function newer(legacy: string, stored: string | undefined): string {
   return legacy;
 }
 
-export function getSecret(name: string): Promise<string | null> {
+/** `failed`: nothing could be read, so a null value does not mean "none saved". */
+export function readSecret(name: string): Promise<{ value: string | null; failed: boolean }> {
   return inOrder(async () => {
     const kept = memory.get(name);
-    if (kept !== undefined) return kept;
+    if (kept) {
+      if (!isLocked()) await store(name, kept).catch(err => report(`cannot save ${name}`, err));
+      return { value: kept.value, failed: false };
+    }
+    // Disconnected: never used again, deleted as soon as that is possible.
+    if (pending().includes(name)) {
+      await removeStored(name).catch(err => report(`cannot remove ${name}`, err));
+      return { value: null, failed: false };
+    }
     const legacy = legacyValue(name);
     try {
       const login = (await searchLogins(ORIGIN, name))[0];
-      if (!legacy) return login?.password || null;
+      reached();
+      if (!legacy) return { value: login?.password || null, failed: false };
       // One-time migration: the preference is cleared only after a verified write.
       const value = newer(legacy, login?.password);
       await write(name, value, login?.username || defaultUsername(name));
       clearLegacy(name);
-      return value;
+      return { value, failed: false };
     } catch (err) {
       report(`cannot read or migrate ${name}`, err);
-      return legacy || null;
+      return { value: legacy || null, failed: !legacy };
     }
   });
+}
+
+/** Null if none is saved; throws while the store is locked and hides the answer. */
+export async function getSecret(name: string): Promise<string | null> {
+  const { value, failed } = await readSecret(name);
+  if (failed && isLocked()) throw new SecretsLockedError();
+  return value;
+}
+
+/** The origin recorded for a value that only memory holds. */
+export function unsavedOrigin(name: string): string | undefined {
+  return memory.get(name)?.bind?.origin;
 }
 
 function defaultUsername(name: string): string {
@@ -146,37 +267,61 @@ function defaultUsername(name: string): string {
 }
 
 /** Returns false if the value could only be kept in memory. */
-export function setSecret(name: string, value: string, username = "oauth"): Promise<boolean> {
+export function setSecret(name: string, value: string, username = "oauth", bind?: Binding): Promise<boolean> {
   if (!value) return removeSecret(name);
   return inOrder(async () => {
+    const entry = { value, username, bind };
     try {
-      await write(name, value, username);
+      await store(name, entry);
     } catch (err) {
-      memory.set(name, value);
+      memory.set(name, entry);
       report(`cannot save ${name}`, err);
       return false;
     }
-    memory.delete(name);
-    clearLegacy(name);
     return true;
   });
 }
 
-/** Removes every copy, including the ones earlier versions left in preferences. */
+/**
+ * Removes every copy, including the ones earlier versions left in preferences.
+ * Returns false if the stored login can only be deleted later.
+ */
 export function removeSecret(name: string): Promise<boolean> {
   return inOrder(async () => {
     memory.delete(name);
     clearLegacy(name);
     try {
-      for (const login of await searchLogins(ORIGIN, name)) {
-        await call("removeLoginAsync", "removeLogin", login);
-      }
+      await removeStored(name);
       return true;
     } catch (err) {
+      setPending(name, true);
       report(`cannot remove ${name}`, err);
+      transferMonitor.notice(
+        REMOVAL_NOTICE,
+        "Disconnected, but a saved sign-in is still in Zotero's password store, which cannot be opened now. " +
+        "ZotCloud will not use it and removes it as soon as the store is unlocked.",
+      );
       return false;
     }
   });
+}
+
+/** Save what memory holds and delete what waits to be deleted, if possible now. */
+export async function settleSecrets(): Promise<void> {
+  for (const name of [...memory.keys(), ...pending()]) await readSecret(name);
+  if (!isLocked()) transferMonitor.clearNotice(LOCKED_NOTICE);
+}
+
+/**
+ * Opens the unlock dialog if the store is locked. Only for something the user
+ * has just clicked: background work must never take the focus.
+ */
+export async function unlockStore(): Promise<void> {
+  if (!isLocked()) return;
+  try {
+    await (Services as any).logins.searchLoginsAsync({ origin: ORIGIN });
+  } catch { /* the user cancelled */ }
+  await settleSecrets();
 }
 
 /** Move every secret still in a preference to the password manager. */

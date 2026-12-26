@@ -2,7 +2,10 @@ import { CloudProvider } from "./provider";
 import { AuthToken, FileMetadata, QuotaInfo } from "../core/types";
 import { log, logError } from "../utils/logger";
 import { STALL_TIMEOUT_MS, TransferOptions } from "../utils/transfer";
-import { getSecret, migrateSecrets, removeSecret, SECRETS, setSecret } from "../core/credentials";
+import {
+  getSecret, migrateSecrets, readSecret, removeSecret, SECRETS, setSecret, settleSecrets, unsavedOrigin,
+} from "../core/credentials";
+import { transferMonitor } from "../core/transfer-monitor";
 
 /*
  * Each connection has its own settings. "webdav" keeps the original names;
@@ -59,39 +62,84 @@ export function webdavSettings(key: string, inherit = true): { url: string; user
   };
 }
 
-export async function webdavPassword(key: string, inherit = true): Promise<string> {
-  const own = await getSecret(slot(key).secret);
-  if (own !== null || !(inherit && inherits(key))) return own || "";
-  return (await getSecret(SHARED.secret)) || "";
+/** The server a password belongs to: it is sent to no other. */
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin.toLowerCase();
+  } catch {
+    return url.toLowerCase();
+  }
 }
 
-/** Give an existing pcloud-webdav connection its own copy of the shared settings. */
-async function separatePCloud(): Promise<void> {
+const bindingPref = (own: typeof SHARED) => `${own.prefs}.passwordOrigin`;
+
+const binding = (own: typeof SHARED, url: string) => ({ pref: bindingPref(own), origin: originOf(url) });
+
+/** The saved password for `url`, or "" if there is none or it is another server's. */
+export async function webdavPassword(
+  key: string,
+  inherit = true,
+  url = webdavSettings(key, inherit).url,
+): Promise<string> {
+  let from = slot(key);
+  let value = await getSecret(from.secret);
+  if (value === null && inherit && inherits(key)) {
+    from = SHARED;
+    value = await getSecret(from.secret);
+  }
+  if (!value) return "";
+  const bound = unsavedOrigin(from.secret) ?? pref(bindingPref(from));
+  if (bound && bound !== originOf(url)) {
+    transferMonitor.notice(`password:${key}`,
+      `${key}: the saved password belongs to another server and was not sent. Disconnect and connect again.`);
+    return "";
+  }
+  transferMonitor.clearNotice(`password:${key}`);
+  return value;
+}
+
+/**
+ * Give an existing pcloud-webdav connection its own copy of the shared settings.
+ * False if it still depends on the shared password and no copy could be made.
+ */
+async function separatePCloud(): Promise<boolean> {
   const saved = savedConnections();
-  if (!saved.includes("pcloud-webdav") || !inherits("pcloud-webdav")) return;
+  if (!saved.includes("pcloud-webdav") || !inherits("pcloud-webdav")) return true;
   const { url, username } = webdavSettings("webdav");
-  const password = await getSecret(SHARED.secret);
-  if (!url || !password) return;
+  if (!url) return true;
+  const shared = await readSecret(SHARED.secret);
+  if (shared.failed) return false;
+  const password = await webdavPassword("webdav");
   // If this fails the connection keeps using the shared settings.
-  if (!(await setSecret(PCLOUD.secret, password, username))) return;
+  if (password && !(await setSecret(PCLOUD.secret, password, username, binding(PCLOUD, url)))) return false;
   Zotero.Prefs.set(`${PCLOUD.prefs}.url`, url);
   Zotero.Prefs.set(`${PCLOUD.prefs}.username`, username);
+  Zotero.Prefs.set(bindingPref(PCLOUD), originOf(url));
   if (saved.includes("webdav")) {
     log("WebDAV and pCloud (WebDAV) were saved with one shared server; disconnect and reconnect one of them if it is wrong");
-  } else {
+  } else if (password) {
     await removeSecret(SHARED.secret);
   }
+  return true;
 }
 
 /** Run once at startup, before connections are restored. */
 export async function prepareCredentials(): Promise<void> {
   const typed = splitUserInfo(cleanUrl(pref(`${SHARED.prefs}.url`)));
   if (typed.username || typed.password) {
-    if (!typed.password || (await getSecret(SHARED.secret)) || (await setSecret(SHARED.secret, typed.password, typed.username))) {
+    if (!typed.password || (await readSecret(SHARED.secret)).value || (await setSecret(SHARED.secret, typed.password, typed.username))) {
       if (!pref(`${SHARED.prefs}.username`)) Zotero.Prefs.set(`${SHARED.prefs}.username`, typed.username);
       Zotero.Prefs.set(`${SHARED.prefs}.url`, typed.url);
     }
   }
+  // Record which server each saved password is for, before anything can change
+  // the URL. Earlier versions write the preference together with the URL.
+  for (const own of [SHARED, PCLOUD]) {
+    const url = splitUserInfo(cleanUrl(pref(`${own.prefs}.url`))).url;
+    const fresh = own === SHARED && pref(`${SHARED.prefs}._password`);
+    if (url && (fresh || !pref(bindingPref(own)))) Zotero.Prefs.set(bindingPref(own), originOf(url));
+  }
+  await settleSecrets();
   await separatePCloud();
   await migrateSecrets();
 }
@@ -142,18 +190,33 @@ export class WebDAVProvider implements CloudProvider {
   /** Save the values of a connection that has just signed in. */
   async persist(): Promise<void> {
     const own = slot(this.key);
-    if (own === SHARED) await separatePCloud();
-    const changed =
-      pref(`${own.prefs}.url`) !== this.baseUrl || pref(`${own.prefs}.username`) !== this.username;
-    const stored = await setSecret(own.secret, this.password, this.username);
+    if (own === SHARED && !(await separatePCloud())) {
+      throw new Error("pCloud (WebDAV) still uses the same saved password, which cannot be read or saved now. " +
+        "Unlock Zotero's password store and try again.");
+    }
+    const previous = pref(`${own.prefs}.url`);
+    // What stays stored if saving fails is still the previous server's password.
+    if (previous && !pref(bindingPref(own))) Zotero.Prefs.set(bindingPref(own), originOf(previous));
+    const changed = previous !== this.baseUrl || pref(`${own.prefs}.username`) !== this.username;
+    const stored = await setSecret(own.secret, this.password, this.username, binding(own, this.baseUrl));
     // An old clear-text password must not be sent to a different server later.
     if (!stored && changed && own === SHARED) Zotero.Prefs.clear(`${SHARED.prefs}._password`);
     Zotero.Prefs.set(`${own.prefs}.url`, this.baseUrl);
     Zotero.Prefs.set(`${own.prefs}.username`, this.username);
   }
 
+  /** Load the password if it is still missing; nothing is sent without one. */
+  private async ensurePassword(): Promise<void> {
+    if (!this.typedIn && !this.password) {
+      this.password = await webdavPassword(this.key, true, this.baseUrl);
+    }
+    if (!this.password) {
+      throw new Error("WebDAV authentication failed: no saved password for this server. Reconnect it in ZotCloud Settings.");
+    }
+  }
+
   async authenticate(): Promise<AuthToken> {
-    if (!this.typedIn) this.password = await webdavPassword(this.key);
+    if (!this.typedIn) this.password = await webdavPassword(this.key, true, this.baseUrl);
     if (!this.baseUrl) {
       throw new Error("WebDAV URL not configured");
     }
@@ -195,10 +258,12 @@ export class WebDAVProvider implements CloudProvider {
 
   async disconnect(): Promise<void> {
     this._authenticated = false;
-    if (slot(this.key) === SHARED) await separatePCloud();
-    const alsoShared = inherits(this.key) && !savedConnections().includes("webdav");
-    await removeSecret(slot(this.key).secret);
-    if (alsoShared) await removeSecret(SHARED.secret);
+    // If pcloud-webdav could not get its own copy, the shared one stays for it.
+    if (slot(this.key) !== SHARED || (await separatePCloud())) {
+      const alsoShared = inherits(this.key) && !savedConnections().includes("webdav");
+      await removeSecret(slot(this.key).secret);
+      if (alsoShared) await removeSecret(SHARED.secret);
+    }
     this.password = "";
     this.typedIn = false;
     log("WebDAV disconnected");
@@ -450,6 +515,7 @@ export class WebDAVProvider implements CloudProvider {
     responseType?: XMLHttpRequestResponseType,
     transfer?: TransferOptions,
   ): Promise<XMLHttpRequest> {
+    await this.ensurePassword();
     // Send credentials in an Authorization: Basic header, NOT embedded in the
     // URL. URL-embedded credentials get written verbatim — password included —
     // into Zotero's own HTTP debug log (http://user:pass@host…). A header keeps
