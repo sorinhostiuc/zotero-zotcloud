@@ -225,3 +225,5 @@ zotcloud-msg-br-manifest = Error loading manifest: { $a }
 zotcloud-msg-br-empty = Server returned empty file (0 bytes)
 zotcloud-msg-br-snapshot = Latest snapshot (first 20 entries)
 zotcloud-msg-br-notfound = Not found
+zotcloud-msg-going-on-without = going on without { $a }
+zotcloud-msg-list-made-again = { $a } was made again; the damaged one is in { $b }

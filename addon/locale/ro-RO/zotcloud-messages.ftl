@@ -225,3 +225,5 @@ zotcloud-msg-br-manifest = Eroare la citirea manifestului: { $a }
 zotcloud-msg-br-empty = Serverul a întors un fișier gol (0 octeți)
 zotcloud-msg-br-snapshot = Ultimul instantaneu (primele 20 de intrări)
 zotcloud-msg-br-notfound = Negăsit
+zotcloud-msg-going-on-without = se continuă fără { $a }
+zotcloud-msg-list-made-again = { $a } a fost refăcut; cel deteriorat este în { $b }

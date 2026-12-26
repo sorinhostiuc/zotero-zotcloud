@@ -226,4 +226,6 @@ export const MESSAGES: Array<[string, string]> = [
   ["br-empty", "Server returned empty file (0 bytes)"],
   ["br-snapshot", "Latest snapshot (first 20 entries)"],
   ["br-notfound", "Not found"],
+  ["going-on-without", "going on without {a}"],
+  ["list-made-again", "{a} was made again; the damaged one is in {b}"],
 ];
