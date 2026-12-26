@@ -29,6 +29,7 @@ type FileTransfer = (remotePath: string, localPath: string, options?: TransferOp
 export type WireProvider = CloudProvider & {
   upload(remotePath: string, data: ArrayBuffer | string, options?: TransferOptions): Promise<FileMetadata>;
   copy?(fromPath: string, toPath: string): Promise<boolean>;
+  move?(fromPath: string, toPath: string): Promise<boolean>;
   uploadFile?: FileTransfer;
   downloadFile?: FileTransfer;
 };
@@ -164,7 +165,7 @@ export class CloudGate implements CloudProvider {
     }
     const keys = await this.#keys;
     await this.#checkHeader(record.header);
-    this.#seen ||= new SeenVersions(keys.folderId);
+    this.#seen ||= new SeenVersions(keys.folderId, this.key);
     return { keys, seen: this.#seen };
   }
 

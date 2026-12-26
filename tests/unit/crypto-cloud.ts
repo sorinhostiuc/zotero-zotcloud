@@ -3,7 +3,7 @@ import { useLogins } from "./credential-helpers";
 import * as helpers from "./credential-helpers";
 import { cleanRemotePath } from "../../src/modules/utils/remote-path";
 import { checkUnchanged, contentVersion, readIfPresent, toBytes } from "../../src/modules/providers/provider";
-import { ConflictError, NotFoundError } from "../../src/modules/utils/errors";
+import * as errorClasses from "../../src/modules/utils/errors";
 
 export const utf8 = (s: string) => new TextEncoder().encode(s);
 export const str = (data: ArrayBuffer | Uint8Array) => new TextDecoder().decode(data);
@@ -27,7 +27,9 @@ export class MemoryCloud {
     return this.requests.filter(r => /^(PUT|DELETE|MKDIR|MOVE|COPY)$/.test(r.op)).map(r => `${r.op} ${r.path}`);
   }
 
-  provider({ atomic = true, streams = false } = {}): any {
+  /** `errors`: the classes of the copy of ZotCloud that will use it. */
+  provider({ atomic = true, streams = false, errors = errorClasses } = {}): any {
+    const { ConflictError, NotFoundError } = errors;
     const cloud = this;
     const ask = async (op: string, path: string, data?: Uint8Array) => {
       path = cleanRemotePath(path);

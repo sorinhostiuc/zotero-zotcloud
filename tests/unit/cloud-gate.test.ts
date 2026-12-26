@@ -234,10 +234,21 @@ describe("a server that lies", () => {
     expect(disk.has("/copy")).toBe(false);
   });
   it("what was seen is never lowered by a slower request", () => {
-    const seen = new SeenVersions(new Uint8Array(16));
+    const seen = new SeenVersions(new Uint8Array(16), KEY);
     seen.raise("manifest.json", 9);
     seen.raise("manifest.json", 5);
-    expect(new SeenVersions(new Uint8Array(16)).get("manifest.json")).toBe(9);
+    expect(new SeenVersions(new Uint8Array(16), KEY).get("manifest.json")).toBe(9);
+  });
+  it("the same folder copied to a second service is not an older version of the first", async () => {
+    const { gate } = await encrypted();
+    await gate.upload(`${F}/manifest.json`, "1");
+    const copy = new MemoryCloud();
+    copy.dirs.add(F);
+    for (const [path, { data }] of cloud.files) copy.put(path, data);
+    await gate.upload(`${F}/manifest.json`, "2");
+    await joinEncryptedFolder(copy.provider(), "dropbox", F, PASS);
+    expect(str(await gated(copy.provider(), "dropbox", F).download(`${F}/manifest.json`))).toBe("1");
+    expect(str(await gate.download(`${F}/manifest.json`))).toBe("2");
   });
   it("an unnumbered object in place of a list counts as older", async () => {
     const { gate } = await encrypted();
@@ -486,6 +497,13 @@ describe("transfers", () => {
     await gate.uploadFile!(`${F}/big`, "/local");
     const path = `${F}/${referenceName(reference(), "", "big")}`;
     cloud.put(path, cloud.get(path).slice(0, 52 + 2 * (CHUNK + 16))); // cut at a chunk, after a good one
+    await fails(gate.downloadFile!(`${F}/big`, "/copy"), "zotcloud-enc-damaged");
+    expect([...disk.keys()]).toEqual(["/local"]);
+    // Good chunks are written before the damaged one is met.
+    await gate.uploadFile!(`${F}/big`, "/local");
+    const stored = cloud.get(path).slice();
+    stored[stored.length - 1] ^= 1;
+    cloud.put(path, stored);
     await fails(gate.downloadFile!(`${F}/big`, "/copy"), "zotcloud-enc-damaged");
     expect([...disk.keys()]).toEqual(["/local"]);
   });

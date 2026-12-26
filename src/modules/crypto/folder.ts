@@ -196,8 +196,9 @@ const SEEN_PREFIX = "extensions.zotcloud.encryptionSeen.";
 export class SeenVersions {
   private readonly pref: string;
 
-  constructor(folderId: Uint8Array) {
-    this.pref = SEEN_PREFIX + Array.from(folderId, b => b.toString(16).padStart(2, "0")).join("");
+  /** Per connection: the same folder may have been copied to another service, and stands still there. */
+  constructor(folderId: Uint8Array, key: string) {
+    this.pref = `${SEEN_PREFIX}${Array.from(folderId, b => b.toString(16).padStart(2, "0")).join("")}.${key}`;
   }
 
   private all(): Record<string, number> {
