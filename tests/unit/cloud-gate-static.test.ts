@@ -22,7 +22,7 @@ const PROVIDER_TYPE = /\b(CloudProvider|WireProvider|(WebDAV|GoogleDrive|Dropbox
 /** Constructor and function parameters that receive what addProvider() has already gated. */
 const RECEIVES_GATE = new Set([
   "src/modules/core/attachment-sync.ts", "src/modules/core/attachment-manifest.ts", "src/modules/core/cloud-plan.ts",
-  "src/modules/core/cloud-log.ts", "src/modules/core/file-sync.ts",
+  "src/modules/core/cloud-log.ts", "src/modules/core/mark-ages.ts", "src/modules/core/file-sync.ts",
 ]);
 
 /** Uses of an ungated provider that are neither signing in nor handing over. */
@@ -76,6 +76,25 @@ export function misuses(file: string, code: string): string[] {
   return found;
 }
 
+/** Whatever the contract of the providers has, now or later, the gate must have too: optional parts would be lost silently. */
+function checkContract(aboutPaths: string[], gate: ts.SourceFile): void {
+  const members = (source: ts.SourceFile, name: string): ts.Node[] => {
+    let found: ts.Node[] = [];
+    ts.forEachChild(source, (node) => {
+      if ((ts.isInterfaceDeclaration(node) || ts.isClassDeclaration(node)) && node.name?.text === name) found = [...node.members];
+    });
+    return found;
+  };
+  const nameOf = (node: any): string => node.name?.getText() || "";
+  const here = new Set(members(gate, "CloudGate").map(nameOf));
+  const contract = members(
+    ts.createSourceFile("p.ts", read("src/modules/providers/provider.ts"), ts.ScriptTarget.ES2022, true), "CloudProvider");
+  expect(contract.length).toBeGreaterThan(15);
+  expect(contract.map(nameOf).filter(name => !here.has(name))).toEqual([]);
+  const takesPath = contract.filter((m: any) => m.parameters?.some((p: any) => /path/i.test(p.name.getText()))).map(nameOf);
+  expect(takesPath.filter(name => !aboutPaths.includes(name))).toEqual([]);
+}
+
 describe("no way around the gate", () => {
   it("an ungated provider only signs in or is handed over", () => {
     expect(sources.filter(f => !TRUSTED.test(f)).flatMap(f => misuses(f, read(f)))).toEqual([]);
@@ -121,7 +140,7 @@ describe("no way around the gate", () => {
     expect(sealers.filter(f => f !== "src/modules/utils/lifecycle.ts")).toEqual([]);
     // Each public method that carries data decides about encryption first.
     const source = ts.createSourceFile("gate.ts", gate, ts.ScriptTarget.ES2022, true);
-    const carriers = ["upload", "download", "readVersioned", "writeVersioned", "delete", "list", "mkdir", "move", "copy", "getFileInfo", "exists"];
+    const carriers = ["upload", "download", "readVersioned", "writeVersioned", "delete", "list", "mkdir", "move", "copy", "getFileInfo", "exists", "serverTime"];
     const seen: string[] = [];
     ts.forEachChild(source, function visit(node) {
       if (ts.isMethodDeclaration(node) && carriers.includes(node.name.getText())) {
@@ -131,6 +150,8 @@ describe("no way around the gate", () => {
       ts.forEachChild(node, visit);
     });
     expect(seen.sort()).toEqual(carriers.sort());
+    // Streams exist only on some providers, so the constructor defines them.
+    checkContract([...carriers, "uploadFile", "downloadFile"], source);
   });
 
   it("the former path that encrypted nothing is gone", () => {

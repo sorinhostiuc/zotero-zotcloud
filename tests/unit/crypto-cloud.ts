@@ -114,6 +114,7 @@ export class MemoryCloud {
         cloud.files.delete(from);
         return true;
       },
+      async serverTime(path: string) { await ask("INFO", path); return 1766750000000; },
       async getFileInfo(path: string) { return info(await ask("INFO", path)); },
       async exists(path: string) { path = await ask("INFO", path); return cloud.files.has(path) || cloud.dirs.has(path); },
     };

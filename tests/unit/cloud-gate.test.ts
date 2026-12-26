@@ -44,7 +44,7 @@ const all = (gate: CloudGate): Array<[string, () => Promise<unknown>]> => [...re
 const reads = (g: CloudGate): Array<[string, () => Promise<unknown>]> => [
   ["download", () => g.download(`${F}/x`)], ["readVersioned", () => g.readVersioned(`${F}/x`)],
   ["list", () => g.list(F)], ["getFileInfo", () => g.getFileInfo(`${F}/x`)], ["exists", () => g.exists(`${F}/x`)],
-  ["downloadFile", () => g.downloadFile!(`${F}/x`, "/local")],
+  ["downloadFile", () => g.downloadFile!(`${F}/x`, "/local")], ["serverTime", () => g.serverTime(`${F}/x`)],
 ];
 const writes = (g: CloudGate): Array<[string, () => Promise<unknown>]> => [
   ["upload", () => g.upload(`${F}/x`, "MARKER")], ["writeVersioned", () => g.writeVersioned(`${F}/x`, "MARKER", null)],
@@ -538,7 +538,11 @@ describe("transfers", () => {
     await expect(provider.upload(`${F}/a`, "x")).rejects.toThrow("sealed");
   });
   it("the rest of the contract is passed on", async () => {
-    const { gate } = await encrypted();
+    const { gate, provider } = await encrypted();
+    expect(await gate.serverTime(`${F}/manifest.json`)).toBe(1766750000000);
+    expect(cloud.requests.pop()!.path).toBe(manifestPath());
+    delete provider.serverTime;
+    expect(await gate.serverTime(`${F}/manifest.json`)).toBeNull();
     expect(await gate.getQuota()).toEqual({ used: 1, total: 2 });
     expect((await gate.refreshToken()).accessToken).toBe("t2");
     expect((await gate.authenticate()).accessToken).toBe("t");

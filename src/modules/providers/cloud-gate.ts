@@ -30,6 +30,7 @@ export type WireProvider = CloudProvider & {
   upload(remotePath: string, data: ArrayBuffer | string, options?: TransferOptions): Promise<FileMetadata>;
   copy?(fromPath: string, toPath: string): Promise<boolean>;
   move?(fromPath: string, toPath: string): Promise<boolean>;
+  serverTime?(path: string): Promise<number | null>;
   uploadFile?: FileTransfer;
   downloadFile?: FileTransfer;
 };
@@ -326,6 +327,16 @@ export class CloudGate implements CloudProvider {
     }
     const { keys } = await this.#open();
     return this.#inner.exists(await this.#stored(keys, this.#relative(remotePath)));
+  }
+
+  /** The clock of the service, or null if it does not say. */
+  async serverTime(path: string): Promise<number | null> {
+    if (!this.encrypted) {
+      await this.#plain();
+      return await this.#inner.serverTime?.(path) ?? null;
+    }
+    const { keys } = await this.#open();
+    return await this.#inner.serverTime?.(await this.#stored(keys, this.#relative(path))) ?? null;
   }
 
   // --- Writing ---
