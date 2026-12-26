@@ -148,7 +148,7 @@ export function retryAfter(err: unknown): number {
 
 const RETRY_DELAYS_MS = [1000, 3000];
 /** A longer Retry-After is left to the queue, which survives a restart. */
-const MAX_WAIT_IN_RUN_MS = 60000;
+export const MAX_WAIT_IN_RUN_MS = 60000;
 
 /** Retry temporary failures; cancellation, sign-in, missing files and definite refusals fail at once. */
 export async function withRetry<T>(

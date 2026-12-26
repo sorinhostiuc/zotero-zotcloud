@@ -57,6 +57,19 @@ function slowCloud(cloud: Cloud, op: string, error: () => Error): Timeline {
   return seen;
 }
 
+/** Requests for files take a while, then get the answer of `error`. */
+function refuse(cloud: Cloud, op: string, starts: number[], error: () => Error | null): void {
+  const request = cloud.request.bind(cloud);
+  cloud.request = async (kind: string, path: string, body: () => any) => {
+    if (kind !== op || !path.endsWith(".pdf")) return request(kind, path, body);
+    starts.push(Date.now());
+    await new Promise(resolve => setTimeout(resolve, REQUEST_MS));
+    const err = error();
+    if (err) throw err;
+    return request(kind, path, body);
+  };
+}
+
 async function deviceWithFiles(cloud: Cloud): Promise<Client> {
   const a = await createClient(cloud, "devA");
   for (let i = 0; i < FILES; i++) { a.add(`K${i}`, content(`K${i}`)); await changed(a, `K${i}`); }
@@ -104,21 +117,63 @@ for (const [name, status] of [["503 without Retry-After", 503], ["500", 500]] as
   }
 }
 
-it("a time named by the service is kept, and slows down the whole connection", async () => {
+for (const direction of ["download", "upload"] as const) {
+  it(`${direction}: nothing starts on the connection before the time the service named`, async () => {
+    const cloud = new Cloud();
+    let client = await deviceWithFiles(cloud);
+    if (direction === "download") {
+      await client.sync();
+      client = await createClient(cloud, "devB");
+    }
+    const op = direction === "download" ? "GET" : "PUT";
+    let until = 0;
+    const answers: number[] = [];
+    const starts: number[] = [];
+    fakeTime();
+    refuse(cloud, op, starts, () => {
+      if (until && Date.now() >= until) return null;
+      answers.push(Date.now());
+      until ||= Date.now() + 20000;
+      return client.modules.errors.httpError("WebDAV", "x", 429, "", "20");
+    });
+    await finish(client.sync());
+    // The three on their way when the first answer came, then silence.
+    expect(starts.filter(t => t < until)).toHaveLength(3);
+    expect(starts.filter(t => t >= answers[0] && t < until)).toEqual([]);
+    expect(starts).toHaveLength(FILES + 3);
+    expect(direction === "download" ? client.downloads() : client.uploads()).toEqual([]);
+  });
+}
+
+it("a pause too long to wait for ends the run, and the next runs send nothing before it is over", async () => {
   const cloud = new Cloud();
   const a = await deviceWithFiles(cloud);
-  const seen = slowCloud(cloud, "PUT", () => a.modules.errors.httpError("WebDAV", "x", 429, "", "20"));
+  const starts: number[] = [];
   fakeTime();
-  await finish(a.sync());
-  for (const i of FAILING) {
-    const [first, second] = seen.attempts.get(i)!;
-    expect(second - first).toBeGreaterThanOrEqual(20000);
-  }
-  const start = seen.attempts.get(FAILING[0])![0];
-  const during = [...seen.attempts.values()].flat().filter(t => t > start + 2 * REQUEST_MS && t < start + 20000).sort((x, y) => x - y);
-  for (let i = 1; i < during.length; i++) expect(during[i] - during[i - 1]).toBeGreaterThanOrEqual(REQUEST_MS);
+  const over = Date.now() + 3600000;
+  refuse(cloud, "PUT", starts, () => Date.now() < over ? a.modules.errors.httpError("WebDAV", "x", 429, "", "3600") : null);
+  await finish(a.sync().catch(() => {}), 10000);
+  expect(starts).toHaveLength(3);
+  await finish(a.sync({ manual: true, retryFailed: true }).catch(() => {}), 10000);
+  expect(starts).toHaveLength(3);
+  expect(a.uploads()).toHaveLength(FILES);
+  vi.setSystemTime(over + 1000);
+  await finish(a.sync({ manual: true, retryFailed: true }));
   expect(a.uploads()).toEqual([]);
 });
+
+for (const [name, status] of [["503", 503], ["500", 500]] as const) {
+  it(`a server that is down (${name}) is not asked more than 24 times`, async () => {
+    const cloud = new Cloud();
+    const a = await deviceWithFiles(cloud);
+    const starts: number[] = [];
+    fakeTime();
+    refuse(cloud, "PUT", starts, () => a.modules.errors.httpError("WebDAV", "x", status));
+    await finish(a.sync().catch(() => {}));
+    expect(starts.length).toBeLessThanOrEqual(24);
+    expect(a.uploads()).toHaveLength(FILES);
+  });
+}
 
 it("a run ends only after its paused items, and does not start everything while they wait", async () => {
   fakeTime();

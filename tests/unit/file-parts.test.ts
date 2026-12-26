@@ -26,14 +26,18 @@ describe("transfer slots", () => {
   it("a throttled connection does not hold up another, and waiting can be cancelled", async () => {
     const slots = new QueueManager(3, 3);
     const token = new CancelToken();
+    let started = false;
     let release = () => {};
     const first = slots.run("a", token, () => new Promise<void>(resolve => { release = resolve; }));
     slots.throttle("a", 60000);
-    const waiting = slots.run("a", token, async () => "a2");
+    const waiting = slots.run("a", token, async () => { started = true; });
     expect(await slots.run("b", new CancelToken(), async () => "b")).toBe("b");
+    // Not even when nothing runs on it any more.
+    release(); await first;
+    expect(await slots.run("b", new CancelToken(), async () => "b")).toBe("b");
+    expect(started).toBe(false);
     token.cancel();
     await expect(waiting).rejects.toBeInstanceOf(TransferCancelledError);
-    release(); await first;
     slots.stop();
   });
 });
