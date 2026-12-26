@@ -47,7 +47,8 @@ describe("preferences (E-01)", () => {
   it("announces newly applied defaults once, and only to a connected profile", () => {
     set("syncOnStartup", false);
     expect(takeNewlyDefaultedOptions(true)).toEqual(
-      ["syncAttachments", "syncStandaloneNotes", "syncChildNotes", "syncAnnotations", "maxAttachmentSize"]);
+      ["syncAttachments", "syncStandaloneNotes", "syncChildNotes", "syncAnnotations",
+        "syncOnChange", "syncInterval"]);
     expect(takeNewlyDefaultedOptions(true)).toEqual([]);
     prefs.clear();
     expect(takeNewlyDefaultedOptions(false)).toEqual([]);

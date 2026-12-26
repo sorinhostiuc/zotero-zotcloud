@@ -6,6 +6,7 @@ import { errorMessage, isAuthError, runPool, withRetry } from "../utils/transfer
 import { log, logError } from "../utils/logger";
 import { getPref } from "../utils/prefs";
 import { tr } from "../utils/l10n";
+import { clearTooLarge, reportTooLarge } from "../utils/skipped";
 
 /**
  * AttachmentSync handles upload/download of attachment files (PDFs, snapshots, etc.)
@@ -218,11 +219,11 @@ export class AttachmentSync {
     const stat = await IOUtils.stat(filePath);
     const maxSize = getPref("maxAttachmentSize") || 0; // 0 = no limit
     if (maxSize > 0 && stat.size > maxSize) {
-      log(
-        `Skipping attachment ${item.key}: ${stat.size} bytes exceeds max ${maxSize}`,
-      );
+      reportTooLarge(item, stat.size);
       return null;
     }
+
+    clearTooLarge(item);
 
     // Compute hash
     const hash = await computeFileHash(filePath);

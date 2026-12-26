@@ -51,14 +51,26 @@ export function setPref(name: string, value: string | number | boolean): void {
   Zotero.Prefs.set(PREF_PREFIX + name, value);
 }
 
-/** Options a profile can leave unset, which earlier versions then treated as off. */
+/**
+ * Write the attachment size limit a profile has been living with, once, so that
+ * it never changes under the user. Earlier versions read a missing value as "no
+ * limit": a profile that already has a connection keeps that. A new one gets the
+ * documented default. Call at startup, before any sync.
+ */
+export function settleAttachmentLimit(hasConnection: boolean): void {
+  if (Zotero.Prefs.get(PREF_PREFIX + "maxAttachmentSize") !== undefined) return;
+  setPref("maxAttachmentSize", hasConnection ? 0 : PREF_DEFAULTS.maxAttachmentSize);
+}
+
+/** Options a profile can leave unset, which earlier versions then treated as off or unlimited. */
 const ANNOUNCED = [
   "syncAttachments",
   "syncStandaloneNotes",
   "syncChildNotes",
   "syncAnnotations",
   "syncOnStartup",
-  "maxAttachmentSize",
+  "syncOnChange",
+  "syncInterval",
 ] as const;
 
 /**

@@ -11,7 +11,7 @@ import { WebDAVProvider } from "./modules/providers/webdav";
 import { createProvider, isWebDAVProvider, ProviderType } from "./modules/providers/factory";
 import { log, logError } from "./modules/utils/logger";
 import { errorMessage } from "./modules/utils/transfer";
-import { getPref, takeNewlyDefaultedOptions } from "./modules/utils/prefs";
+import { getPref, settleAttachmentLimit, takeNewlyDefaultedOptions } from "./modules/utils/prefs";
 import { closeAddonWindows } from "./modules/utils/lifecycle";
 import { tr } from "./modules/utils/l10n";
 import { initBrowserPage } from "./modules/ui/browser-page";
@@ -95,6 +95,7 @@ async function onStartup() {
 /** Things the user should know, said in the indicator only. */
 function announceSettings(): void {
   const connected = SyncEngine.loadConnectionConfigs().length > 0;
+  settleAttachmentLimit(connected);
   const defaulted = takeNewlyDefaultedOptions(connected);
   if (defaulted.length) {
     const options = defaulted.map(name => tr(`zotcloud-option-${name}`)).join(", ");
