@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { runPool } from "../../src/modules/utils/transfer";
 import { changed, Client, Cloud, createClient } from "./file-world";
-import { working } from "./sealed-world";
+import { ENCRYPTED, mode, working } from "./sealed-world";
 
 /**
  * A file that waits for its next attempt must not hold back the others. Seen in
@@ -147,6 +147,32 @@ for (const direction of ["download", "upload"] as const) {
     expect(starts.filter(t => t >= answers[0] && t < until)).toEqual([]);
     expect(starts).toHaveLength(FILES + 3);
     expect(direction === "download" ? client.downloads() : client.uploads()).toEqual([]);
+  });
+}
+
+for (const [seconds, what] of [[20, "waits"], [3600, "fails and stays queued"]] as const) {
+  it(`encrypted upload: refused while the others are still being encrypted, their request ${what}`, async () => {
+    mode.encrypted = true;
+    try {
+      const cloud = new Cloud();
+      const a = await deviceWithFiles(cloud);
+      const starts: number[] = [];
+      let until = 0;
+      fakeTime();
+      refuse(cloud, "PUT", starts, () => {
+        if (until && Date.now() >= until) return null;
+        until ||= Date.now() + seconds * 1000;
+        return a.modules.errors.httpError("WebDAV", "x", 429, "", String(seconds));
+      });
+      // The first is refused while the next two are being encrypted.
+      working.sealing = (text) => 2 * REQUEST_MS * Math.min(Number(/content of K(\d+)$/.exec(text)?.[1] ?? 0), 2);
+      await finish(a.sync().catch(() => {}), 60000);
+      expect(starts.filter(t => t < until)).toHaveLength(1);
+      expect(a.uploads()).toHaveLength(seconds === 20 ? 0 : FILES);
+    } finally {
+      working.sealing = null;
+      mode.encrypted = ENCRYPTED;
+    }
   });
 }
 

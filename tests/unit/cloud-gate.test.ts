@@ -687,6 +687,26 @@ describe("transfers", () => {
     expect(Buffer.from(disk.get("/copy")!).equals(Buffer.from(big))).toBe(true);
     expect([...disk.keys()].sort()).toEqual(["/copy", "/local"]);
   });
+  it.each([true, false])("asks right before the request, with everything encrypted, whether it may start (service streams: %s)", async (streams) => {
+    const { gate } = await encrypted(a, { streams });
+    disk.set("/local", big);
+    await gate.uploadFile!(`${F}/there`, "/local");
+    const sealing = vi.spyOn(crypto.subtle, "encrypt");
+    const transfers: Array<[string, (options: any) => Promise<unknown>]> = [
+      ["PUT", o => gate.upload(`${F}/x`, big.slice().buffer, o)], ["PUT", o => gate.uploadFile!(`${F}/y`, "/local", o)],
+      ["GET", o => gate.download(`${F}/there`, o)], ["GET", o => gate.downloadFile!(`${F}/there`, "/copy", o)],
+    ];
+    for (const [op, transfer] of transfers) {
+      sealing.mockClear();
+      let sealedBefore = -1;
+      cloud.requests = [];
+      await expect(transfer({ ready: async () => { sealedBefore = sealing.mock.calls.length; throw new Error("not now"); } })).rejects.toThrow("not now");
+      expect(cloud.requests.filter(r => r.op === op)).toEqual([]);
+      expect(sealing.mock.calls.length).toBe(sealedBefore);
+      if (op === "PUT") expect(sealedBefore).toBeGreaterThanOrEqual(4);
+    }
+    expect([...disk.keys()].filter(p => p.endsWith(".enc"))).toEqual([]);
+  });
   it("a damaged large file leaves nothing behind", async () => {
     const { gate } = await encrypted(a, { streams: true });
     disk.set("/local", big);

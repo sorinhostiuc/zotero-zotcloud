@@ -77,7 +77,7 @@ export interface DownloadSummary {
   stoppedBy?: Error;
 }
 
-type Pause = (ms: number, err: unknown) => Promise<void>;
+type Pause = ((ms: number, err: unknown) => Promise<void>) & { ready: () => Promise<void> };
 
 export interface UploadJob {
   item: any;
@@ -311,14 +311,14 @@ export class AttachmentSync {
   private inSlot<T>(token: CancelToken, place: PoolPlace, transfer: (pause: Pause) => Promise<T>): Promise<T> {
     return transferSlots.run(this.connection, token, async (slot) => {
       try {
-        const result = await transfer(async (ms, err) => {
+        const result = await transfer(Object.assign(async (ms: number, err: unknown) => {
           const asked = retryAfter(err);
           if (asked) transferSlots.throttle(this.connection, asked);
           slot.release(); // other connections may use it
           const wait = () => cancellableDelay(ms, token);
           await (asked || ++this.refusedInARow > MAX_LENT_IN_A_ROW ? wait() : place.pause(wait));
           await slot.acquire();
-        });
+        }, { ready: () => slot.recheck() }));
         this.refusedInARow = 0;
         return result;
       } catch (err) {
@@ -587,12 +587,13 @@ export class AttachmentSync {
     const remotePath = `${this.cloudFolder}/${path}`;
     await withRetry(async () => {
       if (this.provider.uploadFile) {
-        await cancellable(this.provider.uploadFile(remotePath, localPath, { token, onProgress }), token);
+        await cancellable(this.provider.uploadFile(remotePath, localPath, { token, onProgress, ready: pause.ready }), token);
       } else {
         const data: Uint8Array = await IOUtils.read(localPath);
         // What is sent is what was hashed, whatever happens to the file meanwhile.
         if (await computeHash(data) !== file.hash) throw new Error("The file changed during the upload");
-        await cancellable(this.provider.upload(remotePath, data.buffer as ArrayBuffer, { token, onProgress }), token);
+        await pause.ready();
+        await cancellable(this.provider.upload(remotePath, data.buffer as ArrayBuffer, { token, onProgress, ready: pause.ready }), token);
       }
       await this.verifyUpload(remotePath, localPath, file, token);
     }, token, (attempt, err) =>
@@ -884,7 +885,7 @@ export class AttachmentSync {
       new Error(`Content mismatch (got ${got.slice(0, 8)}, want ${file.hash.slice(0, 8)})`);
     const fetchFrom = (path: string) => withRetry(async () => {
       const remotePath = `${this.cloudFolder}/${path}`;
-      const transfer = { token, onProgress: options.onProgress };
+      const transfer = { token, onProgress: options.onProgress, ready: options.pause?.ready };
       if (this.provider.downloadFile) {
         await cancellable(this.provider.downloadFile(remotePath, tmpPath, transfer), token);
         const got = await computeFileHash(tmpPath);

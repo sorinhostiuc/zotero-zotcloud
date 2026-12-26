@@ -29,7 +29,7 @@ function prepareHeader(): void {
 // The same passphrase for hundreds of clients: derive it once.
 const derived = new Map<string, Promise<ArrayBuffer>>();
 /** Encryption takes real time. A test with a clock of its own must not let it run meanwhile. */
-export const working = { now: 0 };
+export const working = { now: 0, /** ms that one encryption takes, on the clock of the test. */ sealing: null as null | ((content: string) => number) };
 const counted = async (work: Promise<unknown>) => {
   working.now++;
   try { return await work; } finally { working.now--; }
@@ -40,8 +40,15 @@ const subtle: any = new Proxy(webcrypto.subtle, {
       return (how: any, key: any, bits: number) => {
         if (how.name !== "PBKDF2") return target.deriveBits(how, key, bits);
         const id = Buffer.from(how.salt).toString("hex");
-        if (!derived.has(id)) derived.set(id, target.deriveBits(how, key, bits));
+        if (!derived.has(id)) derived.set(id, counted(target.deriveBits(how, key, bits)) as Promise<ArrayBuffer>);
         return derived.get(id)!.then(b => b.slice(0));
+      };
+    }
+    if (name === "encrypt" && working.sealing) {
+      return async (how: any, key: any, data: Uint8Array) => {
+        const ms = how.name === "AES-GCM" && working.sealing!(new TextDecoder().decode(data));
+        if (ms) await new Promise(resolve => setTimeout(resolve, ms));
+        return counted(target.encrypt(how, key, data));
       };
     }
     return typeof target[name] === "function" ? (...args: any[]) => counted(target[name](...args)) : target[name];

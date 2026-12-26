@@ -13,6 +13,8 @@ export interface Slot {
   release(): void;
   /** Wait for a slot again. */
   acquire(): Promise<void>;
+  /** The slot was given some time ago: if the connection has to pause since, wait for a new one. */
+  recheck(): Promise<void>;
 }
 
 /**
@@ -43,6 +45,10 @@ export class QueueManager {
         if (held) return;
         await this.acquire(connection, token);
         held = true;
+      },
+      recheck: async () => {
+        if (this.pauseLeft(connection) > 0) slot.release();
+        await slot.acquire();
       },
     };
     await slot.acquire();

@@ -327,8 +327,10 @@ export class CloudGate implements CloudProvider {
       await this.#plain();
       return this.#inner.download(remotePath, options);
     }
-    const get = async (stored: string) =>
-      ({ data: await this.#inner.download(stored, this.#scaled(options)), version: null });
+    const get = async (stored: string) => {
+      await options?.ready?.();
+      return { data: await this.#inner.download(stored, this.#scaled(options)), version: null };
+    };
     return (await this.#read(remotePath, get, options)).data;
   }
 
@@ -417,7 +419,9 @@ export class CloudGate implements CloudProvider {
       await this.#replace(remotePath, data);
     } else {
       const sealed = await sealBytes(keys, relative, 0, content, options?.token);
-      await this.#inner.upload(await this.#stored(keys, relative), sealed.buffer as ArrayBuffer, this.#scaled(options));
+      const stored = await this.#stored(keys, relative);
+      await options?.ready?.();
+      await this.#inner.upload(stored, sealed.buffer as ArrayBuffer, this.#scaled(options));
     }
     return this.#describe(remotePath, {
       name: "", path: "", size: storedSize(content.length), lastModified: new Date().toISOString(), isDirectory: false,
@@ -564,11 +568,13 @@ export class CloudGate implements CloudProvider {
       const sealed = new Uint8Array(storedSize(size));
       let at = 0;
       await sealObject(keys, relative, 0, size, read, (bytes) => { sealed.set(bytes, at); at += bytes.length; }, options?.token);
+      await options?.ready?.();
       await this.#inner.upload(stored, sealed.buffer as ArrayBuffer, this.#scaled(options));
       return;
     }
     await this.#withTemporary(async (temporary) => {
       await sealObject(keys, relative, 0, size, read, appendTo(temporary), options?.token);
+      await options?.ready?.();
       await this.#inner.uploadFile!(stored, temporary, this.#scaled(options));
     });
   }
@@ -584,6 +590,7 @@ export class CloudGate implements CloudProvider {
     }
     const stored = await this.#stored(keys, relative);
     await this.#withTemporary(async (temporary) => {
+      await options?.ready?.();
       await this.#inner.downloadFile!(stored, temporary, this.#scaled(options));
       const size = (await IOUtils.stat(temporary)).size ?? 0;
       try {
