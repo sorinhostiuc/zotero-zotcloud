@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AttachmentSync } from "../../src/modules/core/attachment-sync";
 import { SyncEngine } from "../../src/modules/core/sync-engine";
 import { transferMonitor } from "../../src/modules/core/transfer-monitor";
-import { onShutdown, onStartup } from "../../src/hooks";
+import { onShutdown } from "../../src/hooks";
 import { GoogleDriveProvider } from "../../src/modules/providers/google-drive";
 import { PCloudProvider } from "../../src/modules/providers/pcloud";
 import { confirmPlan } from "../../src/modules/ui/confirm-plan";
@@ -45,6 +45,7 @@ describe("attachment size limit (U-01)", () => {
 
   it("shows a file left out in the indicator, until it fits", async () => {
     vi.stubGlobal("IOUtils", { exists: async () => true, stat: async () => ({ size: 200 * 1048576 }) });
+    vi.stubGlobal("PathUtils", { join: (...p: string[]) => p.join("/"), filename: (p: string) => p.split("/").pop() });
     set("maxAttachmentSize", 104857600);
     const sync = new AttachmentSync({} as any, "/Z", "d");
     const item = {
@@ -297,6 +298,8 @@ describe("attachment size limit at startup (U-01)", () => {
     set("providers", JSON.stringify([{ key: "webdav", type: "webdav", cloudFolder: "/Z", enabled: true }]));
     Z.getMainWindows = () => [];
     Z.ZotCloud = {};
+    vi.resetModules(); // a fresh load: the earlier ones have been shut down
+    const { onStartup, onShutdown } = await import("../../src/hooks");
     await onStartup();
     expect(prefs.get("extensions.zotcloud.maxAttachmentSize")).toBe(0);
     expect(texts()).not.toContain("100 MB");
