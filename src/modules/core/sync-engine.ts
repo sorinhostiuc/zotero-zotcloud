@@ -1,6 +1,6 @@
 import { CloudManifest, ConflictChoice, ConflictRecord } from "./types";
 import { StateManager } from "./state-manager";
-import { CloudChanges, CloudLog, PreparedSnapshot, Remote } from "./cloud-log";
+import { CloudChanges, CloudLog, PreparedSnapshot, Remote, IsKnownAnywhere } from "./cloud-log";
 import { libOf, libraryIDOf, parseRef, refId } from "./entity";
 import { ApplyOptions, Replica } from "./replica";
 import { transferSlots } from "./queue-manager";
@@ -1281,6 +1281,14 @@ export class SyncEngine {
     if (!sent && await this.cloudLog.needsOwnEntry(remote, manifest)) await this.cloudLog.updateManifest(remote);
     await this.cloudLog.compactIfNeeded(remote, manifest);
     if (changes.problems.length) throw new Error(changes.problems.join(" | "));
+  }
+
+  /** Is an item known to exist on any device? See CloudLog.knownItems(). */
+  async knownItems(connKey: string): Promise<IsKnownAnywhere> {
+    const conn = this.getConnection(connKey);
+    if (!conn) throw new Error(`Connection ${connKey} not found`);
+    await this.replica.init();
+    return this.cloudLog.knownItems(this.remoteOf(conn));
   }
 
   private async applyChanges(

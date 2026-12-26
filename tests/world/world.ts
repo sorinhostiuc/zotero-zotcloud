@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import { vi } from "vitest";
+import { oldVersion } from "./legacy";
 
 /**
  * Several computers with Zotero and one cloud, in memory: a small Zotero that
@@ -357,6 +358,9 @@ function machine(client: Client): any {
 // --- One computer ---
 
 const realNow = Date.now.bind(Date);
+/** WORLD_SOURCE=v0.1.11 runs the tests against that version, to see them fail there. */
+const BEFORE = process.env.WORLD_SOURCE ? oldVersion(process.env.WORLD_SOURCE)! : "";
+
 export const time = { now: 1_790_000_000_000 };
 /** The clock the add-on of the running client sees. */
 let current: Client | null = null;
@@ -390,7 +394,7 @@ export class Client {
   files = false;
 
   /** `source`: directory of another version of the add-on, see legacy.ts. */
-  constructor(readonly name: string, readonly cloud: Cloud, public source = "") {
+  constructor(readonly name: string, readonly cloud: Cloud, public source = BEFORE) {
     for (const name of ["syncStandaloneNotes", "syncChildNotes", "syncAnnotations"]) this.prefs.set(`extensions.zotcloud.${name}`, true);
     this.prefs.set("extensions.zotcloud.syncAttachments", false);
     this.prefs.set("extensions.zotcloud.syncDebounceMs", 2_000_000_000);

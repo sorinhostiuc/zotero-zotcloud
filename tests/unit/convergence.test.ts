@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client, Cloud, connect, Lost, restoreClock, sync, time } from "../world/world";
+import { OLD_VERSIONS, oldVersion } from "../world/legacy";
 
 /**
  * Random work on several computers, with everything that goes wrong in between:
@@ -35,9 +36,13 @@ class Run {
   entered = new Map<string, string>();
   replaced = new Set<string>();
   history: string[] = [];
+  /** One more computer, with an old version. What it loses itself cannot be helped. */
+  old: Client | null = null;
   private value = 0;
+  private acting: Client | null = null;
+  private userErased = new Map<Client, number>();
 
-  constructor(readonly seed: number, readonly size: number) {
+  constructor(readonly seed: number, readonly size: number, readonly oldTag?: string) {
     this.rand = random(seed);
   }
 
@@ -47,7 +52,7 @@ class Run {
 
   enter(what: string): string {
     const value = `v${++this.value}`;
-    this.entered.set(value, what);
+    if (this.acting !== this.old || !this.old) this.entered.set(value, what);
     return value;
   }
 
@@ -63,6 +68,7 @@ class Run {
   /** One thing the user of `client` does. */
   async act(client: Client): Promise<void> {
     client.use();
+    this.acting = client;
     time.now += this.int(5000);
     const Z = client.zotero;
     const items = [...client.items.values()];
@@ -143,7 +149,12 @@ class Run {
       } else {
         for (const one of [target, ...items.filter(i => i.parentKey === target.key)]) this.replace(...this.valuesOf(one.d));
         say(`erase ${target.key}`);
-        await target.eraseTx();
+        const before = client.erased.length;
+        try {
+          await target.eraseTx();
+        } finally {
+          this.userErased.set(client, (this.userErased.get(client) || 0) + client.erased.length - before);
+        }
       }
     } else if (action === 9 && this.chance(0.5)) {
       const target = this.pick(collections);
@@ -187,7 +198,7 @@ class Run {
     try {
       await action();
     } catch (err) {
-      if (!(err instanceof Lost) && !/503|reset|power off/.test(String(err))) throw err;
+      if (client !== this.old && !(err instanceof Lost) && !/503|reset|power off/.test(String(err))) throw err;
     }
     await Promise.all(meanwhile);
     client.onRequest = () => {};
@@ -200,7 +211,7 @@ class Run {
   }
 
   async step(): Promise<void> {
-    const client = this.pick(this.clients)!;
+    const client = this.pick(this.old ? [...this.clients, this.old] : this.clients)!;
     client.use();
     const dice = this.rand();
     if (dice < 0.62) return this.act(client);
@@ -225,6 +236,7 @@ class Run {
   async settle(): Promise<void> {
     for (let round = 0; round < 12; round++) {
       const from = this.cloud.log.length;
+      if (this.old) await (this.connected.has(this.old) ? sync(this.old) : connect(this.old)).catch(() => {});
       for (const client of this.clients) {
         if (!this.connected.has(client)) {
           this.connected.add(client);
@@ -297,6 +309,7 @@ class Run {
     }
     const lost = [...this.entered].filter(([value]) => !present.has(value) && !this.replaced.has(value));
     expect(lost).toEqual([]);
+    for (const client of this.clients) expect(client.erased.length, "erased by the add-on").toBe(this.userErased.get(client) || 0);
   }
 
   async go(): Promise<void> {
@@ -306,8 +319,12 @@ class Run {
       await client.start();
       this.clients.push(client);
     }
+    if (this.oldTag) {
+      this.old = new Client("O", this.cloud, oldVersion(this.oldTag)!);
+      this.old.files = true;
+      await this.old.start();
+    }
     for (let i = 0; i < 70; i++) await this.step();
-    // The user's own eraseTx() is counted by the world too; the add-on never erases.
     await this.settle();
     await this.compare();
     await this.nothingLost();
@@ -335,15 +352,23 @@ class Run {
 
 afterEach(() => { restoreClock(); vi.restoreAllMocks(); });
 
+const seeds = Array.from({ length: SEEDS }, (_, i) => FIRST + i);
+
+const run = async (seed: number, size: number, oldTag?: string) => {
+  const run = new Run(seed, size, oldTag);
+  vi.spyOn(Math, "random").mockImplementation(random(-seed)); // every run of a seed is the same
+  try {
+    await run.go();
+  } catch (err: any) {
+    err.message += `\n--- seed ${seed}, ${size} computers ---\n${run.history.slice(-(Number(process.env.CONVERGENCE_HISTORY) || 60)).join("\n")}\n${await run.differences()}`;
+    throw err;
+  }
+};
+
 describe.each([2, 3])("%i computers", size => {
-  it.each(Array.from({ length: SEEDS }, (_, i) => FIRST + i))("converge without losing anything (seed %i)", async seed => {
-    const run = new Run(seed, size);
-    vi.spyOn(Math, "random").mockImplementation(random(-seed)); // every run of a seed is the same
-    try {
-      await run.go();
-    } catch (err: any) {
-      err.message += `\n--- seed ${seed}, ${size} computers ---\n${run.history.slice(-(Number(process.env.CONVERGENCE_HISTORY) || 60)).join("\n")}\n${await run.differences()}`;
-      throw err;
-    }
-  });
+  it.each(seeds)("converge without losing anything (seed %i)", seed => run(seed, size));
+});
+
+describe.each(OLD_VERSIONS)("two computers and one with %s", tag => {
+  it.skipIf(!oldVersion(tag)).each(seeds)("the two converge without losing what was done on them (seed %i)", seed => run(seed, 2, tag));
 });
