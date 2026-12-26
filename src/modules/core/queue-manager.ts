@@ -1,3 +1,5 @@
+import { RateLimitError } from "../utils/errors";
+import { MAX_WAIT_IN_RUN_MS } from "../utils/transfer";
 import { CancelToken, TransferCancelledError } from "./transfer-monitor";
 
 /** Files transferred at the same time, over all connections. */
@@ -14,13 +16,15 @@ export interface Slot {
 }
 
 /**
- * Slots for file transfers. One queue is shared by every connection. A
- * connection that answers "slow down" gets a single slot and a pause.
+ * Slots for file transfers. One queue is shared by every connection. On a
+ * connection that answers "slow down" nothing starts until the time it named;
+ * the others go on. If that is too long to wait for, its transfers fail at once
+ * and stay in their queues.
  */
 export class QueueManager {
   private running = new Map<string, number>();
   private throttledUntil = new Map<string, number>();
-  private waiting: Array<{ connection: string; start: () => void }> = [];
+  private waiting: Array<{ connection: string; start: () => void; fail: (err: Error) => void }> = [];
   private wakeTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private total = MAX_PARALLEL_TRANSFERS, private perConnection = MAX_PER_CONNECTION) {}
@@ -52,6 +56,11 @@ export class QueueManager {
   /** The service asked for a pause (429, Retry-After). */
   throttle(connection: string, ms: number): void {
     this.throttledUntil.set(connection, Math.max(this.throttledUntil.get(connection) || 0, Date.now() + ms));
+    this.startWaiting();
+  }
+
+  private pauseLeft(connection: string): number {
+    return Math.max(0, (this.throttledUntil.get(connection) || 0) - Date.now());
   }
 
   private get active(): number {
@@ -62,8 +71,7 @@ export class QueueManager {
 
   private hasSlot(connection: string): boolean {
     const mine = this.running.get(connection) || 0;
-    if (this.active >= this.total || mine >= this.perConnection) return false;
-    return mine === 0 || (this.throttledUntil.get(connection) || 0) <= Date.now();
+    return this.active < this.total && mine < this.perConnection && this.pauseLeft(connection) === 0;
   }
 
   private acquire(connection: string, token: CancelToken): Promise<void> {
@@ -76,6 +84,10 @@ export class QueueManager {
           unregister();
           this.running.set(connection, (this.running.get(connection) || 0) + 1);
           resolve();
+        },
+        fail: (err: Error) => {
+          unregister();
+          reject(err);
         },
       };
       this.waiting.push(entry);
@@ -90,7 +102,12 @@ export class QueueManager {
 
   private startWaiting(): void {
     for (let i = 0; i < this.waiting.length;) {
-      if (this.hasSlot(this.waiting[i].connection)) this.waiting.splice(i, 1)[0].start();
+      const { connection } = this.waiting[i];
+      const left = this.pauseLeft(connection);
+      if (left > MAX_WAIT_IN_RUN_MS) {
+        this.waiting.splice(i, 1)[0].fail(
+          new RateLimitError(`The service asked to wait ${Math.ceil(left / 60000)} more minutes`, left));
+      } else if (this.hasSlot(connection)) this.waiting.splice(i, 1)[0].start();
       else i++;
     }
     // Nobody will finish later to wake the throttled ones up.

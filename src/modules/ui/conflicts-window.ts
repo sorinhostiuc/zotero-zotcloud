@@ -8,6 +8,7 @@ import type { ConflictChoice, ConflictRecord } from "../core/types";
 import type { FileConflict } from "../core/file-state";
 import { computeFileHash } from "../crypto/hashing";
 import { transferMonitor } from "../core/transfer-monitor";
+import { libraryIDOf, parseRef } from "../core/entity";
 import { logError } from "../utils/logger";
 import { tr } from "../utils/l10n";
 import { getPref, setPref } from "../utils/prefs";
@@ -98,6 +99,17 @@ export function fieldLabel(name: string, label: string): string {
   return label;
 }
 
+/** A parent is stored by its key; show what the user calls it. */
+function parentName(record: ConflictRecord, key: any): string | null {
+  if (!key) return null;
+  const libraryID = libraryIDOf(parseRef(record.entity).lib);
+  if (libraryID === null) return null;
+  const Z = Zotero as any;
+  if (record.entityType === "collection") return Z.Collections.getByLibraryAndKey(libraryID, key)?.name || null;
+  const item = Z.Items.getByLibraryAndKey(libraryID, key);
+  return item?.getDisplayTitle?.() || item?.getField?.("title") || null;
+}
+
 const when = (time: number) => time > 0 ? new Date(time).toLocaleString() : tr("zotcloud-conflict-no-date");
 
 // --- The window ---
@@ -142,8 +154,10 @@ export function initConflictsWindow(win: Window): void {
       const row = make("tr");
       const name = make("th", fieldLabel(field.name, field.label));
       name.setAttribute("scope", "row");
-      const remote = [field.remote, ...(field.others || [])].map(value => formatValue(field.name, value));
-      const values = [formatValue(field.name, field.local), remote.join(`\n${tr("zotcloud-conflict-or")}\n`)];
+      const format = (value: any) =>
+        (field.name === "parentKey" && parentName(record, value)) || formatValue(field.name, value);
+      const remote = [field.remote, ...(field.others || [])].map(format);
+      const values = [format(field.local), remote.join(`\n${tr("zotcloud-conflict-or")}\n`)];
       row.appendChild(name);
       for (const value of values) {
         const cell = make("td");

@@ -38,6 +38,10 @@ interface RemovalPlan {
   connections: Array<{ remove: string[]; foreign: string[] }>;
   blockers: string[];
 }
+interface AbandonPlan {
+  remove: string[];
+  kept: Array<{ path: string; reason: string }>;
+}
 interface FileEngine {
   planPush?(): Promise<PushPlan>;
   pushToCloud(options?: { plan: PushPlan; deleteAttachments?: boolean }): Promise<string>;
@@ -46,7 +50,8 @@ interface FileEngine {
   listInterruptedOperations?(): Promise<Operation[]>;
   planDeleteCloudData?(): Promise<RemovalPlan>;
   deleteAllCloudData(plan?: RemovalPlan): Promise<string | void>;
-  abandonOperation?(op: Operation): Promise<void>;
+  planAbandonOperation?(op: Operation): Promise<AbandonPlan>;
+  abandonOperation?(op: Operation, plan: AbandonPlan): Promise<{ removed: string[]; kept: string[] }>;
 }
 
 const message = (err: unknown) => (err as { message?: string })?.message || String(err);
@@ -161,19 +166,36 @@ export function appendFileActions(
       const abandon = button(tr("zotcloud-operation-abandon"));
       abandon.dataset.action = "abandon";
       abandon.addEventListener("click", () => run(abandon, async () => {
-        // Only an unpublished push has anything to take back.
-        const added = op.kind === "push" && op.phase === "uploading" ? op.data.created : [];
-        if (added.length && !await confirmPlan(doc, {
+        // What goes is decided by the engine, from what is in the cloud now.
+        const plan = await files.planAbandonOperation!(op);
+        const planned = [...plan.remove];
+        if (planned.length && !await confirmPlan(doc, {
           title: tr("zotcloud-confirm-abandon-title"),
           action: tr("zotcloud-operation-abandon"),
           targets: [],
           summary: tr("zotcloud-confirm-abandon-summary"),
-          groups: [{ title: tr("zotcloud-plan-removed"), names: added }],
+          groups: [{ title: tr("zotcloud-plan-removed"), names: planned }],
           irreversible: tr("zotcloud-confirm-abandon-irreversible"),
         })) return;
-        await files.abandonOperation!(op);
-        await showOperations();
-        return tr("zotcloud-operation-abandoned");
+        const report = (removed: string[], kept: string[]) => [
+          removed.length ? tr("zotcloud-abandon-removed", { count: removed.length, names: removed.join(", ") })
+            : tr("zotcloud-abandon-removed-none"),
+          kept.length ? tr("zotcloud-abandon-kept", { count: kept.length, names: kept.join(", ") }) : "",
+        ].filter(Boolean).join("\n");
+        const keptBefore = plan.kept.map(file => file.path);
+        try {
+          const result = await files.abandonOperation!(op, plan);
+          return [tr("zotcloud-operation-abandoned"), report(result.removed, [...keptBefore, ...result.kept])].join("\n");
+        } catch (err) {
+          // The engine takes a file off the operation's list once it is gone, and keeps the operation.
+          const left = planned.filter(path => op.data.created.includes(path));
+          throw new Error([
+            report(planned.filter(path => !left.includes(path)), keptBefore),
+            tr("zotcloud-abandon-failed", { names: left.join(", "), error: message(err) }),
+          ].join("\n"));
+        } finally {
+          await showOperations();
+        }
       }));
       row.appendChild(abandon);
       return row;
