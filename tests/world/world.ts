@@ -145,7 +145,32 @@ function machine(client: Client): any {
       if (this.d.linkMode > 1) throw new Error("Attachment filename can only be set for stored files");
       this.d.path = `storage:${value}`;
     }
-    async getFilePathAsync() { return false; }
+    async getFilePathAsync() {
+      if (!client.files || !this.d.path) return false;
+      return this.d.linkMode === 2 ? this.d.path : `/data/storage/${this.key}/${this.attachmentFilename}`;
+    }
+    /** As in Zotero: what is not mentioned is cleared, except creators and tags. */
+    fromJSON(json: any) {
+      this.setType(TYPES.indexOf(json.itemType) + 1);
+      const { itemType: _, creators, tags, relations, linkMode, filename, contentType, charset, path, note, parentItem, collections, deleted, ...rest } = json;
+      if (creators) this.setCreators(creators);
+      if (tags) this.setTags(tags);
+      if (relations) this.setRelations(relations);
+      if (linkMode) this.attachmentLinkMode = linkMode;
+      if (filename) this.attachmentFilename = filename;
+      if (contentType !== undefined) this.attachmentContentType = contentType;
+      if (charset !== undefined) this.attachmentCharset = charset;
+      if (path !== undefined) this.attachmentPath = path;
+      const fields: Record<string, string> = {}; // others go to Extra
+      for (const name of FIELDS[this.itemType]) if (rest[name]) fields[name] = String(rest[name]);
+      this.d.fields = fields;
+      if (collections || this.d.collections.length) this.setCollections(collections || []);
+      if (!this.isRegularItem()) {
+        this.parentKey = parentItem || false;
+        if (!this.isAnnotation()) this.setNote(note ?? "");
+      }
+      if (deleted || this.deleted) this.deleted = !!deleted;
+    }
     getDisplayTitle() { return this.d.fields.title || ""; }
     children(type: string) { return [...client.items.values()].filter(i => i.saved?.parentKey === this.key && i.libraryID === this.libraryID && i.itemType === type); }
     getNotes(trashed = false) { return this.children("note").filter(i => trashed || !i.deleted).map(i => i.id); }
@@ -361,7 +386,12 @@ export class Client {
   requests = 0;
   private keys = 0;
 
-  constructor(readonly name: string, readonly cloud: Cloud, readonly source = "../../src") {
+  /** Attachments have their file (old versions put its path into changes). */
+  files = false;
+
+  /** `source`: directory of another version of the add-on, see legacy.ts. */
+  constructor(readonly name: string, readonly cloud: Cloud, public source = "") {
+    for (const name of ["syncStandaloneNotes", "syncChildNotes", "syncAnnotations"]) this.prefs.set(`extensions.zotcloud.${name}`, true);
     this.prefs.set("extensions.zotcloud.syncAttachments", false);
     this.prefs.set("extensions.zotcloud.syncDebounceMs", 2_000_000_000);
     this.prefs.set("extensions.zotcloud.deviceId", `dev-${name}`);
@@ -447,6 +477,13 @@ export class Client {
         cloud.put(path, text(data));
         return String(cloud.versions.get(path));
       }),
+      getFileInfo: (path: string) => request("INFO", path, () =>
+        ({ name: path.split("/").pop()!, path, isDirectory: false, size: bytes(read(path)).byteLength, lastModified: "" })),
+      move: (from: string, to: string) => request("MOVE", from, () => {
+        cloud.put(to, read(from));
+        cloud.files.delete(from);
+        return true;
+      }),
       mkdir: (path: string) => request("MKCOL", path, () => { cloud.dirs.add(path); }),
       exists: (path: string) => request("HEAD", path, () => cloud.files.has(path) || cloud.dirs.has(path)),
       delete: (path: string) => request("DELETE", path, () => {
@@ -490,7 +527,28 @@ export class Client {
 
 const sorted = (o: Record<string, any>) => Object.fromEntries(Object.keys(o).sort().map(k => [k, o[k]]));
 
+/** An old version, started like its hooks.ts does. */
+async function loadOld(client: Client): Promise<any> {
+  const core = `${client.source}/modules/core`;
+  const [{ StateManager }, { ChangeTracker }, { SyncEngine }] = await Promise.all([
+    import(/* @vite-ignore */ `${core}/state-manager.ts`), import(/* @vite-ignore */ `${core}/change-tracker.ts`),
+    import(/* @vite-ignore */ `${core}/sync-engine.ts`),
+  ]);
+  const state = new StateManager();
+  await state.init();
+  const tracker = new ChangeTracker(state);
+  const engine = new SyncEngine(state, tracker);
+  tracker.register();
+  const absent = (path: string) => new Error(`File not found: ${path}`);
+  client.app = { state, engine, notFound: absent, conflict: absent };
+  for (const config of SyncEngine.loadConnectionConfigs()) {
+    engine.addProvider(config.key, client.provider(client.clouds?.[config.key]), config.cloudFolder);
+  }
+  return client.app;
+}
+
 async function load(client: Client): Promise<any> {
+  if (client.source) return loadOld(client);
   const [{ StateManager }, { Replica }, { ChangeTracker }, { SyncEngine }, { NotFoundError, ConflictError }] = await Promise.all([
     import("../../src/modules/core/state-manager"), import("../../src/modules/core/replica"),
     import("../../src/modules/core/change-tracker"), import("../../src/modules/core/sync-engine"),

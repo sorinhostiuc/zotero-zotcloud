@@ -1,5 +1,6 @@
 import { ChangeEvent, CloudManifest, FileMetadata } from "./types";
 import { EntityRef, EntityType, Fields, fromData, isSyncable, libraryIDOf, OBJECT_KEY, parseRef, refId, toData } from "./entity";
+import { MANIFEST_PATH } from "./attachment-manifest";
 import { EntityState, parseStamp } from "./conflict-resolver";
 import { Incoming, Replica, UpgradeInfo } from "./replica";
 import { StateManager } from "./state-manager";
@@ -155,6 +156,7 @@ export class CloudLog {
    * only on request and never because reading it failed.
    */
   async updateManifest(remote: Remote, options: { create?: boolean; itemCount?: number } = {}): Promise<void> {
+    if (options.create) await this.createFileList(remote);
     const path = `${remote.folder}/manifest.json`;
     const published = await this.store.getMeta<number>(`published:${remote.key}`);
     for (let attempt = 0; ; attempt++) {
@@ -175,6 +177,15 @@ export class CloudLog {
       } catch (err) {
         if (!(err instanceof ConflictError) || attempt >= 4) throw err; // else: another device was faster
       }
+    }
+  }
+
+  /** 0.1.11 cannot join a folder without this file, even if there are no files. */
+  private async createFileList(remote: Remote): Promise<void> {
+    try {
+      await remote.provider.writeVersioned(`${remote.folder}/${MANIFEST_PATH}`, JSON.stringify({ files: {} }), null);
+    } catch (err) {
+      if (!(err instanceof ConflictError)) throw err; // else: it is there
     }
   }
 

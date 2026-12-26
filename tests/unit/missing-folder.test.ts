@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Client, Cloud, createClient, FOLDER } from "./file-world";
+import { fakeDrive } from "./fake-cloud";
 
 let cloud: Cloud;
 let client: Client;
@@ -27,6 +28,27 @@ describe("a manifest naming a device without a changelog folder (G-01, D-04)", (
     await client.sync();
     expect(client.engine.state.status).toBe("error");
     cloud.fault = () => {};
+    await client.sync();
+    expect(client.engine.state.status).toBe("idle");
+  });
+});
+
+describe("the same on Google Drive, with the real provider (G-01)", () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it("applies the peer's batch and finds no snapshots", async () => {
+    const drive = fakeDrive();
+    vi.stubGlobal("fetch", drive.fetch);
+    // Loaded after the client, so both know the same error classes.
+    const { GoogleDriveProvider } = await import("../../src/modules/providers/google-drive");
+    const provider = new GoogleDriveProvider();
+    (provider as any).token = { accessToken: "t", expiresAt: Date.now() + 3600e3 };
+    for (const [path, file] of cloud.files) await provider.upload(path, new TextDecoder().decode(file.data));
+    client.engine.removeProvider("webdav");
+    client.engine.addProvider("gdrive", provider, FOLDER);
+    await client.sync();
+    expect(client.engine.state.status).toBe("idle");
+    expect([...client.items.keys()]).toEqual(["K"]);
     await client.sync();
     expect(client.engine.state.status).toBe("idle");
   });

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SyncEngine } from "../../src/modules/core/sync-engine";
+import { Replica } from "../../src/modules/core/replica";
 import { transferMonitor } from "../../src/modules/core/transfer-monitor";
 import { initPreferences } from "../../src/modules/ui/preferences";
 import { actionOutcome } from "../../src/modules/ui/outcome";
@@ -57,7 +58,7 @@ describe("preferences (E-01)", () => {
 
 function engine() {
   const state = { deviceId: "d", status: "idle" } as any;
-  return new SyncEngine(state, { drainEvents: () => [] } as any);
+  return new SyncEngine(state, new Replica(state));
 }
 
 describe("timers and stopping (E-13, F-09)", () => {
