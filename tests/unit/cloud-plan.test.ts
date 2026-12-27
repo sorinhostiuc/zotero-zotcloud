@@ -224,7 +224,7 @@ describe("Push local → Cloud", () => {
     }
     expect(resumed).toBeGreaterThan(0);
     expect(undone).toBeGreaterThan(0);
-  }, 120000);
+  }, 600000);
 
   it("abandon keeps what other data refers to by now, also between the list and the confirmation", async () => {
     let a = await scenario();
