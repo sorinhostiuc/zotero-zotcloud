@@ -68,7 +68,6 @@ zotcloud-option-syncChildNotes = child notes
 zotcloud-option-syncAnnotations = PDF annotations
 zotcloud-option-syncOnStartup = sync on startup
 zotcloud-option-syncOnChange = sync after an edit
-zotcloud-option-syncInterval = periodic sync every 5 minutes
 zotcloud-settings-title = ZotCloud Settings
 zotcloud-settings-providers = Cloud providers
 zotcloud-settings-sync-options = Sync options

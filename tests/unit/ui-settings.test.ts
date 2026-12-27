@@ -49,7 +49,7 @@ describe("preferences (E-01)", () => {
     set("syncOnStartup", false);
     expect(takeNewlyDefaultedOptions(true)).toEqual(
       ["syncAttachments", "syncStandaloneNotes", "syncChildNotes", "syncAnnotations",
-        "syncOnChange", "syncInterval"]);
+        "syncOnChange"]);
     expect(takeNewlyDefaultedOptions(true)).toEqual([]);
     prefs.clear();
     expect(takeNewlyDefaultedOptions(false)).toEqual([]);

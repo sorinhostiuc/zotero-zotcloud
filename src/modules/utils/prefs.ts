@@ -72,7 +72,7 @@ const ANNOUNCED = [
   "syncAnnotations",
   "syncOnStartup",
   "syncOnChange",
-  "syncInterval",
+  // not syncInterval: without a value, older versions synced every 5 minutes too
 ] as const;
 
 /**

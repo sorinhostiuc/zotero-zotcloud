@@ -72,7 +72,6 @@ zotcloud-option-syncChildNotes = notele atașate
 zotcloud-option-syncAnnotations = adnotările PDF
 zotcloud-option-syncOnStartup = sincronizarea la pornire
 zotcloud-option-syncOnChange = sincronizare după o modificare
-zotcloud-option-syncInterval = sincronizare periodică la 5 minute
 zotcloud-settings-title = Setări ZotCloud
 zotcloud-settings-providers = Servicii cloud
 zotcloud-settings-sync-options = Opțiuni de sincronizare
