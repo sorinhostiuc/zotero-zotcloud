@@ -85,6 +85,7 @@ export const MESSAGES: Array<[string, string]> = [
   ["item-gone", "The item is no longer in the library"],
   ["keep-local-failed", "The version on this computer could not be uploaded; nothing was changed"],
   ["keep-remote-failed", "The version from the cloud could not be downloaded; it will be tried again"],
+  ["other-not-here", "The other version is not in the cloud folder used now; nothing was changed. Keep the version on this computer, or connect the device that has the other one"],
   ["wait-minutes", "The service asked to wait {a} more minutes"],
   ["conflict-deleted", "Conflict: \"{a}\" was deleted on one device and changed on another; kept as it is here"],
   ["conflict-changed", "Conflict: \"{a}\" ({b}) was also changed on {c}; your version stays, the other one is kept too"],

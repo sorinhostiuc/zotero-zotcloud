@@ -147,6 +147,46 @@ describe("the version here is not sent while its conflict is open", () => {
   });
 });
 
+describe("a conflict from the folder used before", () => {
+  for (const choice of ["remote", "both"] as const) {
+    it(`choosing ${choice} says that the other version is not there, and nothing changes`, async () => {
+      const b = await twoComputers();
+      a.use(); a.edit("P1", "v1"); await a.sync();
+      b.use(); b.edit("P1", "v2"); await b.sync();
+      expect(conflicts(b)).toHaveLength(1);
+      await moveFolder();
+      await connect(b);
+      expect(cloud.hashes().has(sha("v2"))).toBe(true); // the open conflict does not hold it back here
+
+      const [{ id }] = await b.engine.listFileConflicts();
+      await expect(b.engine.resolveFileConflict(id, choice)).rejects.toThrow("not in the cloud folder used now");
+      expect(b.file("P1")).toBe("v2");
+      expect([...b.items.keys()]).toEqual(["P1"]);
+      expect(conflicts(b)).toHaveLength(1);
+      expect(b.downloads()).toEqual([]);
+
+      // The computer with the other version comes, and both can be kept again.
+      await connect(a);
+      await settle(a, b);
+      expect(a.file("P1")).toBe("v1");
+      expect(b.file("P1")).toBe("v2");
+      expect(conflicts(a)).toHaveLength(1);
+    });
+  }
+
+  it("keeping the version here closes it", async () => {
+    const b = await twoComputers();
+    a.use(); a.edit("P1", "v1"); await a.sync();
+    b.use(); b.edit("P1", "v2"); await b.sync();
+    await moveFolder();
+    await connect(b);
+    const [{ id }] = await b.engine.listFileConflicts();
+    await b.engine.resolveFileConflict(id, "local");
+    expect(conflicts(b)).toEqual([]);
+    expect(entryFor("v2").itemKeys).toEqual(["P1"]);
+  });
+});
+
 for (const inUse of [false, true]) {
   it(`attachments off and an unreadable list: connecting to ${inUse ? "a folder in use" : "an empty folder"} works`, async () => {
     a.add("P1", "one"); await changed(a, "P1");

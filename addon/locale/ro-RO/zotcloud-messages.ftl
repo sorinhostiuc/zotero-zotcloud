@@ -84,6 +84,7 @@ zotcloud-msg-not-connected-to = Neconectat: { $a }
 zotcloud-msg-item-gone = Înregistrarea nu mai este în bibliotecă
 zotcloud-msg-keep-local-failed = Versiunea de pe acest calculator nu a putut fi încărcată; nu s-a modificat nimic
 zotcloud-msg-keep-remote-failed = Versiunea din cloud nu a putut fi descărcată; se va reîncerca
+zotcloud-msg-other-not-here = Cealaltă versiune nu este în folderul cloud folosit acum; nu s-a modificat nimic. Păstrați versiunea de pe acest calculator sau conectați dispozitivul care o are pe cealaltă
 zotcloud-msg-wait-minutes = Serviciul cere să mai așteptați { $a } minute
 zotcloud-msg-conflict-deleted = Conflict: „{ $a }” a fost șters pe un dispozitiv și modificat pe altul; rămâne cum este aici
 zotcloud-msg-conflict-changed = Conflict: „{ $a }” ({ $b }) a fost modificat și pe { $c }; rămâne versiunea dvs., cealaltă se păstrează și ea

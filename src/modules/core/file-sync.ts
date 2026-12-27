@@ -489,6 +489,12 @@ export async function resolveFileConflict(
     throw new Error("The item is no longer in the library");
   }
 
+  // The connection may have moved to a folder that never had it.
+  const inCloud = async () => !!(await conn.attachmentSync.manifests.read()).files[remoteHash];
+  const missing = "The other version is not in the cloud folder used now; nothing was changed. " +
+    "Keep the version on this computer, or connect the device that has the other one";
+  if (choice !== "local" && !await inCloud()) throw new Error(missing);
+
   // Whatever is chosen, the version here must be safe in the cloud first.
   const hash = await conn.attachmentSync.uploadAttachment(item, transferMonitor.token);
   if (!hash) throw new Error("The version on this computer could not be uploaded; nothing was changed");
@@ -501,6 +507,14 @@ export async function resolveFileConflict(
     const run = await drainDownloads(conn, true);
     if (run.cancelled) throw new TransferCancelledError();
     if (run.failed) throw new Error("The version from the cloud could not be downloaded; it will be tried again");
+    if ((await FileState.local(libraryID, itemKey))?.hash !== remoteHash) {
+      // Not a failure for the queue, which would wait for the file for ever.
+      if (await inCloud()) throw new Error("The version from the cloud could not be downloaded; it will be tried again");
+      for (const entry of await PendingDownloads.all(conn.key)) {
+        if (entry.itemKey === itemKey && entry.hash === remoteHash) await PendingDownloads.remove(entry);
+      }
+      throw new Error(missing);
+    }
   }
   await FileState.removeConflict(id);
   await showFileConflicts().catch(err => logError("Could not count file conflicts", err));
