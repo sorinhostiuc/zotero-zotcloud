@@ -12,7 +12,7 @@ import { PendingDownloads } from "./pending-downloads";
 import { PendingUploads } from "./pending-uploads";
 import { FileConflict, FileState } from "./file-state";
 import {
-  acceptChange, drainDownloads, drainUploads, findChangedFiles, listMissingFiles, MissingFile, queueMissingFiles,
+  acceptChange, drainDownloads, drainUploads, findChangedFiles, forgetFilesOfOtherFolder, listMissingFiles, MissingFile, queueMissingFiles,
   queueUnsyncedFiles, recoverMissingFiles, resolveFileConflict, showFileConflicts, TransferTotals,
 } from "./file-sync";
 import {
@@ -1363,6 +1363,7 @@ export class SyncEngine {
     }
     await this.replica.store.forgetConnection(remote.key);
     await this.replica.scanLibrary();
+    if (this.attachmentSync) await forgetFilesOfOtherFolder(this.activeConnection());
     await this.uploadLibraryFiles();
     // A snapshot has everything; writing the same into the change log too would
     // only make it be read twice.
@@ -1389,6 +1390,11 @@ export class SyncEngine {
     let problem: unknown = changes.problems.length ? new Error(changes.problems.join(" | ")) : null;
     try {
       await this.downloadMissingFiles(false);
+    } catch (err) {
+      problem ||= err;
+    }
+    try {
+      if (this.attachmentSync) await forgetFilesOfOtherFolder(this.activeConnection());
     } catch (err) {
       problem ||= err;
     }

@@ -180,6 +180,33 @@ describe("attachment manifest", () => {
     expect(a.uploads()).toHaveLength(1);
   });
 
+  for (const joined of [false, true]) {
+    it(`moved to another folder ${joined ? "in use" : "that is empty"} with a paper in the Trash: its file follows once restored`, async () => {
+      const paper = a.add("BOOK", undefined, { isAttachment: () => false, isRegularItem: () => true });
+      a.add("P1", "one", { parentKey: "BOOK", parentItem: paper }); a.add("P2", "two");
+      await changed(a, "BOOK"); await changed(a, "P1"); await changed(a, "P2");
+      await a.sync();
+      expect(entryFor("one")).toBeTruthy();
+      paper.deleted = true;
+      await changed(a, "BOOK"); await a.sync();
+
+      cloud.files.clear(); cloud.dirs.clear(); // what the other server has
+      if (joined) {
+        const c = await createClient(cloud, "devC");
+        c.add("P3", "three"); await changed(c, "P3");
+        await c.sync();
+      }
+      a.use();
+      await a.engine.initialSyncForConnection("webdav");
+      expect(entryFor("two")).toBeTruthy();
+      paper.deleted = false;
+      await changed(a, "BOOK"); await a.sync(); await a.sync();
+      expect(entryFor("one")?.itemKeys).toEqual(["P1"]);
+      expect(entryFor("one").removedAt).toBeUndefined();
+      expect(cloud.hashes().has(sha("one"))).toBe(true);
+    });
+  }
+
   it("erasing an item marks its file and keeps it; restoring it removes the mark", async () => {
     a.add("P1", "one"); await changed(a, "P1");
     await a.sync();

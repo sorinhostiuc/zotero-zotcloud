@@ -181,6 +181,21 @@ export async function queueUnsyncedFiles(conn: FileConnection): Promise<void> {
 }
 
 /**
+ * A connection keeps its key when it moves to another folder or server. What
+ * was uploaded to the old one is not in the new one, and has to go there too:
+ * also the file of an item now in the Trash, which may be restored later.
+ */
+export async function forgetFilesOfOtherFolder(conn: FileConnection): Promise<void> {
+  const libraryID = Zotero.Libraries.userLibraryID;
+  const synced = await FileState.allSynced(conn.key, libraryID);
+  if (!synced.size) return;
+  const { files, purged } = await conn.attachmentSync.manifests.read();
+  for (const [itemKey, { hash }] of synced) {
+    if (!files[hash] && !purged?.[hash]) await FileState.forgetSynced(conn.key, libraryID, itemKey);
+  }
+}
+
+/**
  * An item here uses a file that the cloud list gives up for removal, or that
  * no longer names the item (an old version of ZotCloud wrote back an earlier
  * list, or the item was erased elsewhere and kept here). Claim it again.
