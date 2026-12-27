@@ -180,7 +180,16 @@ export async function forgetFilesOfOtherFolder(conn: FileConnection): Promise<vo
   const libraryID = Zotero.Libraries.userLibraryID;
   const synced = await FileState.allSynced(conn.key, libraryID);
   if (!synced.size) return;
-  const { files, purged } = await conn.attachmentSync.manifests.read();
+  let list: AttachmentManifest;
+  try {
+    list = await conn.attachmentSync.manifests.read();
+  } catch (err) {
+    if (getPref("syncAttachments")) throw err;
+    // Files are not synced now, so their list must not keep the rest from syncing.
+    log(`Could not compare the files with ${conn.key}: ${errorMessage(err)}`);
+    return;
+  }
+  const { files, purged } = list;
   for (const [itemKey, { hash }] of synced) {
     if (!files[hash] && !purged?.[hash]) await FileState.forgetSynced(conn.key, libraryID, itemKey, hash);
   }

@@ -83,6 +83,28 @@ describe("a newer file is not replaced by an older copy after a move", () => {
   });
 });
 
+for (const inUse of [false, true]) {
+  it(`attachments off and an unreadable list: connecting to ${inUse ? "a folder in use" : "an empty folder"} works`, async () => {
+    a.add("P1", "one"); await changed(a, "P1");
+    await a.sync();
+    await moveFolder(inUse);
+    a.use();
+    a.prefs.set("extensions.zotcloud.syncAttachments", false);
+    cloud.fault = ({ op, path }) => {
+      if (op === "GET" && path === LIST) throw new a.modules.errors.PermanentError("HTTP 403");
+    };
+    await connect(a);
+    expect(cloud.files.has(`${FOLDER}/manifest.json`)).toBe(true);
+
+    // With attachments on, the same is an error and not an empty list.
+    a.prefs.set("extensions.zotcloud.syncAttachments", true);
+    await expect(connect(a)).rejects.toThrow();
+    cloud.fault = () => {};
+    await a.sync();
+    expect(entryFor("one").itemKeys).toEqual(["P1"]);
+  });
+}
+
 describe("killed after any request while connecting to the new folder", () => {
   /** Run `once` without a kill to count the requests, then with one after each. */
   async function sweep(once: (at: number) => Promise<number>): Promise<void> {
