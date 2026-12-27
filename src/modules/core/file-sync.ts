@@ -150,9 +150,11 @@ export async function queueUnsyncedFiles(conn: FileConnection): Promise<void> {
     if (await existingPath(item)) unsynced.push({ item, hash: row.hash });
   }
   const { files, purged } = await conn.attachmentSync.manifests.read();
-  await reclaimFiles(conn, files, purged || {});
+  const undecided = await undecidedFiles(conn, files);
+  await reclaimFiles(conn, files, purged || {}, undecided);
   const current = currentVersions(files);
   for (const { item, hash } of unsynced) {
+    if (undecided.has(`${libraryID}:${item.key}`)) continue;
     const entry = files[hash];
     if (!entry || entry.removedAt || !ownersOf(entry).includes(item.key)) {
       await PendingUploads.add(conn.key, libraryID, item.key, true);
@@ -202,9 +204,11 @@ export async function forgetFilesOfOtherFolder(conn: FileConnection): Promise<vo
  */
 async function reclaimFiles(
   conn: FileConnection, files: AttachmentManifest["files"], purged: NonNullable<AttachmentManifest["purged"]>,
+  undecided: Set<string>,
 ): Promise<void> {
   const libraryID = Zotero.Libraries.userLibraryID;
   for (const [itemKey, { hash }] of await FileState.allSynced(conn.key, libraryID)) {
+    if (undecided.has(`${libraryID}:${itemKey}`)) continue;
     const entry = files[hash];
     if (entry ? !isMarked(entry) && ownersOf(entry).includes(itemKey) : !purged[hash]) continue;
     // A replaced version is given up on purpose.
@@ -216,6 +220,36 @@ async function reclaimFiles(
     log(`Attachment ${itemKey} is still used here; uploading it again if needed`);
     await PendingUploads.add(conn.key, libraryID, itemKey, true);
   }
+}
+
+/**
+ * Items with an open conflict whose file here may just be an old copy. If it
+ * were uploaded now, it would count as the newest version, and the other
+ * devices would go back to it: it waits for the user's decision. A file edited
+ * here since its last sync does not wait, as its entry says what it replaces.
+ */
+async function undecidedFiles(conn: FileConnection, files: AttachmentManifest["files"]): Promise<Set<string>> {
+  const undecided = new Set<string>();
+  for (const { id, connection, libraryID, itemKey, remoteHash } of await FileState.conflicts()) {
+    // Without the other version, e.g. in another folder, there is nothing to go back from.
+    if (connection !== conn.key || !files[remoteHash]) continue;
+    const item = Zotero.Items.getByLibraryAndKey(libraryID, itemKey);
+    const path = item && await existingPath(item);
+    if (!path) continue;
+    try {
+      const { hash } = await FileState.read(libraryID, itemKey, path);
+      if (hash === remoteHash || olderVersions(files, hash, itemKey).includes(remoteHash)) {
+        await FileState.removeConflict(id); // decided on another device, or by a later edit
+        continue;
+      }
+      const synced = await FileState.synced(conn.key, libraryID, itemKey);
+      if (synced && synced.hash !== hash) continue;
+    } catch (err) {
+      log(`Could not read the file of ${itemKey}: ${errorMessage(err)}`);
+    }
+    undecided.add(`${libraryID}:${itemKey}`);
+  }
+  return undecided;
 }
 
 // --- Uploads ---
@@ -231,8 +265,18 @@ export async function drainUploads(
   if (!getPref("syncAttachments")) return nothing;
 
   const jobs: UploadJob[] = [];
-  for (const entry of await PendingUploads.due(conn.key, !!options.force)) {
-    if (options.only && !options.only.has(`${entry.libraryID}:${entry.itemKey}`)) continue;
+  const due = await PendingUploads.due(conn.key, !!options.force);
+  // `only` is Push: there the user has decided for the files of this computer.
+  const undecided = !options.only && due.length && (await FileState.conflicts()).some(c => c.connection === conn.key)
+    ? await undecidedFiles(conn, (await conn.attachmentSync.manifests.read()).files) : new Set<string>();
+  for (const entry of due) {
+    const id = `${entry.libraryID}:${entry.itemKey}`;
+    if (options.only && !options.only.has(id)) continue;
+    if (undecided.has(id)) {
+      await PendingUploads.remove(entry); // resolveFileConflict() uploads it
+      transferMonitor.clearFailure(AttachmentSync.uploadKey(conn.key, entry.libraryID, entry.itemKey));
+      continue;
+    }
     const item = Zotero.Items.getByLibraryAndKey(entry.libraryID, entry.itemKey);
     if (item && item.isAttachment()) jobs.push({ item, entry });
     else {

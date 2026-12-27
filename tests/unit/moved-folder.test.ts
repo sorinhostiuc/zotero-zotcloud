@@ -52,7 +52,7 @@ function expectNewerKept(b: Client): void {
 
 describe("a newer file is not replaced by an older copy after a move", () => {
   for (const inUse of [false, true]) {
-    for (const synced of [false]) {
+    for (const synced of [false, true]) {
       for (const first of ["A", "B"]) {
         it(`${inUse ? "folder in use" : "empty folder"}, edit ${synced ? "synced" : "not synced"} before, ${first} first`, async () => {
           const b = await twoComputers();
@@ -80,6 +80,70 @@ describe("a newer file is not replaced by an older copy after a move", () => {
       await connect(a);
       expect(entryFor("v1").supersedes, String(inUse)).toEqual({ P1: [sha("v0")] });
     }
+  });
+});
+
+describe("the version here is not sent while its conflict is open", () => {
+  /** A has v1 in the new folder; B joined with its old copy and has an open conflict. */
+  async function staleCopy(): Promise<Client> {
+    const b = await twoComputers();
+    a.use(); a.edit("P1", "v1");
+    await a.sync();
+    await moveFolder();
+    await connect(a);
+    await connect(b);
+    expect(conflicts(b)).toHaveLength(1);
+    return b;
+  }
+
+  it("not at connect, not later, not when its item changes, not with Force", async () => {
+    const b = await staleCopy();
+    await changed(b, "P1");
+    await settle(b, a);
+    b.use(); await b.engine.forceFullSync();
+    await settle(a, b);
+    expectNewerKept(b);
+    expect(entryFor("v0")).toBeUndefined();
+    expect(b.uploads()).toEqual([]);
+    expect(b.monitor.getState().notices.map((n: any) => n.text).join()).toMatch(/changed here and on another device|file-conflicts/);
+  });
+
+  it("a computer that never used this connection and has an old copy", async () => {
+    const b = await twoComputers();
+    a.use(); a.edit("P1", "v1");
+    await a.sync();
+    for (const table of ["syncedFiles", "seenEntries"]) b.store.exec(`DELETE FROM ${table}`);
+    await moveFolder();
+    await connect(a);
+    await settle(a);
+    await connect(b);
+    await settle(b, a);
+    expectNewerKept(b);
+  });
+
+  for (const [choice, winner] of [["local", "v0"], ["remote", "v1"]] as const) {
+    it(`the user decides: ${choice}`, async () => {
+      const b = await staleCopy();
+      b.use();
+      const [{ id }] = await b.engine.listFileConflicts();
+      await b.engine.resolveFileConflict(id, choice);
+      await settle(b, a);
+      expect([a.file("P1"), b.file("P1")]).toEqual([winner, winner]);
+      for (const content of ["v0", "v1"]) expect(cloud.hashes().has(sha(content))).toBe(true);
+      expect([...conflicts(a), ...conflicts(b)]).toEqual([]);
+    });
+  }
+
+  it("a real edit still goes to the cloud during a conflict, and says what it replaces", async () => {
+    const b = await twoComputers();
+    a.use(); a.edit("P1", "from A"); await a.sync();
+    b.use(); b.edit("P1", "from B"); await b.sync();
+    expect(conflicts(b)).toHaveLength(1);
+    b.edit("P1", "from B again"); await b.sync();
+    expect(entryFor("from B again").supersedes.P1).toContain(sha("from B"));
+    await a.sync();
+    expect(a.file("P1")).toBe("from A");
+    expect(conflicts(a)).toHaveLength(1);
   });
 });
 
@@ -147,4 +211,18 @@ describe("killed after any request while connecting to the new folder", () => {
       return requests;
     }), 120000);
   }
+
+  it("a computer with an old copy joins", () => sweep(async (at) => {
+    cloud = new Cloud();
+    a = await createClient(cloud, "devA");
+    const b = await twoComputers();
+    a.use(); a.edit("P1", "v1");
+    await a.sync();
+    await moveFolder();
+    await connect(a);
+    const { client, requests } = await connectKilledAt(b, at);
+    await settle(client, a);
+    expect([a.file("P1"), entryFor("v0"), conflicts(client).length], `at ${at}`).toEqual(["v1", undefined, 1]);
+    return requests;
+  }), 120000);
 });
