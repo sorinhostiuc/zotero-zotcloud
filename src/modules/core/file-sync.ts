@@ -1,6 +1,6 @@
 import { AttachmentSync, DownloadJob, TransferFailure, UploadJob, UploadSummary } from "./attachment-sync";
 import { AttachmentManifest, currentVersions, isMarked, olderVersions, ownersOf } from "./attachment-manifest";
-import { FileState, statFile } from "./file-state";
+import { existingPath, FileState, statFile } from "./file-state";
 import { titleOf } from "./library-data";
 import { PendingDownload, PendingDownloads } from "./pending-downloads";
 import { PendingUploads } from "./pending-uploads";
@@ -73,15 +73,6 @@ const isLinkedFile = (item: any) =>
   item.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_FILE;
 const hasFile = (item: any) =>
   item.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_URL;
-
-export async function existingPath(item: any): Promise<string | null> {
-  try {
-    const path = await item.getFilePathAsync();
-    return path && await IOUtils.exists(path) ? path : null;
-  } catch {
-    return null;
-  }
-}
 
 async function libraryAttachments(libraryID: number): Promise<any[]> {
   return activeLibraryItems(await Zotero.Items.getAll(libraryID)).filter(i => i.isAttachment() && hasFile(i));
@@ -191,7 +182,7 @@ export async function forgetFilesOfOtherFolder(conn: FileConnection): Promise<vo
   if (!synced.size) return;
   const { files, purged } = await conn.attachmentSync.manifests.read();
   for (const [itemKey, { hash }] of synced) {
-    if (!files[hash] && !purged?.[hash]) await FileState.forgetSynced(conn.key, libraryID, itemKey);
+    if (!files[hash] && !purged?.[hash]) await FileState.forgetSynced(conn.key, libraryID, itemKey, hash);
   }
 }
 

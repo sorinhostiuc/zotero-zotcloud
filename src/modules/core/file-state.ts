@@ -39,6 +39,16 @@ export async function statFile(path: string): Promise<{ size: number; mtime: num
   return { size: stat.size ?? 0, mtime: Math.floor(Number(stat.lastModified) || 0) };
 }
 
+/** The file of an attachment, or null if it is not on this computer now. */
+export async function existingPath(item: any): Promise<string | null> {
+  try {
+    const path = await item.getFilePathAsync();
+    return path && await IOUtils.exists(path) ? path : null;
+  } catch {
+    return null;
+  }
+}
+
 export class FileState {
   static async local(libraryID: number, itemKey: string): Promise<Omit<LocalFile, "path"> | null> {
     const rows = await query(
@@ -92,14 +102,25 @@ export class FileState {
     );
   }
 
-  static async forgetSynced(connection: string, libraryID: number, itemKey: string): Promise<void> {
+  /**
+   * The cloud does not have the content that was uploaded for this item, so the
+   * file has to go there again. Not if it was edited since: it is uploaded
+   * anyway, and only this row tells the other devices which content it replaces.
+   */
+  static async forgetSynced(connection: string, libraryID: number, itemKey: string, hash: string): Promise<void> {
+    const item = Zotero.Items.getByLibraryAndKey(libraryID, itemKey);
+    const path = item ? await existingPath(item) : null;
+    try {
+      if (path && (await this.read(libraryID, itemKey, path)).hash !== hash) return;
+    } catch { return; } // being written now, or unreadable: nothing is known
     await query("DELETE FROM syncedFiles WHERE connection = ? AND libraryID = ? AND itemKey = ?",
       [connection, libraryID, itemKey]);
   }
 
-  /** The cloud no longer has this content: files with it have to be uploaded again. */
+  /** The same for every item with this content. */
   static async forgetHash(connection: string, hash: string): Promise<void> {
-    await query("DELETE FROM syncedFiles WHERE connection = ? AND hash = ?", [connection, hash]);
+    const rows = await query("SELECT libraryID, itemKey FROM syncedFiles WHERE connection = ? AND hash = ?", [connection, hash]);
+    for (const { libraryID, itemKey } of rows) await this.forgetSynced(connection, libraryID, itemKey, hash);
   }
 
   // --- Conflicts: both versions exist, one here and one in the cloud ---
