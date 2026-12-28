@@ -56,6 +56,13 @@ The version not kept can be restored later. The window never opens by itself.
 
 ZotCloud supports Zotero 7 to 11. Disabling or updating it takes effect without restarting Zotero.
 
+### Updating from 0.1.11 or earlier
+
+- Update **every** computer that uses the same cloud folder. Earlier versions can still overwrite newer files or bring back old data there.
+- Update them one at a time: first the one with your most recent files, let it finish, then the next.
+- Make a copy of your Zotero data folder first.
+- If "Encrypt data before upload" was on, uploads wait until you choose in **Tools > ZotCloud Settings**.
+
 ## Uninstalling
 
 Removing the add-on stops synchronization and removes its interface. It does not delete anything by itself. These remain, and you may remove them by hand:
